@@ -19,7 +19,8 @@ for cache hit rate, model split, and API-equivalent spend. Native Swift 6, zero 
 
 </div>
 
-<br>
+> [!NOTE]
+> **Unofficial & Independent Open-Source Project** — Antigravity Usage Monitor is an independent, community-maintained macOS utility and is **not affiliated with, endorsed by, or sponsored by Google**. All product names and trademarks belong to their respective owners.
 
 ## Highlights
 
@@ -134,7 +135,7 @@ codesign --force --deep --sign - "/Applications/Antigravity Usage Monitor.app"
 codesign --force --deep --sign "<Your Certificate Name>" "/Applications/Antigravity Usage Monitor.app"
 ```
 
-## Privacy & Data Sources
+## Privacy, Data Sources & Disclaimer
 
 This project strictly separates official quota from local analytics and never touches credentials or private endpoints:
 
@@ -142,7 +143,11 @@ This project strictly separates official quota from local analytics and never to
 | :--- | :--- | :--- |
 | **Official Quota & Plan** | Official `agy` CLI `statusLine` JSON | 5-hour / weekly limits, reset timestamps, plan tier, account email |
 | **Local Usage Analytics** | `~/.gemini/antigravity/brain/**/transcript.jsonl` | Input / cache-read / output tokens, cache hit rate, model split, API-equivalent cost |
-| **Network / Credentials** | **None** | Zero packet capture, zero undocumented HTTP endpoints, zero Keychain reads |
+| **Running Agents** | Local SQLite `conversation_summaries.db` (read-only) | Active top-level agent count, session titles, and nested subagent counts |
+| **Safety Audit Overhead** | `~/Library/Logs/Antigravity/language_server.log` & CLI/ACP logs (read-only) | Temporary read-only monitor for background safety-audit overhead; will be removed once fixed upstream |
+| **Network / Credentials** | **None** | Zero packet capture, zero undocumented HTTP endpoints, zero Keychain or OAuth token access |
+
+**Disclaimer:** This is an unofficial, independent open-source utility provided "as is" under the MIT License. It does not extract, proxy, or reuse OAuth tokens, nor does it route any LLM requests on your behalf — official quota snapshots are produced locally by your own official `agy` CLI installation. Users remain responsible for complying with Google's Terms of Service when using any third-party utility alongside Antigravity.
 
 ## Fork & Adapt for Other AI Agents
 

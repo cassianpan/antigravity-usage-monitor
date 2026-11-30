@@ -19,7 +19,8 @@
 
 </div>
 
-<br>
+> [!NOTE]
+> **非官方独立开源项目** — Antigravity Usage Monitor 是由社区独立开发与维护的 macOS 工具，**与 Google 无任何关联，未获得 Google 的官方认可或赞助**。文中涉及的产品名称与商标均归其各自所有者所有。
 
 ## 核心特性
 
@@ -134,7 +135,7 @@ codesign --force --deep --sign - "/Applications/Antigravity Usage Monitor.app"
 codesign --force --deep --sign "<你的证书名称>" "/Applications/Antigravity Usage Monitor.app"
 ```
 
-## 隐私与数据来源说明
+## 隐私、数据来源与免责声明
 
 本项目严格区分官方配额数据与本地统计数据，不触碰任何登录凭据或未公开接口：
 
@@ -142,7 +143,11 @@ codesign --force --deep --sign "<你的证书名称>" "/Applications/Antigravity
 | :--- | :--- | :--- |
 | **官方配额与订阅** | 官方 `agy` CLI `statusLine` JSON | 5 小时 / 每周额度、重置时间、订阅档位、账号邮箱 |
 | **本地消耗统计** | `~/.gemini/antigravity/brain/**/transcript.jsonl` | 新增输入 / 缓存命中 / 输出 Token、缓存命中率、模型分布、API 等效估算费用 |
-| **抓包 / 凭据读取** | **无** | 零抓包、零私密 HTTP 接口、零 Keychain 读写 |
+| **运行中 Agent** | 本地 SQLite `conversation_summaries.db`（只读） | 顶层运行中会话数、任务标题与子 Agent 计数 |
+| **后台审查损耗** | `~/Library/Logs/Antigravity/language_server.log` 与 CLI/ACP 日志（只读） | 临时只读观测功能，待官方修复后将整体移除 |
+| **抓包 / 凭据读取** | **无** | 零抓包、零未公开 HTTP 接口、零 Keychain 与 OAuth 凭据访问 |
+
+**免责声明**：本项目为非官方独立开源工具，按 MIT 协议以“现状（AS IS）”提供，与 Google 无任何关联。本工具不提取、不代理、不复用任何 OAuth Token，也不代发任何模型推理请求，官方配额快照均由用户本机官方 `agy` CLI 通过 `statusLine` 机制生成。请在使用任何第三方伴生工具时自行遵守服务提供商的相关服务条款（ToS）。
 
 ## 参考 / Fork 适配其他 AI Agent
 
