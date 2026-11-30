@@ -26,7 +26,7 @@ final class SafetyAuditMonitorTests: XCTestCase {
 
         var state = SafetyAuditLogParser.ParseState()
         let events = SafetyAuditLogParser.parseChunk(
-            log,
+            log + "\n",
             source: .desktop,
             referenceDate: refDate,
             calendar: cal,

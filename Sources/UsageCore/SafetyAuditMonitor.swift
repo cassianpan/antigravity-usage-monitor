@@ -1034,6 +1034,7 @@ public final class SafetyAuditMonitor: @unchecked Sendable {
         var byteOffset: UInt64
         var mtimeSec: Int
         var mtimeNsec: Int
+        var headFingerprint: UInt64
         var parseState: SafetyAuditLogParser.ParseState
     }
 
@@ -1193,6 +1194,7 @@ public final class SafetyAuditMonitor: @unchecked Sendable {
             byteOffset: 0,
             mtimeSec: 0,
             mtimeNsec: 0,
+            headFingerprint: 0,
             parseState: .init()
         )
 
@@ -1201,12 +1203,24 @@ public final class SafetyAuditMonitor: @unchecked Sendable {
             return false
         }
 
-        if cursor.inode != inode || fileSize < cursor.byteOffset {
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return false
+        }
+        defer { try? handle.close() }
+
+        let currentHeadFingerprint = Self.readHeadFingerprint(handle: handle)
+
+        let wasRewritten = cursor.inode != inode
+            || fileSize < cursor.byteOffset
+            || (cursor.byteOffset > 0 && cursor.headFingerprint != currentHeadFingerprint)
+
+        if wasRewritten {
             cursor = FileCursor(
                 inode: inode,
                 byteOffset: 0,
                 mtimeSec: mtimeSec,
                 mtimeNsec: mtimeNsec,
+                headFingerprint: currentHeadFingerprint,
                 parseState: .init()
             )
         }
@@ -1214,14 +1228,10 @@ public final class SafetyAuditMonitor: @unchecked Sendable {
         guard fileSize > cursor.byteOffset else {
             cursor.mtimeSec = mtimeSec
             cursor.mtimeNsec = mtimeNsec
+            cursor.headFingerprint = currentHeadFingerprint
             cursors[path] = cursor
             return false
         }
-
-        guard let handle = try? FileHandle(forReadingFrom: url) else {
-            return false
-        }
-        defer { try? handle.close() }
 
         do {
             try handle.seek(toOffset: cursor.byteOffset)
@@ -1259,9 +1269,29 @@ public final class SafetyAuditMonitor: @unchecked Sendable {
         cursor.byteOffset = offset
         cursor.mtimeSec = mtimeSec
         cursor.mtimeNsec = mtimeNsec
+        cursor.headFingerprint = currentHeadFingerprint
         cursor.parseState = parseState
         cursors[path] = cursor
         return added
+    }
+
+    /// Computes a fast FNV-1a 64-bit hash over the first 256 bytes of a log file
+    /// to detect same-inode truncations/overwrites even when the rewritten file grows larger than the old offset.
+    private static func readHeadFingerprint(handle: FileHandle) -> UInt64 {
+        do {
+            try handle.seek(toOffset: 0)
+            guard let head = try handle.read(upToCount: 256), !head.isEmpty else {
+                return 0
+            }
+            var hash: UInt64 = 14_695_981_039_346_656_037
+            for byte in head {
+                hash ^= UInt64(byte)
+                hash &*= 1_099_511_628_211
+            }
+            return hash
+        } catch {
+            return 0
+        }
     }
 
     private func pruneOldEvents(now: Date) {
