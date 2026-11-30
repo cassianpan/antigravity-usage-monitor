@@ -174,8 +174,9 @@ private struct ProcessRowView: View {
                     .foregroundStyle(Palette.tertiary)
             }
         }
+        .frame(height: 18)
         .padding(.horizontal, 5)
-        .padding(.vertical, 3)
+        .padding(.vertical, 2.5)
         .background(
             RoundedRectangle(cornerRadius: 5, style: .continuous)
                 .fill(isHovered ? Palette.hover : Color.clear)

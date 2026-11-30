@@ -12,11 +12,26 @@ struct PanelView: View {
     var onToggleDisclosure: (String, Bool) -> Void = { _, _ in }
     var onPreferredHeightChange: @MainActor @Sendable (CGFloat) -> Void = { _ in }
 
+    @LocalState private var headerHeight: CGFloat = 40
+    @LocalState private var bodyContentHeight: CGFloat = 0
+    @LocalState private var footerHeight: CGFloat = 38
+
+    private var isBodyOverflowing: Bool {
+        let budget = max(240, interaction.maxCardHeight)
+        let maxMidH = max(100, budget - headerHeight - footerHeight)
+        return bodyContentHeight > maxMidH + 1.0
+    }
+
     var body: some View {
         let l10n = preferences.l10n
+        let overflowing = isBodyOverflowing
         TopPinnedRootLayout {
             PanelCardLayout(maxCardHeight: interaction.maxCardHeight) {
                 headerBar(l10n: l10n)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
+                        let rounded = ceil(h)
+                        if abs(headerHeight - rounded) > 0.5 { headerHeight = rounded }
+                    }
 
                 ScrollView(.vertical) {
                     VStack(alignment: .leading, spacing: 0) {
@@ -71,13 +86,22 @@ struct PanelView: View {
                             )
                         }
                     }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
+                        let rounded = ceil(h)
+                        if abs(bodyContentHeight - rounded) > 0.5 { bodyContentHeight = rounded }
+                    }
                 }
+                .scrollDisabled(!overflowing)
                 .scrollBounceBehavior(.basedOnSize)
-                .scrollIndicators(.automatic)
+                .scrollIndicators(overflowing ? .automatic : .never)
 
                 VStack(spacing: 0) {
                     panelDivider
                     footerBar(l10n: l10n)
+                }
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
+                    let rounded = ceil(h)
+                    if abs(footerHeight - rounded) > 0.5 { footerHeight = rounded }
                 }
             }
             .frame(width: Metrics.popoverWidth)
@@ -239,12 +263,12 @@ private struct PanelCardLayout: Layout {
             return subviews.first?.sizeThatFits(proposal) ?? .zero
         }
         let width = proposal.width ?? Metrics.popoverWidth
-        let headerH = subviews[0].sizeThatFits(ProposedViewSize(width: width, height: nil)).height
-        let naturalMidH = subviews[1].sizeThatFits(ProposedViewSize(width: width, height: nil)).height
-        let footerH = subviews[2].sizeThatFits(ProposedViewSize(width: width, height: nil)).height
+        let headerH = ceil(subviews[0].sizeThatFits(ProposedViewSize(width: width, height: nil)).height)
+        let naturalMidH = ceil(subviews[1].sizeThatFits(ProposedViewSize(width: width, height: nil)).height)
+        let footerH = ceil(subviews[2].sizeThatFits(ProposedViewSize(width: width, height: nil)).height)
 
         let budget = max(240, maxCardHeight)
-        let maxMidH = max(100, budget - headerH - footerH)
+        let maxMidH = max(100, floor(budget - headerH - footerH))
         let actualMidH = min(naturalMidH, maxMidH)
         return CGSize(width: width, height: headerH + actualMidH + footerH)
     }
@@ -252,8 +276,8 @@ private struct PanelCardLayout: Layout {
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         guard subviews.count == 3 else { return }
         let width = bounds.width
-        let headerH = subviews[0].sizeThatFits(ProposedViewSize(width: width, height: nil)).height
-        let footerH = subviews[2].sizeThatFits(ProposedViewSize(width: width, height: nil)).height
+        let headerH = ceil(subviews[0].sizeThatFits(ProposedViewSize(width: width, height: nil)).height)
+        let footerH = ceil(subviews[2].sizeThatFits(ProposedViewSize(width: width, height: nil)).height)
         let actualMidH = max(0, bounds.height - headerH - footerH)
 
         subviews[0].place(
