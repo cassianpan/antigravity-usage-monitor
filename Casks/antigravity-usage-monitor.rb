@@ -1,6 +1,6 @@
 cask "antigravity-usage-monitor" do
-  version "0.1.13"
-  sha256 "e9a566a859a06659806aa0c352c96fd3747adaad84e59c040b371a49a00ca680"
+  version "0.1.14"
+  sha256 "55fac2167c082a7f665fc696f74eaf43d3a7c9df34440456524724c1d4691b40"
 
   url "https://github.com/cassianpan/antigravity-usage-monitor/releases/download/v#{version}/AntigravityUsageMonitor-#{version}-macOS-arm64.zip"
   name "Antigravity Usage Monitor"
@@ -13,9 +13,10 @@ cask "antigravity-usage-monitor" do
   app "Antigravity Usage Monitor.app"
 
   postflight_steps do
-    system_command "/usr/bin/xattr",
-                   args: ["-dr", "com.apple.quarantine", "#{appdir}/Antigravity Usage Monitor.app"],
-                   sudo: false
+    run "/usr/bin/xattr",
+        args:         ["-dr", "com.apple.quarantine", "{{appdir}}/Antigravity Usage Monitor.app"],
+        sudo:         false,
+        must_succeed: false
   end
 
   zap trash: [
