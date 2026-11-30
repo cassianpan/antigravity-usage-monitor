@@ -47,9 +47,11 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
 
     func refreshAuthorizationStatus() {
         guard hasBundleIdentifier else { return }
-        Task { [weak self] in
-            let settings = await UNUserNotificationCenter.current().notificationSettings()
-            self?.authorizationStatus = settings.authorizationStatus
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            let status = settings.authorizationStatus
+            Task { @MainActor [weak self] in
+                self?.authorizationStatus = status
+            }
         }
     }
 

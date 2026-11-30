@@ -648,19 +648,71 @@ struct SpeedDotChartView: View {
     let onHoverSample: (Int?) -> Void
     let onTap: () -> Void
 
-    var body: some View {
+    private static let span: TimeInterval = 3600
+
+    private struct ChartBounds {
+        let minSpeed: Double
+        let maxSpeed: Double
+        let maxOut: Int
+    }
+
+    private var bounds: ChartBounds {
         let speeds = samples.map { $0.tokensPerSec.isFinite ? max(0, $0.tokensPerSec) : 0 }
         let minSpeed = max(0, (speeds.min() ?? 0) * 0.8)
         let maxSpeed = max(minSpeed + 10, (speeds.max() ?? 60) * 1.1)
         let maxOut = max(1, samples.map(\.outputTokens).max() ?? 1)
+        return ChartBounds(minSpeed: minSpeed, maxSpeed: maxSpeed, maxOut: maxOut)
+    }
+
+    private func dotPoint(for sample: OutputSpeedSample, size: CGSize, bounds: ChartBounds) -> CGPoint {
+        let age = max(0, min(Self.span, now.timeIntervalSince(sample.timestamp)))
+        let rawX = size.width * CGFloat(1.0 - age / Self.span)
+        let x = max(6, min(size.width - 6, rawX))
+        let safeSpeed = sample.tokensPerSec.isFinite ? max(0, sample.tokensPerSec) : 0
+        let normY = (safeSpeed - bounds.minSpeed) / (bounds.maxSpeed - bounds.minSpeed)
+        let y = size.height - CGFloat(normY) * (size.height - 14) - 7
+        return CGPoint(x: x, y: y)
+    }
+
+    private func dotView(for sample: OutputSpeedSample, size: CGSize, bounds: ChartBounds) -> some View {
+        let age = max(0, min(Self.span, now.timeIntervalSince(sample.timestamp)))
+        let point = dotPoint(for: sample, size: size, bounds: bounds)
+        let sizeRatio = sqrt(Double(max(0, sample.outputTokens)) / Double(bounds.maxOut))
+        let baseSize = CGFloat(4.5 + sizeRatio * 5.0)
+        let isHovered = hoveredSampleId == sample.id
+        let isLatest = sample.id == samples.last?.id
+        let diameter = isHovered ? baseSize + 3 : baseSize
+        let fillColor: Color = (isHovered || isLatest)
+            ? Palette.accent
+            : Color.white.opacity(0.25 + 0.45 * (1.0 - age / Self.span))
+        let shadowColor: Color = (isHovered || isLatest) ? Palette.accent.opacity(0.55) : .clear
+
+        return Circle()
+            .fill(fillColor)
+            .frame(width: diameter, height: diameter)
+            .shadow(color: shadowColor, radius: 4)
+            .position(x: point.x, y: point.y)
+    }
+
+    private func nearestSampleId(at location: CGPoint, size: CGSize, bounds: ChartBounds) -> Int? {
+        var bestId: Int?
+        var bestDist: CGFloat = 24
+        for sample in samples {
+            let pt = dotPoint(for: sample, size: size, bounds: bounds)
+            let d = hypot(location.x - pt.x, location.y - pt.y)
+            if d < bestDist {
+                bestDist = d
+                bestId = sample.id
+            }
+        }
+        return bestId
+    }
+
+    var body: some View {
+        let chartBounds = bounds
 
         GeometryReader { geo in
-            let w = geo.size.width
-            let h = geo.size.height
-            let span: TimeInterval = 3600
-
             ZStack {
-                // Subtle horizontal baseline guides
                 VStack {
                     Hairline().opacity(0.45)
                     Spacer()
@@ -670,45 +722,14 @@ struct SpeedDotChartView: View {
                 }
 
                 ForEach(samples) { sample in
-                    let age = max(0, min(span, now.timeIntervalSince(sample.timestamp)))
-                    let x = w * CGFloat(1.0 - age / span)
-                    let safeSpeed = sample.tokensPerSec.isFinite ? max(0, sample.tokensPerSec) : 0
-                    let normY = (safeSpeed - minSpeed) / (maxSpeed - minSpeed)
-                    let y = h - CGFloat(normY) * (h - 14) - 7
-                    let sizeRatio = sqrt(Double(max(0, sample.outputTokens)) / Double(maxOut))
-                    let baseSize = CGFloat(4.5 + sizeRatio * 5.0)
-                    let isHovered = hoveredSampleId == sample.id
-                    let isLatest = sample.id == samples.last?.id
-
-                    Circle()
-                        .fill(
-                            isHovered || isLatest
-                                ? Palette.accent
-                                : Color.white.opacity(0.25 + 0.45 * (1.0 - age / span))
-                        )
-                        .frame(width: isHovered ? baseSize + 3 : baseSize, height: isHovered ? baseSize + 3 : baseSize)
-                        .shadow(color: (isHovered || isLatest) ? Palette.accent.opacity(0.55) : .clear, radius: 4)
-                        .position(x: max(6, min(w - 6, x)), y: y)
+                    dotView(for: sample, size: geo.size, bounds: chartBounds)
                 }
             }
             .contentShape(Rectangle())
             .onContinuousHover { phase in
                 switch phase {
                 case .active(let loc):
-                    var bestId: Int?
-                    var bestDist: CGFloat = 24
-                    for sample in samples {
-                        let age = max(0, min(span, now.timeIntervalSince(sample.timestamp)))
-                        let sx = max(6, min(w - 6, w * CGFloat(1.0 - age / span)))
-                        let safeSpeed = sample.tokensPerSec.isFinite ? max(0, sample.tokensPerSec) : 0
-                        let normY = (safeSpeed - minSpeed) / (maxSpeed - minSpeed)
-                        let sy = h - CGFloat(normY) * (h - 14) - 7
-                        let d = hypot(loc.x - sx, loc.y - sy)
-                        if d < bestDist {
-                            bestDist = d
-                            bestId = sample.id
-                        }
-                    }
+                    let bestId = nearestSampleId(at: loc, size: geo.size, bounds: chartBounds)
                     if bestId != hoveredSampleId {
                         onHoverSample(bestId)
                     }
