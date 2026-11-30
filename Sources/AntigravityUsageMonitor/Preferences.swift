@@ -93,6 +93,22 @@ enum SpendWindowTab: String, CaseIterable, Identifiable {
     }
 }
 
+enum SafetyAuditWindowTab: String, CaseIterable, Identifiable {
+    case fiveHour = "fiveHour"
+    case today = "today"
+    case week = "week"
+
+    var id: String { rawValue }
+
+    func label(zh: Bool) -> String {
+        switch self {
+        case .fiveHour: return "5h"
+        case .today: return zh ? "今日" : "Today"
+        case .week: return zh ? "本周" : "Week"
+        }
+    }
+}
+
 enum SettingsTab: String, CaseIterable, Identifiable {
     case menuBar = "menuBar"
     case panel = "panel"
@@ -129,12 +145,18 @@ final class AppPreferences {
     var showContextInMenuBar: Bool {
         didSet { defaults.set(showContextInMenuBar, forKey: Keys.showContext) }
     }
+    var showSafetyAuditInMenuBar: Bool {
+        didSet { defaults.set(showSafetyAuditInMenuBar, forKey: Keys.showSafetyAudit) }
+    }
 
     var processesSectionDensity: SectionDensity {
         didSet { defaults.set(processesSectionDensity.rawValue, forKey: Keys.processesDensity) }
     }
     var quotaSectionDensity: SectionDensity {
         didSet { defaults.set(quotaSectionDensity.rawValue, forKey: Keys.quotaDensity) }
+    }
+    var safetyAuditSectionDensity: SectionDensity {
+        didSet { defaults.set(safetyAuditSectionDensity.rawValue, forKey: Keys.safetyAuditDensity) }
     }
     var contextSectionDensity: SectionDensity {
         didSet { defaults.set(contextSectionDensity.rawValue, forKey: Keys.contextDensity) }
@@ -213,10 +235,14 @@ final class AppPreferences {
     var selectedSpendTab: SpendWindowTab {
         didSet { defaults.set(selectedSpendTab.rawValue, forKey: Keys.spendTab) }
     }
+    var selectedSafetyAuditTab: SafetyAuditWindowTab {
+        didSet { defaults.set(selectedSafetyAuditTab.rawValue, forKey: Keys.safetyAuditTab) }
+    }
 
     // Ephemeral UI disclosure states (no @State macro needed for CLT build)
     var processesExpanded: Bool = false
     var limitsCollapsed: Bool = false
+    var safetyAuditCollapsed: Bool = false
     var contextCollapsed: Bool = false
     var spendCollapsed: Bool = false
     var selectedSettingsTab: SettingsTab = .menuBar
@@ -256,8 +282,10 @@ final class AppPreferences {
         static let showCacheRate = "menubar.showCacheRate"
         static let showTodayCost = "menubar.showTodayCost"
         static let showContext = "menubar.showContext"
+        static let showSafetyAudit = "menubar.showSafetyAudit"
         static let processesDensity = "panel.processesDensity"
         static let quotaDensity = "panel.quotaDensity"
+        static let safetyAuditDensity = "panel.safetyAuditDensity"
         static let contextDensity = "panel.contextDensity"
         static let showEstimatedOutputSpeed = "panel.showEstimatedOutputSpeed"
         static let spendDensity = "panel.spendDensity"
@@ -272,6 +300,7 @@ final class AppPreferences {
         static let savedFullWeekCostUSD = "quota.savedFullWeekCostUSD"
         static let savedFullWeekTokens = "quota.savedFullWeekTokens"
         static let spendTab = "panel.spendTab"
+        static let safetyAuditTab = "panel.safetyAuditTab"
     }
 
     init() {
@@ -283,8 +312,10 @@ final class AppPreferences {
             Keys.showCacheRate: false,
             Keys.showTodayCost: false,
             Keys.showContext: false,
+            Keys.showSafetyAudit: false,
             Keys.processesDensity: SectionDensity.simple.rawValue,
             Keys.quotaDensity: SectionDensity.detailed.rawValue,
+            Keys.safetyAuditDensity: SectionDensity.detailed.rawValue,
             Keys.contextDensity: SectionDensity.detailed.rawValue,
             Keys.showEstimatedOutputSpeed: true,
             Keys.spendDensity: SectionDensity.detailed.rawValue,
@@ -299,6 +330,7 @@ final class AppPreferences {
             Keys.savedFullWeekCostUSD: 0.0,
             Keys.savedFullWeekTokens: 0,
             Keys.spendTab: SpendWindowTab.week.rawValue,
+            Keys.safetyAuditTab: SafetyAuditWindowTab.fiveHour.rawValue,
         ])
 
         // One-time migration: align default menu bar to 5H-only (matching claude-usage-monitor).
@@ -318,9 +350,11 @@ final class AppPreferences {
         self.showCacheRateInMenuBar = defaults.bool(forKey: Keys.showCacheRate)
         self.showTodayCostInMenuBar = defaults.bool(forKey: Keys.showTodayCost)
         self.showContextInMenuBar = defaults.bool(forKey: Keys.showContext)
+        self.showSafetyAuditInMenuBar = defaults.bool(forKey: Keys.showSafetyAudit)
 
         self.processesSectionDensity = SectionDensity(rawValue: defaults.string(forKey: Keys.processesDensity) ?? "") ?? .simple
         self.quotaSectionDensity = SectionDensity(rawValue: defaults.string(forKey: Keys.quotaDensity) ?? "") ?? .detailed
+        self.safetyAuditSectionDensity = SectionDensity(rawValue: defaults.string(forKey: Keys.safetyAuditDensity) ?? "") ?? .detailed
         self.contextSectionDensity = SectionDensity(rawValue: defaults.string(forKey: Keys.contextDensity) ?? "") ?? .detailed
         self.showEstimatedOutputSpeed = defaults.bool(forKey: Keys.showEstimatedOutputSpeed)
         self.spendSectionDensity = SectionDensity(rawValue: defaults.string(forKey: Keys.spendDensity) ?? "") ?? .detailed
@@ -336,5 +370,6 @@ final class AppPreferences {
         self.savedFullWeekCostUSD = max(0, defaults.double(forKey: Keys.savedFullWeekCostUSD))
         self.savedFullWeekTokens = max(0, defaults.integer(forKey: Keys.savedFullWeekTokens))
         self.selectedSpendTab = SpendWindowTab(rawValue: defaults.string(forKey: Keys.spendTab) ?? "") ?? .week
+        self.selectedSafetyAuditTab = SafetyAuditWindowTab(rawValue: defaults.string(forKey: Keys.safetyAuditTab) ?? "") ?? .fiveHour
     }
 }

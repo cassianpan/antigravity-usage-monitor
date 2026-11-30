@@ -222,6 +222,14 @@ struct SettingsView: View {
                         isOn: $preferences.showContextInMenuBar,
                         accentHex: 0xE3A24B
                     )
+                    pillSeparator
+                    let auditSample = store.safetyAuditMenuBarSample()
+                    metricTogglePill(
+                        label: "AUDIT",
+                        sample: auditSample.text,
+                        isOn: $preferences.showSafetyAuditInMenuBar,
+                        accentHex: auditSample.hex
+                    )
                 }
                 .padding(.vertical, 7)
                 .background(Palette.previewBar, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
@@ -271,6 +279,8 @@ struct SettingsView: View {
             densityRow(title: l10n.processes, selection: $preferences.processesSectionDensity, zh: zh)
             Hairline()
             densityRow(title: l10n.limits, selection: $preferences.quotaSectionDensity, zh: zh)
+            Hairline()
+            densityRow(title: l10n.safetyAudit, selection: $preferences.safetyAuditSectionDensity, zh: zh)
             Hairline()
 
             HStack {

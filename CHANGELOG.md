@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.13] - 2026-11-30
+
+### Added
+
+- **Live background safety-audit overhead monitor (temporary feature)**: Addresses `google-antigravity/antigravity-cli#1886` with a strictly read-only incremental log tailer for Desktop (`language_server.log`) and CLI/ACP logs (zero packet capture, zero config/process modification). Adds a collapsible **Safety audit** section directly below **Limits** (shown only for Gemini 4 models or when audit telemetry exists) with `5h / Today / Week` switching: expanded view shows extra API-equivalent cost, share bar, burn multiplier, Stage 3 count/false-positive rate/average trajectory size, hidden uncached tokens, and red alerts on HTTP 429 / forced fallback escalations; collapsed view surfaces multiplier & count inline beside the window switcher; hovering reveals full breakdown and top Stage 1 triggers. Includes an optional `AUDIT` menu bar column (off by default) and Detailed / Simple / Hidden density control in **Settings › Panel**.
+- **60-day numeric safety-audit ledger & aligned 5-hour window**: Persists deduplicated numeric-only telemetry to `~/Library/Application Support/AntigravityUsageMonitor/usage-monitor-safety-audit-v1.json` (`0600` permissions, symlink-safe, never stores commands or paths) so Desktop restarts truncating `language_server.log` never wipe today's or this week's counts, and aligns the local 5-hour window to the official reset timestamp. Once Google fixes the billing regression, this module will be cleanly removed and users will be prompted to delete the ledger file.
+
 ## [0.1.12] - 2026-11-28
 
 ### Added

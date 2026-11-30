@@ -293,6 +293,7 @@ struct L10n {
     var appTitle: String { zh ? "Antigravity 用量" : "Antigravity usage" }
     var processes: String { zh ? "活跃进程" : "Processes" }
     var limits: String { zh ? "用量限额" : "Limits" }
+    var safetyAudit: String { zh ? "后台审查损耗" : "Safety audit" }
     var context: String { zh ? "活跃上下文" : "Context window" }
     var spend: String { zh ? "本期消耗" : "Spend" }
     var thisMonth: String { zh ? "本月周期" : "This month" }

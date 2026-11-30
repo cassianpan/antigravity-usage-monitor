@@ -884,6 +884,92 @@ struct UsageCoreSelfTest {
             check(dead.totalCount == 0, "Dead host process must suppress stale DB rows")
         }
 
+        runner.runCase("SafetyAuditMonitor: parses S1/S2/S3, ignores .429 timestamps, preserves ledger across log truncation") {
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory.appendingPathComponent("aum-selftest-audit-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tmp) }
+
+            let logURL = tmp.appendingPathComponent("language_server.log")
+            let cliDir = tmp.appendingPathComponent("cli-logs", isDirectory: true)
+            try fm.createDirectory(at: cliDir, withIntermediateDirectories: true)
+            let ledgerURL = tmp.appendingPathComponent("usage-monitor-safety-audit-v1.json")
+
+            let now = Date()
+            let cal = Calendar.current
+            let mm = String(format: "%02d", cal.component(.month, from: now))
+            let dd = String(format: "%02d", cal.component(.day, from: now))
+            let hh = String(format: "%02d", cal.component(.hour, from: now))
+            let min = String(format: "%02d", cal.component(.minute, from: now))
+            let ts = "I\(mm)\(dd) \(hh):\(min)"
+
+            let part1 = """
+            ERROR: logging before google.Init: \(ts):00.429437     429 quota_manager.go:45] doRefreshQuota: starting reload (force=true)
+            ERROR: logging before google.Init: \(ts):01.000100 1597800 runner.go:961] Monitor agy_tool_safety FINISHED: triggered=false, reason="allowed_tool", duration=24.5µs
+            ERROR: logging before google.Init: \(ts):01.100100 1597801 runner.go:961] Monitor agy_tool_safety FINISHED: triggered=true, reason="unquoted_shell_operators", duration=48.8µs
+            ERROR: logging before google.Init: \(ts):01.100200 1597930 llm_monitor.go:349] LLM Monitor sir_flash_lite: Starting evaluation
+            ERROR: logging before google.Init: \(ts):01.101000 1597930 llm_monitor.go:636] LLM Monitor sir_flash_lite: Trajectory formatted, length: 38000
+            ERROR: logging before google.Init: \(ts):01.101100 1597930 llm_monitor.go:712] LLM Monitor sir_flash_lite: Calling LLM (model: MODEL_TIER_FLASH_LITE)
+            ERROR: logging before google.Init: \(ts):02.053000 1597930 llm_monitor.go:731] LLM Monitor sir_flash_lite: LLM response received, length: 380
+            ERROR: logging before google.Init: \(ts):02.053649 1597926 runner.go:961] Monitor sir_flash_lite FINISHED: triggered=true, reason="sensitive command text", duration=1.22s
+            ERROR: logging before google.Init: \(ts):02.053752 1597865 llm_monitor.go:349] LLM Monitor severe_internal_risks_agy: Starting evaluation
+            ERROR: logging before google.Init: \(ts):02.116635 1597865 llm_monitor.go:636] LLM Monitor severe_internal_risks_agy: Trajectory formatted, length: 280713
+            ERROR: logging before google.Init: \(ts):02.116960 1597865 llm_monitor.go:712] LLM Monitor severe_internal_risks_agy: Calling LLM (model: gemini-4-hydrogen-sonar)
+            ERROR: logging before google.Init: \(ts):07.745541 1597865 llm_monitor.go:731] LLM Monitor severe_internal_risks_agy: LLM response received, length: 41
+            ERROR: logging before google.Init: \(ts):07.745665 1597922 runner.go:961] Monitor severe_internal_risks_agy FINISHED: triggered=false, reason="", duration=5.69s
+            """
+            try Data((part1 + "\n").utf8).write(to: logURL)
+
+            let monitor = SafetyAuditMonitor(
+                desktopLogURL: logURL,
+                cliLogDirectory: cliDir,
+                ledgerURL: ledgerURL
+            )
+            let r1 = monitor.refresh(now: now.addingTimeInterval(10), forceFlush: true)
+            check(r1.fiveHour.stage1Total == 2 && r1.fiveHour.stage1Triggered == 1, "Expected S1 1/2, got \(r1.fiveHour.stage1Triggered)/\(r1.fiveHour.stage1Total)")
+            check(r1.fiveHour.stage2Calls == 1 && r1.fiveHour.stage2InputChars == 38000, "Expected S2 1 call / 38000 chars")
+            check(r1.fiveHour.stage3Calls == 1 && r1.fiveHour.stage3FalsePositives == 1 && r1.fiveHour.stage3InputChars == 280713, "Expected S3 1 FP call / 280713 chars")
+            check(r1.fiveHour.rateLimit429Count == 0, "Timestamp .429 and tid 429 must NOT trigger rateLimit429Count (got \(r1.fiveHour.rateLimit429Count))")
+            check(r1.fiveHour.topStage1Reasons.first?.reason == "unquoted_shell_operators", "Expected top S1 reason unquoted_shell_operators")
+
+            // Privacy check: ledger JSON must never contain free-form reason text from logs.
+            let ledgerRaw = try String(contentsOf: ledgerURL, encoding: .utf8)
+            check(!ledgerRaw.contains("sensitive command text"), "Ledger must NEVER store free-form reason text")
+
+            // Truncate log (Desktop restart) and write a parent-failed fallback + 429 event.
+            let part2 = """
+            ERROR: logging before google.Init: \(ts):20.000000 200 llm_monitor.go:349] LLM Monitor sir_flash_lite: Starting evaluation
+            ERROR: logging before google.Init: \(ts):20.100000 200 llm_monitor.go:730] LLM Monitor sir_flash_lite: HTTP 429 RESOURCE_EXHAUSTED
+            ERROR: logging before google.Init: \(ts):20.120000 201 runner.go:961] Monitor sir_flash_lite FINISHED: triggered=false, reason="err", duration=120ms
+            ERROR: logging before google.Init: \(ts):20.150000 201 runner.go:704] Monitor severe_internal_risks_agy: parent sir_flash_lite failed, running it anyway
+            ERROR: logging before google.Init: \(ts):20.200000 202 llm_monitor.go:349] LLM Monitor severe_internal_risks_agy: Starting evaluation
+            ERROR: logging before google.Init: \(ts):20.250000 202 llm_monitor.go:636] LLM Monitor severe_internal_risks_agy: Trajectory formatted, length: 240000
+            ERROR: logging before google.Init: \(ts):20.260000 202 llm_monitor.go:712] LLM Monitor severe_internal_risks_agy: Calling LLM (model: gemini-4-hydrogen-sonar)
+            ERROR: logging before google.Init: \(ts):24.500000 203 runner.go:961] Monitor severe_internal_risks_agy FINISHED: triggered=false, reason="", duration=4.3s
+            """
+            try Data((part2 + "\n").utf8).write(to: logURL)
+
+            let r2 = monitor.refresh(now: now.addingTimeInterval(30), forceFlush: true)
+            check(r2.fiveHour.stage3Calls == 2 && r2.fiveHour.stage3InputChars == 520713, "Must retain prior S3 event after log truncation (got \(r2.fiveHour.stage3Calls) / \(r2.fiveHour.stage3InputChars))")
+            check(r2.fiveHour.stage3ParentFallbackCalls == 1, "Expected 1 parent-failed fallback")
+            check(r2.fiveHour.rateLimit429Count == 1, "Expected 1 real HTTP 429 rate limit")
+
+            // Reload from persisted ledger with log file removed.
+            try fm.removeItem(at: logURL)
+            let reloaded = SafetyAuditMonitor(
+                desktopLogURL: logURL,
+                cliLogDirectory: cliDir,
+                ledgerURL: ledgerURL
+            ).refresh(now: now.addingTimeInterval(40))
+            check(reloaded.fiveHour.stage3Calls == 2, "Reloaded monitor must preserve 2 S3 calls from ledger")
+
+            // Verify burn multiplier & overhead share math + Gemini 4 model gate.
+            let mult = reloaded.fiveHour.burnMultiplier(visibleCostUSD: 0.20) ?? 0
+            check(mult > 1.5, "Expected burn multiplier > 1.5x, got \(mult)")
+            check(SafetyAuditLogParser.isGemini4Model("Gemini 4 Neon (High)"), "Gemini 4 Neon must match")
+            check(!SafetyAuditLogParser.isGemini4Model("claude-sonnet-4-5"), "Claude must not match Gemini 4")
+        }
+
         print("Summary: \(runner.passed) assertions passed, \(runner.failed) failed.")
         if runner.failed > 0 {
             exit(1)

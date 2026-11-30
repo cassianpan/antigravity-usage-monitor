@@ -13,11 +13,17 @@ public struct UsageAggregator: Sendable {
         records: [TranscriptRecord],
         conversationCount: Int,
         now: Date = Date(),
+        officialFiveHourResetTime: Date? = nil,
         officialWeeklyResetTime: Date? = nil,
         billingDay: Int? = nil
     ) -> LocalUsageReport {
         let startOfToday = calendar.startOfDay(for: now)
-        let fiveHoursAgo = now.addingTimeInterval(-5 * 3600)
+        let fiveHoursAgo: Date
+        if let reset5h = officialFiveHourResetTime, reset5h > now {
+            fiveHoursAgo = reset5h.addingTimeInterval(-5 * 3600)
+        } else {
+            fiveHoursAgo = now.addingTimeInterval(-5 * 3600)
+        }
 
         let weekStart: Date
         let weekEnd: Date
