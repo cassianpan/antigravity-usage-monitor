@@ -6,10 +6,9 @@ import XCTest
 final class UpgradeRegressionTests: XCTestCase {
     func testPricingCatalogDateEffectiveChildModelsAndLongContext() {
         let catalog = PricingCatalog.default
-        let iso = ISO8601DateFormatter()
-        let nov2026 = iso.date(from: "2026-11-25T00:00:00Z")!
-        let dec2026 = iso.date(from: "2026-12-01T00:00:00Z")!
-        let jan2027 = iso.date(from: "2027-01-01T00:00:00Z")!
+        let nov2026 = ISO8601DateParser.parse("2026-11-25T00:00:00Z")!
+        let dec2026 = ISO8601DateParser.parse("2026-12-01T00:00:00Z")!
+        let jan2027 = ISO8601DateParser.parse("2027-01-01T00:00:00Z")!
 
         XCTAssertEqual(catalog.price(for: "claude-opus-4-6", at: nov2026)?.inputPerMillion, 5.0)
         XCTAssertEqual(catalog.price(for: "claude-opus-4-1", at: nov2026)?.inputPerMillion, 15.0)
@@ -28,9 +27,12 @@ final class UpgradeRegressionTests: XCTestCase {
         XCTAssertEqual(catalog.price(for: "gemini-3.8-flash", at: nov2026)?.inputPerMillion, 0.75)
         XCTAssertEqual(catalog.price(for: "gemini-3.8-flash", at: jan2027)?.inputPerMillion, 1.50)
 
+        XCTAssertEqual(catalog.price(for: "Orchestrator (Neon)", at: nov2026)?.inputPerMillion, 3.0)
         XCTAssertEqual(catalog.price(for: "Orchestrator (Neon-n)", at: nov2026)?.inputPerMillion, 3.0)
         XCTAssertTrue(PricingCatalog.isGeminiQuotaFamily("Orchestrator (Neon-n)"))
+        XCTAssertTrue(PricingCatalog.isGemini4Model("Orchestrator (Neon-n)"))
         XCTAssertFalse(PricingCatalog.isGeminiQuotaFamily("claude-opus-4-6"))
+        XCTAssertFalse(PricingCatalog.isGemini4Model("claude-opus-4-6"))
 
         let gpt54 = catalog.price(for: "gpt-5-4", at: nov2026)!
         XCTAssertEqual(gpt54.costUSD(uncachedInput: 100_000, cacheRead: 0, output: 0), 0.25, accuracy: 1e-6)
@@ -38,7 +40,7 @@ final class UpgradeRegressionTests: XCTestCase {
         XCTAssertEqual(gpt54.cacheSavingsUSD(cacheRead: 200_000, uncachedInput: 100_000), 0.90, accuracy: 1e-6)
     }
 
-    func testUsageLedgerPersistenceFlushSchemaGuardAndBackfill() throws {
+    func testUsageLedgerPersistenceFlushSchemaGuardCorruptBackupSymlinkSkipAnd0600Perms() throws {
         let fm = FileManager.default
         let tmp = fm.temporaryDirectory.appendingPathComponent("xctest-ledger-\(UUID().uuidString)", isDirectory: true)
         let brainDir = tmp.appendingPathComponent("brain", isDirectory: true)
@@ -47,13 +49,29 @@ final class UpgradeRegressionTests: XCTestCase {
         try fm.createDirectory(at: convDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: tmp) }
 
+        let fixedNow = ISO8601DateParser.parse("2026-11-25T06:05:00Z")!
+
         let transcriptURL = convDir.appendingPathComponent("transcript.jsonl")
         let line1 = #"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-11-25T06:00:00Z","model":"unknown","input_tokens":10000,"cache_read_tokens":50000,"output_tokens":1000}"# + "\n"
         try line1.write(to: transcriptURL, atomically: true, encoding: .utf8)
 
+        // Symlinked transcript must be skipped by TranscriptIndex.
+        let secretFile = tmp.appendingPathComponent("secret.jsonl")
+        let secretLine = #"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-11-25T06:00:00Z","model":"gemini-4-neon-medium","input_tokens":999999,"cache_read_tokens":0,"output_tokens":1}"# + "\n"
+        try secretLine.write(to: secretFile, atomically: true, encoding: .utf8)
+        let symlinkConvDir = brainDir.appendingPathComponent("conv-symlink/.system_generated/logs", isDirectory: true)
+        try fm.createDirectory(at: symlinkConvDir, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: symlinkConvDir.appendingPathComponent("transcript.jsonl"), withDestinationURL: secretFile)
+
         let index = TranscriptIndex(brainDirectory: brainDir, ledgerURL: ledgerURL)
         let first = index.refresh()
         XCTAssertEqual(first.records.count, 1)
+        XCTAssertEqual(first.conversationCount, 1)
+        XCTAssertTrue(fm.fileExists(atPath: ledgerURL.path))
+
+        let attrs = try fm.attributesOfItem(atPath: ledgerURL.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        XCTAssertEqual(perms & 0o777, 0o600)
 
         let line2 = #"{"step_index":2,"type":"PLANNER_RESPONSE","created_at":"2026-11-25T06:00:10Z","model":"gemini-4-neon-medium","input_tokens":2000,"cache_read_tokens":0,"output_tokens":200}"# + "\n"
         let fh = try FileHandle(forWritingTo: transcriptURL)
@@ -69,18 +87,37 @@ final class UpgradeRegressionTests: XCTestCase {
         try fm.removeItem(at: brainDir.appendingPathComponent("conv-1"))
         let reloaded = TranscriptIndex(brainDirectory: brainDir, ledgerURL: ledgerURL).refresh()
         XCTAssertEqual(reloaded.records.count, 2)
+        XCTAssertEqual(reloaded.conversationCount, 1)
+        XCTAssertEqual(reloaded.records.first?.inputTokens, 10000)
 
-        // Future version must stay untouched
+        // Future version must stay untouched.
         let futureURL = tmp.appendingPathComponent("future.json")
         let futurePayload = #"{"version":99,"conversations":{}}"#
         try futurePayload.write(to: futureURL, atomically: true, encoding: .utf8)
         let futureLedger = UsageLedger(fileURL: futureURL)
-        _ = futureLedger.mergeAndPersist(liveByConversation: ["c": reloaded.records], now: Date())
-        futureLedger.flush()
+        _ = futureLedger.mergeAndPersist(liveByConversation: ["c": reloaded.records], now: fixedNow)
+        futureLedger.flush(now: fixedNow)
         XCTAssertEqual(try String(contentsOf: futureURL, encoding: .utf8), futurePayload)
+
+        // Corrupt JSON must be backed up to `.corrupt-*.bak` before rebuild.
+        let corruptURL = tmp.appendingPathComponent("corrupt-ledger.json")
+        try "{not valid json".write(to: corruptURL, atomically: true, encoding: .utf8)
+        let corruptLedger = UsageLedger(fileURL: corruptURL)
+        _ = corruptLedger.mergeAndPersist(liveByConversation: ["c": reloaded.records], now: fixedNow, forceFlush: true)
+        let dirEntries = try fm.contentsOfDirectory(atPath: tmp.path)
+        XCTAssertTrue(dirEntries.contains { $0.hasPrefix("corrupt-ledger.json.corrupt-") && $0.hasSuffix(".bak") })
+
+        // Symlink ledger target must not be overwritten.
+        let untouched = tmp.appendingPathComponent("untouched.json")
+        try "KEEP_ME".write(to: untouched, atomically: true, encoding: .utf8)
+        let symlinkLedgerURL = tmp.appendingPathComponent("symlink-ledger.json")
+        try fm.createSymbolicLink(at: symlinkLedgerURL, withDestinationURL: untouched)
+        let symlinkLedger = UsageLedger(fileURL: symlinkLedgerURL)
+        _ = symlinkLedger.mergeAndPersist(liveByConversation: ["c": reloaded.records], now: fixedNow, forceFlush: true)
+        XCTAssertEqual(try String(contentsOf: untouched, encoding: .utf8), "KEEP_ME")
     }
 
-    func testQuotaEstimatorCalibrationSafetyAndRegimeShift() throws {
+    func testQuotaEstimatorCalibrationSafetyPostBouncePersistenceAndRegimeShift() throws {
         let fm = FileManager.default
         let tmp = fm.temporaryDirectory.appendingPathComponent("xctest-cal-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
@@ -93,11 +130,22 @@ final class UpgradeRegressionTests: XCTestCase {
             QuotaEstimator.Sample(u: 0.03, costUSD: 3, tokens: 300, requests: 3),
         ], limit: 2)
         XCTAssertEqual(thinned.count, 2)
+        XCTAssertEqual(thinned.first?.u, 0.01)
+        XCTAssertEqual(thinned.last?.u, 0.03)
+
         XCTAssertNil(QuotaEstimator.computeTheilSenSlope(samples: [
             QuotaEstimator.Sample(u: 0.05, costUSD: 10, tokens: 1000, requests: 1),
             QuotaEstimator.Sample(u: 0.05, costUSD: 20, tokens: 2000, requests: 2),
             QuotaEstimator.Sample(u: 0.05, costUSD: 30, tokens: 3000, requests: 3),
         ], livePoint: nil, minSpan: 0, minPairDu: 0, value: \.costUSD))
+
+        // Unsorted samples passed directly to computeTheilSenSlope must sort by `u` ascending first.
+        let unsortedSlope = QuotaEstimator.computeTheilSenSlope(samples: [
+            QuotaEstimator.Sample(u: 0.05, costUSD: 130, tokens: 5_000_000, requests: 12),
+            QuotaEstimator.Sample(u: 0.01, costUSD: 106, tokens: 1_000_000, requests: 3),
+            QuotaEstimator.Sample(u: 0.03, costUSD: 118, tokens: 3_000_000, requests: 6),
+        ], livePoint: nil, value: \.costUSD)
+        XCTAssertEqual(unsortedSlope ?? 0, 600.0, accuracy: 1.0)
 
         let estimator = QuotaEstimator(fileURL: calURL)
         let reset1 = Date(timeIntervalSince1970: 1_800_000_000)
@@ -107,26 +155,74 @@ final class UpgradeRegressionTests: XCTestCase {
         XCTAssertEqual(est1?.fullCostUSD ?? 0, 600.0, accuracy: 1.0)
 
         _ = estimator.observeAndEstimateWeekly(accountKey: "a@test.com", resetTime: reset1, usedFraction: 0.10, spentCostUSD: 160, spentTokens: 10_000_000, requestCount: 20)
+        let calAttrs = try fm.attributesOfItem(atPath: calURL.path)
+        let calPerms = (calAttrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        XCTAssertEqual(calPerms & 0o777, 0o600)
+
         let reloaded = QuotaEstimator(fileURL: calURL)
         let reset2 = reset1.addingTimeInterval(7 * 86_400)
         let warm = reloaded.observeAndEstimateWeekly(accountKey: "a@test.com", resetTime: reset2, usedFraction: 0.005, spentCostUSD: 3, spentTokens: 500_000, requestCount: 2)
         XCTAssertEqual(warm?.usedPriorOnly, true)
         XCTAssertEqual(warm?.fullCostUSD ?? 0, 600.0, accuracy: 5.0)
 
+        // Out-of-order older resetEpoch must not corrupt current cycle.
+        let stale = reloaded.observeAndEstimateWeekly(accountKey: "a@test.com", resetTime: reset1, usedFraction: 0.50, spentCostUSD: 300, spentTokens: 30_000_000, requestCount: 50)
+        XCTAssertEqual(stale?.fullCostUSD ?? 0, 600.0, accuracy: 5.0)
+
+        // Single-point cross-device offset must stay anchored to prior (> $200).
         let crossDevice = reloaded.observeAndEstimateWeekly(accountKey: "a@test.com", resetTime: reset2, usedFraction: 0.21, spentCostUSD: 6, spentTokens: 600_000, requestCount: 8)
         XCTAssertEqual(crossDevice?.isBlendedWithPrior, true)
+        XCTAssertGreaterThan(crossDevice?.fullCostUSD ?? 0, 200.0)
 
+        // Mid-cycle quota bounce must persist `awaitingPostBounceSlope` across reload until a fresh 3-point slope forms.
+        let bounce1 = reloaded.observeAndEstimateWeekly(accountKey: "a@test.com", resetTime: reset2, usedFraction: 0.05, spentCostUSD: 100, spentTokens: 10_000_000, requestCount: 10)
+        XCTAssertEqual(bounce1?.usedPriorOnly, true)
+        let afterRestart = QuotaEstimator(fileURL: calURL)
+        let bounce2 = afterRestart.observeAndEstimateWeekly(accountKey: "a@test.com", resetTime: reset2, usedFraction: 0.06, spentCostUSD: 106, spentTokens: 11_000_000, requestCount: 11)
+        XCTAssertEqual(bounce2?.usedPriorOnly, true)
+        let bounce3 = afterRestart.observeAndEstimateWeekly(accountKey: "a@test.com", resetTime: reset2, usedFraction: 0.08, spentCostUSD: 118, spentTokens: 13_000_000, requestCount: 12)
+        XCTAssertEqual(bounce3?.usedPriorOnly, false)
+        XCTAssertEqual(bounce3?.fullCostUSD ?? 0, 600.0, accuracy: 5.0)
+
+        // Genuine multi-point regime shift in reset3.
         let reset3 = reset2.addingTimeInterval(7 * 86_400)
-        _ = reloaded.observeAndEstimateWeekly(accountKey: "a@test.com", resetTime: reset3, usedFraction: 0.02, spentCostUSD: 30, spentTokens: 2_000_000, requestCount: 4)
-        _ = reloaded.observeAndEstimateWeekly(accountKey: "a@test.com", resetTime: reset3, usedFraction: 0.04, spentCostUSD: 60, spentTokens: 4_000_000, requestCount: 8)
-        let shifted = reloaded.observeAndEstimateWeekly(accountKey: "a@test.com", resetTime: reset3, usedFraction: 0.06, spentCostUSD: 90, spentTokens: 6_000_000, requestCount: 12)
+        _ = afterRestart.observeAndEstimateWeekly(accountKey: "a@test.com", resetTime: reset3, usedFraction: 0.02, spentCostUSD: 30, spentTokens: 2_000_000, requestCount: 4)
+        _ = afterRestart.observeAndEstimateWeekly(accountKey: "a@test.com", resetTime: reset3, usedFraction: 0.04, spentCostUSD: 60, spentTokens: 4_000_000, requestCount: 8)
+        let shifted = afterRestart.observeAndEstimateWeekly(accountKey: "a@test.com", resetTime: reset3, usedFraction: 0.06, spentCostUSD: 90, spentTokens: 6_000_000, requestCount: 12)
         XCTAssertEqual(shifted?.isBlendedWithPrior, false)
         XCTAssertEqual(shifted?.fullCostUSD ?? 0, 1500.0, accuracy: 1.0)
+
+        // Legacy v1 JSON without `awaitingPostBounceSlope` key must decode cleanly.
+        let legacyURL = tmp.appendingPathComponent("legacy-cal.json")
+        let legacyJSON = """
+        {"version":1,"windows":{"legacy@test.com|weekly":{"resetEpoch":1800000000,"samples":[],"priorCostUSD":500,"priorTokens":5000000,"lastUsed":0.1,"lastRequests":10,"lastCostUSD":50,"lastTokens":500000}}}
+        """
+        try legacyJSON.write(to: legacyURL, atomically: true, encoding: .utf8)
+        let legacyEstimator = QuotaEstimator(fileURL: legacyURL)
+        let legacyWarm = legacyEstimator.observeAndEstimateWeekly(
+            accountKey: "legacy@test.com",
+            resetTime: reset1,
+            usedFraction: 0.005,
+            spentCostUSD: 2,
+            spentTokens: 200_000,
+            requestCount: 1
+        )
+        XCTAssertEqual(legacyWarm?.fullCostUSD ?? 0, 500.0, accuracy: 1.0)
+
+        // Non-finite inputs must never trap.
+        _ = legacyEstimator.observeAndEstimateWeekly(
+            accountKey: "legacy@test.com",
+            resetTime: reset1,
+            usedFraction: .nan,
+            spentCostUSD: .infinity,
+            spentTokens: 0,
+            requestCount: 0
+        )
     }
 
     func testMADOutlierQuarantineDropsSpikes() {
         let agg = UsageAggregator()
-        let now = Date()
+        let now = ISO8601DateParser.parse("2026-11-28T10:00:00Z")!
         var recs: [TranscriptRecord] = []
         for i in 0..<6 {
             recs.append(TranscriptRecord(
@@ -175,7 +271,7 @@ final class UpgradeRegressionTests: XCTestCase {
         XCTAssertEqual(SilentCLISyncer.classifyAuthProbeFailure(logText: "", sawAuthenticatingTimeout: true), .authRequired)
     }
 
-    func testRunningAgentDetectorTopLevelAndSubagentAggregation() throws {
+    func testRunningAgentDetectorTopLevelSubagentTimezoneLessAndBusyFallback() throws {
         let fm = FileManager.default
         let tmp = fm.temporaryDirectory.appendingPathComponent("xctest-agents-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
@@ -199,12 +295,17 @@ final class UpgradeRegressionTests: XCTestCase {
             INSERT INTO conversation_summaries VALUES ('top-1', 'Main Task A', 'CASCADE_RUN_STATUS_RUNNING', 0, '', 0, '2026-11-28 07:34:08.83818+00:00');
             INSERT INTO conversation_summaries VALUES ('sub-1', 'Subagent 1', 'CASCADE_RUN_STATUS_RUNNING', 1, 'top-1', 0, '2026-11-28 07:34:10.123456+00:00');
             INSERT INTO conversation_summaries VALUES ('sub-2', 'Nested Subagent', 'CASCADE_RUN_STATUS_RUNNING', 2, 'sub-1', 0, '2026-11-28 07:34:11.000+00:00');
-            INSERT INTO conversation_summaries VALUES ('top-2', 'Main Task B', 'CASCADE_RUN_STATUS_RUNNING', 0, '', 0, '2026-11-28 07:30:00+00:00');
+            INSERT INTO conversation_summaries VALUES ('top-2', 'Main Task B', 'CASCADE_RUN_STATUS_RUNNING', 0, '', 0, '2026-11-28 07:30:00');
+            INSERT INTO conversation_summaries VALUES ('corrupt-ts', 'Bad Timestamp', 'CASCADE_RUN_STATUS_RUNNING', 0, '', 0, 'not-a-timestamp');
             INSERT INTO conversation_summaries VALUES ('killed-1', 'Killed Task', 'CASCADE_RUN_STATUS_RUNNING', 0, '', 1, '2026-11-28 07:34:00+00:00');
             INSERT INTO conversation_summaries VALUES ('stale-1', 'Crash Leftover', 'CASCADE_RUN_STATUS_RUNNING', 0, '', 0, '2026-11-27 00:00:00+00:00');
             """
             XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
         }
+
+        // Verify timezone-less SQLite timestamp parses as UTC.
+        XCTAssertNotNil(RunningAgentDetector.parseSQLiteTimestamp("2026-11-28 07:30:00"))
+        XCTAssertNil(RunningAgentDetector.parseSQLiteTimestamp("not-a-timestamp"))
 
         let now = try XCTUnwrap(RunningAgentDetector.parseSQLiteTimestamp("2026-11-28 07:35:00.000+00:00"))
         let detector = RunningAgentDetector(
@@ -215,6 +316,23 @@ final class UpgradeRegressionTests: XCTestCase {
         XCTAssertEqual(live.totalCount, 2)
         XCTAssertEqual(live.desktopAgents.first(where: { $0.id == "top-1" })?.subagentCount, 2)
         XCTAssertEqual(live.desktopAgents.first(where: { $0.id == "top-2" })?.subagentCount, 0)
+        XCTAssertNil(live.desktopAgents.first(where: { $0.id == "corrupt-ts" }))
+
+        // Simulate SQLITE_BUSY by holding an EXCLUSIVE lock on another connection:
+        // detector must preserve last-known agents instead of flashing empty.
+        var lockDB: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbURL.path, &lockDB), SQLITE_OK)
+        if let lockDB {
+            defer {
+                _ = sqlite3_exec(lockDB, "ROLLBACK;", nil, nil, nil)
+                sqlite3_close(lockDB)
+            }
+            XCTAssertEqual(sqlite3_exec(lockDB, "BEGIN EXCLUSIVE;", nil, nil, nil), SQLITE_OK)
+            let whileBusy = detector.detect(desktopProcessAlive: true, cliProcessAlive: true, now: now)
+            XCTAssertEqual(whileBusy.totalCount, 2)
+        }
+
+        // Dead process clears cached running agents immediately.
         XCTAssertEqual(detector.detect(desktopProcessAlive: false, cliProcessAlive: false, now: now).totalCount, 0)
     }
 }

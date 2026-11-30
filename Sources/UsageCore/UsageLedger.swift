@@ -1,11 +1,11 @@
-import Darwin
 import Foundation
+import Synchronization
 
 /// Privacy-safe numeric-only local usage ledger (`usage-monitor-ledger-v1.json`).
 /// Stores only `(timestamp, model, inputTokens, cacheReadTokens, outputTokens)` per conversation ID
 /// — never prompts, replies, file paths, or credentials — so deleting old conversations from
 /// `~/.gemini/antigravity/brain/` never erases historical usage totals or cumulative API spend.
-public final class UsageLedger: @unchecked Sendable {
+public final class UsageLedger: Sendable {
     public struct CompactEntry: Codable, Sendable, Equatable {
         /// Epoch seconds (millisecond precision).
         public let t: Double
@@ -19,7 +19,8 @@ public final class UsageLedger: @unchecked Sendable {
         public let o: Int
 
         public init(from record: TranscriptRecord) {
-            self.t = (record.timestamp.timeIntervalSince1970 * 1000.0).rounded() / 1000.0
+            let raw = record.timestamp.timeIntervalSince1970
+            self.t = raw.isFinite ? (raw * 1000.0).rounded() / 1000.0 : 0
             self.m = record.model
             self.i = record.inputTokens
             self.c = record.cacheReadTokens
@@ -38,14 +39,31 @@ public final class UsageLedger: @unchecked Sendable {
         }
     }
 
-    private struct StorageFile: Codable {
+    private struct StorageFile: VersionedJSONPayload {
         var version: Int
         var updatedAt: Date
         var conversations: [String: [CompactEntry]]
     }
 
-    private struct VersionProbe: Decodable {
-        let version: Int
+    private struct State: Sendable {
+        var conversations: [String: [CompactEntry]] = [:]
+        var cachedRecords: [TranscriptRecord] = []
+        var loaded = false
+        var readOnlyFutureVersion = false
+        var hasUnflushedChanges = false
+        var lastFlushAt: Date = .distantPast
+        var mutationGeneration: UInt64 = 0
+
+        mutating func rebuildRecordCache() {
+            var rebuilt: [TranscriptRecord] = []
+            rebuilt.reserveCapacity(conversations.values.reduce(0) { $0 + $1.count })
+            for (convId, entries) in conversations {
+                for entry in entries {
+                    rebuilt.append(entry.toRecord(conversationId: convId))
+                }
+            }
+            cachedRecords = rebuilt
+        }
     }
 
     public static var defaultStorageDirectory: URL {
@@ -59,13 +77,8 @@ public final class UsageLedger: @unchecked Sendable {
     }
 
     public let fileURL: URL
-    private let lock = NSLock()
-    private var conversations: [String: [CompactEntry]] = [:]
-    private var cachedRecords: [TranscriptRecord] = []
-    private var loaded = false
-    private var readOnlyFutureVersion = false
-    private var hasUnflushedChanges = false
-    private var lastFlushAt: Date = .distantPast
+    private let state = Mutex<State>(State())
+    private let ioState = Mutex<UInt64>(0)
 
     public init(fileURL: URL = UsageLedger.defaultLedgerURL) {
         self.fileURL = fileURL
@@ -78,132 +91,130 @@ public final class UsageLedger: @unchecked Sendable {
         now: Date = Date(),
         forceFlush: Bool = false
     ) -> (records: [TranscriptRecord], conversationCount: Int) {
-        lock.lock()
-        defer { lock.unlock() }
+        let canPersist = ensureLoaded(now: now)
 
-        let canPersist = loadIfNeeded(now: now)
-        var mutated = false
+        let compactByConversation: [(String, [CompactEntry])] = liveByConversation.compactMap { convId, liveRecords in
+            guard !liveRecords.isEmpty else { return nil }
+            return (convId, liveRecords.map(CompactEntry.init(from:)))
+        }
 
-        for (convId, liveRecords) in liveByConversation where !liveRecords.isEmpty {
-            let compact = liveRecords.map(CompactEntry.init(from:))
-            if conversations[convId] != compact {
-                conversations[convId] = compact
-                hasUnflushedChanges = true
-                mutated = true
+        let (result, pendingFlush): ((records: [TranscriptRecord], conversationCount: Int), (StorageFile, UInt64)?) =
+            state.withLock { s in
+                var mutated = false
+                for (convId, compact) in compactByConversation {
+                    if s.conversations[convId] != compact {
+                        s.conversations[convId] = compact
+                        s.hasUnflushedChanges = true
+                        s.mutationGeneration &+= 1
+                        mutated = true
+                    }
+                }
+
+                if mutated || (s.cachedRecords.isEmpty && !s.conversations.isEmpty) {
+                    s.rebuildRecordCache()
+                }
+
+                let flushSnapshot: (StorageFile, UInt64)?
+                if canPersist && !s.readOnlyFutureVersion && s.hasUnflushedChanges,
+                   forceFlush || now.timeIntervalSince(s.lastFlushAt) >= 2.0 {
+                    flushSnapshot = (
+                        StorageFile(version: 1, updatedAt: now, conversations: s.conversations),
+                        s.mutationGeneration
+                    )
+                } else {
+                    flushSnapshot = nil
+                }
+
+                return ((s.cachedRecords, s.conversations.count), flushSnapshot)
             }
+
+        if let (payload, generation) = pendingFlush {
+            persist(payload: payload, generation: generation, now: now)
         }
 
-        if mutated || (cachedRecords.isEmpty && !conversations.isEmpty) {
-            rebuildRecordCache()
-        }
-
-        if canPersist && !readOnlyFutureVersion && hasUnflushedChanges {
-            if forceFlush || now.timeIntervalSince(lastFlushAt) >= 2.0 {
-                save(now: now)
-            }
-        }
-
-        return (cachedRecords, conversations.count)
+        return result
     }
 
     /// Synchronously flushes any pending buffered writes to disk (safe for `applicationWillTerminate`).
     public func flush(now: Date = Date()) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard loaded && !readOnlyFutureVersion && hasUnflushedChanges else { return }
-        save(now: now)
+        let pending: (StorageFile, UInt64)? = state.withLock { s in
+            guard s.loaded && !s.readOnlyFutureVersion && s.hasUnflushedChanges else { return nil }
+            return (
+                StorageFile(version: 1, updatedAt: now, conversations: s.conversations),
+                s.mutationGeneration
+            )
+        }
+        guard let (payload, generation) = pending else { return }
+        persist(payload: payload, generation: generation, now: now)
     }
 
-    /// Returns `true` when safe to persist back to disk; returns `false` on transient read I/O errors
-    /// so we never clobber an unreadable existing file with an empty in-memory map.
-    private func loadIfNeeded(now: Date) -> Bool {
-        if loaded { return true }
+    /// Returns `true` when safe to persist back to disk; returns `false` on symlink / transient read I/O errors
+    /// or future schema versions so we never clobber an unreadable or newer existing file.
+    private func ensureLoaded(now: Date) -> Bool {
+        if let already = state.withLock({ s -> Bool? in
+            s.loaded ? !s.readOnlyFutureVersion : nil
+        }) {
+            return already
+        }
 
-        var st = stat()
-        if lstat(fileURL.path, &st) != 0 {
-            if errno == ENOENT {
-                loaded = true
-                return true
+        return ioState.withLock { _ in
+            if let already = state.withLock({ s -> Bool? in
+                s.loaded ? !s.readOnlyFutureVersion : nil
+            }) {
+                return already
             }
-            return false
-        }
 
-        // Refuse to follow symlinks for security.
-        if (st.st_mode & S_IFMT) == S_IFLNK {
-            return false
-        }
+            let loadResult: VersionedJSONLoadResult<StorageFile> = VersionedJSONFileStore.load(
+                from: fileURL,
+                supportedVersion: 1,
+                now: now,
+                dateDecodingStrategy: .iso8601
+            )
 
-        let data: Data
-        do {
-            data = try Data(contentsOf: fileURL)
-        } catch {
-            // Transient I/O failure (e.g. EMFILE): do not mark loaded and do not overwrite.
-            return false
-        }
-
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        if let decoded = try? decoder.decode(StorageFile.self, from: data) {
-            if decoded.version == 1 {
-                self.conversations = decoded.conversations
-                rebuildRecordCache()
-                loaded = true
-                return true
+            return state.withLock { s in
+                switch loadResult {
+                case .empty:
+                    s.loaded = true
+                    return true
+                case .loaded(let decoded):
+                    s.conversations = decoded.conversations
+                    s.rebuildRecordCache()
+                    s.loaded = true
+                    return true
+                case .futureVersion:
+                    s.readOnlyFutureVersion = true
+                    s.loaded = true
+                    return false
+                case .unreadable:
+                    return false
+                }
             }
-            if decoded.version > 1 {
-                // Newer schema from a future version: keep read-only in memory, never downgrade/overwrite disk.
-                self.readOnlyFutureVersion = true
-                loaded = true
-                return false
-            }
-        } else if let probe = try? JSONDecoder().decode(VersionProbe.self, from: data), probe.version > 1 {
-            self.readOnlyFutureVersion = true
-            loaded = true
-            return false
         }
-
-        // File exists but is corrupted JSON -> back it up before rebuilding.
-        let backupURL = URL(fileURLWithPath: "\(fileURL.path).corrupt-\(Int(now.timeIntervalSince1970)).bak")
-        try? FileManager.default.moveItem(at: fileURL, to: backupURL)
-        loaded = true
-        return true
     }
 
-    private func rebuildRecordCache() {
-        var rebuilt: [TranscriptRecord] = []
-        rebuilt.reserveCapacity(conversations.values.reduce(0) { $0 + $1.count })
-        for (convId, entries) in conversations {
-            for entry in entries {
-                rebuilt.append(entry.toRecord(conversationId: convId))
-            }
-        }
-        cachedRecords = rebuilt
-    }
-
-    private func save(now: Date) {
-        let payload = StorageFile(version: 1, updatedAt: now, conversations: conversations)
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(payload) else { return }
-
-        let fm = FileManager.default
-        let dir = fileURL.deletingLastPathComponent()
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
-
-        // Refuse to write over a symlink target.
-        var st = stat()
-        if lstat(fileURL.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK {
+    private func persist(payload: StorageFile, generation: UInt64, now: Date) {
+        guard let data = VersionedJSONFileStore.encode(payload, dateEncodingStrategy: .iso8601) else {
             return
         }
 
-        do {
-            try data.write(to: fileURL, options: .atomic)
-            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
-            lastFlushAt = now
-            hasUnflushedChanges = false
-        } catch {
-            // Keep `hasUnflushedChanges = true` so subsequent refreshes or terminate flush retry automatically.
+        let wrote = ioState.withLock { lastPersisted -> Bool in
+            if generation < lastPersisted {
+                return false
+            }
+            guard VersionedJSONFileStore.saveData(data, to: fileURL) else {
+                return false
+            }
+            lastPersisted = generation
+            return true
+        }
+
+        if wrote {
+            state.withLock { s in
+                s.lastFlushAt = now
+                if s.mutationGeneration == generation {
+                    s.hasUnflushedChanges = false
+                }
+            }
         }
     }
 }

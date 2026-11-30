@@ -206,14 +206,15 @@ public struct UsageAggregator: Sendable {
             )) ?? firstOfMonth
         }
 
+        let thisMonthFirst = calendar.date(from: DateComponents(year: year, month: month, day: 1)) ?? now
         let thisMonthAnchor = clampedAnchor(year: year, month: month, day: rawDay)
         if now >= thisMonthAnchor {
-            let nextMonthDate = calendar.date(byAdding: .month, value: 1, to: DateComponents(calendar: calendar, year: year, month: month, day: 1).date ?? now) ?? now
+            let nextMonthDate = calendar.date(byAdding: .month, value: 1, to: thisMonthFirst) ?? now
             let nextComps = calendar.dateComponents([.year, .month], from: nextMonthDate)
             let nextAnchor = clampedAnchor(year: nextComps.year ?? year, month: nextComps.month ?? month, day: rawDay)
             return (thisMonthAnchor, nextAnchor.addingTimeInterval(-1))
         } else {
-            let prevMonthDate = calendar.date(byAdding: .month, value: -1, to: DateComponents(calendar: calendar, year: year, month: month, day: 1).date ?? now) ?? now
+            let prevMonthDate = calendar.date(byAdding: .month, value: -1, to: thisMonthFirst) ?? now
             let prevComps = calendar.dateComponents([.year, .month], from: prevMonthDate)
             let prevAnchor = clampedAnchor(year: prevComps.year ?? year, month: prevComps.month ?? month, day: rawDay)
             return (prevAnchor, thisMonthAnchor.addingTimeInterval(-1))
@@ -221,19 +222,30 @@ public struct UsageAggregator: Sendable {
     }
 
     private func makePeriodInfo(start: Date, end: Date, now: Date, fallbackTotalDays: Int) -> BillingPeriodInfo {
-        let totalSecs = max(86400, end.timeIntervalSince(start) + 1)
-        let totalDays = max(1, Int(round(totalSecs / 86400.0)))
-        let elapsedSecs = max(0, now.timeIntervalSince(start))
-        let currentDay = min(totalDays, max(1, Int(floor(elapsedSecs / 86400.0)) + 1))
-        let remainingSecs = max(0, end.timeIntervalSince(now))
-        let remainingDays = max(0, Int(ceil(remainingSecs / 86400.0)))
+        let safeFallback = max(1, fallbackTotalDays)
+        let rawTotalSecs = end.timeIntervalSince(start) + 1
+        let totalSecs = rawTotalSecs.isFinite ? max(86400, rawTotalSecs) : Double(safeFallback) * 86400.0
+        let totalDays = max(1, Self.safeInt(round(totalSecs / 86400.0), fallback: safeFallback))
+        let rawElapsedSecs = now.timeIntervalSince(start)
+        let elapsedSecs = rawElapsedSecs.isFinite ? max(0, rawElapsedSecs) : 0
+        let currentDay = min(totalDays, max(1, Self.safeInt(floor(elapsedSecs / 86400.0), fallback: 0) + 1))
+        let rawRemainingSecs = end.timeIntervalSince(now)
+        let remainingSecs = rawRemainingSecs.isFinite ? max(0, rawRemainingSecs) : 0
+        let remainingDays = max(0, Self.safeInt(ceil(remainingSecs / 86400.0), fallback: 0))
         return BillingPeriodInfo(
             start: start,
             end: end,
             currentDay: currentDay,
-            totalDays: totalDays > 0 ? totalDays : fallbackTotalDays,
+            totalDays: totalDays > 0 ? totalDays : safeFallback,
             remainingDays: remainingDays
         )
+    }
+
+    private static func safeInt(_ value: Double, fallback: Int) -> Int {
+        guard value.isFinite else { return fallback }
+        if value >= Double(Int.max) { return Int.max }
+        if value <= Double(Int.min) { return Int.min }
+        return Int(value)
     }
 
     private func summarize(_ records: [TranscriptRecord]) -> UsageWindowSummary {
@@ -341,15 +353,28 @@ public struct UsageAggregator: Sendable {
         return (sorted[mid - 1] + sorted[mid]) * 0.5
     }
 
-    private func buildDailyTrend(records: [TranscriptRecord], now: Date, days: Int) -> [DailyUsagePoint] {
-        let formatter = DateFormatter()
-        formatter.calendar = calendar
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = calendar.timeZone
-        formatter.dateFormat = "yyyy-MM-dd"
+    private func dayKey(for date: Date) -> String {
+        let comps = calendar.dateComponents([.year, .month, .day], from: date)
+        let year = max(0, comps.year ?? 0)
+        let month = max(0, comps.month ?? 0)
+        let day = max(0, comps.day ?? 0)
+        let yStr: String
+        if year >= 1000 {
+            yStr = "\(year)"
+        } else {
+            let raw = "\(year)"
+            yStr = String(repeating: "0", count: max(0, 4 - raw.count)) + raw
+        }
+        let mStr = month < 10 ? "0\(month)" : "\(month)"
+        let dStr = day < 10 ? "0\(day)" : "\(day)"
+        return "\(yStr)-\(mStr)-\(dStr)"
+    }
 
+    private func buildDailyTrend(records: [TranscriptRecord], now: Date, days: Int) -> [DailyUsagePoint] {
+        guard days > 0 else { return [] }
         let todayStart = calendar.startOfDay(for: now)
         var dayStarts: [Date] = []
+        dayStarts.reserveCapacity(days)
         for offset in stride(from: -(days - 1), through: 0, by: 1) {
             if let day = calendar.date(byAdding: .day, value: offset, to: todayStart) {
                 dayStarts.append(day)
@@ -367,7 +392,7 @@ public struct UsageAggregator: Sendable {
 
         var byDayKey: [String: Bucket] = [:]
         for record in records where record.timestamp >= earliestDay && record.timestamp <= now {
-            let key = formatter.string(from: record.timestamp)
+            let key = dayKey(for: record.timestamp)
             var bucket = byDayKey[key] ?? Bucket()
             bucket.uncached += record.inputTokens
             bucket.cacheRead += record.cacheReadTokens
@@ -383,7 +408,7 @@ public struct UsageAggregator: Sendable {
         }
 
         return dayStarts.map { day in
-            let key = formatter.string(from: day)
+            let key = dayKey(for: day)
             let bucket = byDayKey[key] ?? Bucket()
             return DailyUsagePoint(
                 dayKey: key,

@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Synchronization
 
 // MARK: - Safety Audit Models
 
@@ -54,7 +55,7 @@ public struct SafetyAuditEvent: Codable, Sendable, Equatable {
         rateLimited: Bool = false,
         reasonTag: String? = nil
     ) {
-        self.t = (t * 1000.0).rounded() / 1000.0
+        self.t = t.isFinite ? (t * 1_000_000.0).rounded() / 1_000_000.0 : 0
         self.s = s
         self.src = src
         self.trig = trig
@@ -71,10 +72,19 @@ public struct SafetyAuditEvent: Codable, Sendable, Equatable {
         Date(timeIntervalSince1970: t)
     }
 
-    /// Stable deduplication key across log re-reads / truncations.
+    /// Stable deduplication key across log re-reads / truncations (microsecond precision + Stage 1 reason tag).
     var dedupeKey: String {
-        let ms = Int64((t * 1000.0).rounded())
-        return "\(src.rawValue)|\(s.rawValue)|\(ms)|\(inChars)|\(outChars)|\(durMs)|\(trig ? 1 : 0)|\(fallback ? 1 : 0)|\(rateLimited ? 1 : 0)"
+        let safeT = t.isFinite ? t : 0
+        let scaled = (safeT * 1_000_000.0).rounded()
+        let us: Int64
+        if scaled >= Double(Int64.max) {
+            us = Int64.max
+        } else if scaled <= Double(Int64.min) {
+            us = Int64.min
+        } else {
+            us = Int64(scaled)
+        }
+        return "\(src.rawValue)|\(s.rawValue)|\(us)|\(inChars)|\(outChars)|\(durMs)|\(trig ? 1 : 0)|\(fallback ? 1 : 0)|\(rateLimited ? 1 : 0)|\(reasonTag ?? "")"
     }
 }
 
@@ -320,14 +330,7 @@ public enum SafetyAuditLogParser {
     /// Returns true if the given model identifier belongs to the Gemini 4 series
     /// (the only family subject to Antigravity's three-stage background safety audit pipeline).
     public static func isGemini4Model(_ rawModel: String?) -> Bool {
-        guard let rawModel, !rawModel.isEmpty else { return false }
-        let key = PricingCatalog.normalizePricingKey(rawModel)
-        return key.hasPrefix("gemini 4")
-            || key.contains("gemini 4")
-            || key.contains("neon")
-            || key.contains("hydrogen")
-            || key.contains("carbon")
-            || key.contains("argon")
+        PricingCatalog.isGemini4Model(rawModel)
     }
 
     /// Parses a chunk of raw log text incrementally, mutating `state` so multi-line calls split across
@@ -350,6 +353,9 @@ public enum SafetyAuditLogParser {
         } ?? (
             combined.contains("Monitor ")
                 || combined.contains("llm_monitor")
+                || combined.contains("sir_flash_lite")
+                || combined.contains("agy_tool_safety")
+                || combined.contains("severe_internal_risks_agy")
                 || combined.contains("RESOURCE_EXHAUSTED")
                 || combined.contains("429")
         )
@@ -372,8 +378,6 @@ public enum SafetyAuditLogParser {
         }
 
         var events: [SafetyAuditEvent] = []
-        let refYear = calendar.component(.year, from: referenceDate)
-        let refMonth = calendar.component(.month, from: referenceDate)
 
         for rawLine in lines {
             guard !rawLine.isEmpty else { continue }
@@ -393,7 +397,7 @@ public enum SafetyAuditLogParser {
 
             guard isMonitorLine || isRateLimitLine else { continue }
 
-            guard let header = parseGlogHeader(line, refYear: refYear, refMonth: refMonth, calendar: calendar) else {
+            guard let header = parseGlogHeader(line, referenceDate: referenceDate, calendar: calendar) else {
                 continue
             }
             let ts = header.timestamp
@@ -534,6 +538,9 @@ public enum SafetyAuditLogParser {
     private static let fastMarkers: [[UInt8]] = [
         Array("Monitor ".utf8),
         Array("llm_monitor".utf8),
+        Array("sir_flash_lite".utf8),
+        Array("agy_tool_safety".utf8),
+        Array("severe_internal_risks_agy".utf8),
         Array("RESOURCE_EXHAUSTED".utf8),
         Array("status 429".utf8),
         Array("HTTP 429".utf8),
@@ -585,8 +592,7 @@ public enum SafetyAuditLogParser {
     /// `I1130 10:56:03.116635 1597865 llm_monitor.go:636] ...`
     static func parseGlogHeader(
         _ line: String,
-        refYear: Int,
-        refMonth: Int,
+        referenceDate: Date,
         calendar: Calendar
     ) -> GlogHeader? {
         guard let bracketRange = line.range(of: "] ") else { return nil }
@@ -631,28 +637,34 @@ public enum SafetyAuditLogParser {
         guard let second = Int(secParts[0]) else { return nil }
         let fracSeconds: Double
         if secParts.count == 2 {
-            let fracStr = String(secParts[1])
-            let denom = pow(10.0, Double(fracStr.count))
-            fracSeconds = (Double(fracStr) ?? 0) / max(1.0, denom)
+            // Clamp fractional digits to 9 (nanosecond resolution) so absurd digit strings
+            // can never overflow `pow(10, n)` into Inf/NaN.
+            let digits = secParts[1].prefix(while: \.isNumber).prefix(9)
+            if !digits.isEmpty, let fracVal = Double(digits) {
+                let denom = pow(10.0, Double(digits.count))
+                let computed = fracVal / max(1.0, denom)
+                fracSeconds = computed.isFinite ? computed : 0
+            } else {
+                fracSeconds = 0
+            }
         } else {
             fracSeconds = 0
         }
 
-        var year = refYear
-        if month > refMonth + 1 {
-            year -= 1
-        } else if refMonth == 12 && month == 1 {
-            year += 1
-        }
-
+        let refYear = calendar.component(.year, from: referenceDate)
         var comps = DateComponents()
-        comps.year = year
+        comps.year = refYear
         comps.month = month
         comps.day = day
         comps.hour = hour
         comps.minute = minute
         comps.second = second
-        guard let baseDate = calendar.date(from: comps) else { return nil }
+        guard var baseDate = calendar.date(from: comps) else { return nil }
+        if baseDate > referenceDate.addingTimeInterval(86_400) {
+            comps.year = refYear - 1
+            guard let prevYearDate = calendar.date(from: comps) else { return nil }
+            baseDate = prevYearDate
+        }
         return GlogHeader(
             timestamp: baseDate.timeIntervalSince1970 + fracSeconds,
             tid: String(tidTok),
@@ -720,7 +732,11 @@ public enum SafetyAuditLogParser {
             default: break
             }
         }
-        return max(0, Int((totalSeconds * 1000.0).rounded()))
+        let ms = totalSeconds * 1000.0
+        guard ms.isFinite && ms > 0 else { return 0 }
+        let rounded = ms.rounded()
+        if rounded >= Double(Int.max) { return Int.max }
+        return max(0, Int(rounded))
     }
 
     /// Only retains known Stage 1 structural rule labels (never arbitrary command strings or paths).
@@ -756,7 +772,10 @@ public enum SafetyAuditLogParser {
 
     public static func estimateTokens(fromChars chars: Int) -> Int {
         guard chars > 0 else { return 0 }
-        return Int((Double(chars) / charsPerToken).rounded())
+        let est = (Double(chars) / charsPerToken).rounded()
+        guard est.isFinite && est > 0 else { return 0 }
+        if est >= Double(Int.max) { return Int.max }
+        return Int(est)
     }
 
     public static func estimateEventCostUSD(
@@ -785,7 +804,7 @@ public enum SafetyAuditLogParser {
 
 public struct SafetyAuditAggregator: Sendable {
     private let pricing: PricingCatalog
-    private let calendar: Calendar
+    let calendar: Calendar
 
     public init(pricing: PricingCatalog = .default, calendar: Calendar = .current) {
         self.pricing = pricing
@@ -840,7 +859,9 @@ public struct SafetyAuditAggregator: Sendable {
         for ev in events {
             guard ev.t <= nowEpoch else { continue }
             let d = ev.timestamp
-            if earliestDate == nil || d < earliestDate! {
+            if let existing = earliestDate {
+                if d < existing { earliestDate = d }
+            } else {
                 earliestDate = d
             }
             if ev.t >= fiveHourEpoch { fiveHourEvents.append(ev) }
@@ -849,12 +870,19 @@ public struct SafetyAuditAggregator: Sendable {
             if ev.t >= monthEpoch { monthEvents.append(ev) }
 
             if ev.s == .stage2 || ev.s == .stage3 {
-                if lastCloudAuditAt == nil || d > lastCloudAuditAt! {
+                if let existing = lastCloudAuditAt {
+                    if d > existing { lastCloudAuditAt = d }
+                } else {
                     lastCloudAuditAt = d
                 }
             }
             if ev.s == .stage3 {
-                if lastStage3At == nil || d > lastStage3At! {
+                if let existing = lastStage3At {
+                    if d > existing {
+                        lastStage3At = d
+                        lastStage3Chars = ev.inChars
+                    }
+                } else {
                     lastStage3At = d
                     lastStage3Chars = ev.inChars
                 }
@@ -1018,24 +1046,37 @@ public struct SafetyAuditAggregator: Sendable {
 /// Incrementally tails local Antigravity Desktop and CLI/ACP log files strictly read-only,
 /// and persists deduplicated numeric telemetry under `~/Library/Application Support/AntigravityUsageMonitor/`
 /// so restarting Antigravity (which truncates `language_server.log`) never erases today's or this week's audit history.
-public final class SafetyAuditMonitor: @unchecked Sendable {
-    private struct StorageFile: Codable {
+public final class SafetyAuditMonitor: Sendable {
+    private static let headFingerprintCap = 256
+    private static let maxPendingTailBytes = 4 * 1024 * 1024
+
+    private struct StorageFile: VersionedJSONPayload {
         var version: Int
         var updatedAt: Date
         var events: [SafetyAuditEvent]
     }
 
-    private struct VersionProbe: Decodable {
-        let version: Int
-    }
-
-    private struct FileCursor {
+    private struct FileCursor: Sendable {
         var inode: UInt64
         var byteOffset: UInt64
         var mtimeSec: Int
         var mtimeNsec: Int
         var headFingerprint: UInt64
+        var headFingerprintLength: Int
+        var pendingTailBytes: [UInt8]
         var parseState: SafetyAuditLogParser.ParseState
+    }
+
+    private struct State: Sendable {
+        var cursors: [String: FileCursor] = [:]
+        var events: [SafetyAuditEvent] = []
+        var seenKeys: Set<String> = []
+        var loadedLedger = false
+        var readOnlyFutureVersion = false
+        var hasUnflushedChanges = false
+        var lastFlushAt: Date = .distantPast
+        var lastCLIDirScanAt: Date = .distantPast
+        var mutationGeneration: UInt64 = 0
     }
 
     public static var defaultDesktopLogURL: URL {
@@ -1057,18 +1098,11 @@ public final class SafetyAuditMonitor: @unchecked Sendable {
     public let cliLogDirectory: URL
     public let ledgerURL: URL
 
-    private let lock = NSLock()
     private let aggregator: SafetyAuditAggregator
     private let retentionDays: Double = 60.0
-
-    private var cursors: [String: FileCursor] = [:]
-    private var events: [SafetyAuditEvent] = []
-    private var seenKeys: Set<String> = []
-    private var loadedLedger = false
-    private var readOnlyFutureVersion = false
-    private var hasUnflushedChanges = false
-    private var lastFlushAt: Date = .distantPast
-    private var lastCLIDirScanAt: Date = .distantPast
+    private let state = Mutex<State>(State())
+    private let ioState = Mutex<UInt64>(0)
+    private let scanLock = Mutex<Void>(())
 
     public init(
         desktopLogURL: URL = SafetyAuditMonitor.defaultDesktopLogURL,
@@ -1081,6 +1115,11 @@ public final class SafetyAuditMonitor: @unchecked Sendable {
         self.cliLogDirectory = cliLogDirectory
         self.ledgerURL = ledgerURL
         self.aggregator = SafetyAuditAggregator(pricing: pricing, calendar: calendar)
+    }
+
+    /// Exposed internally for tests verifying cursor pruning of deleted/stale CLI logs.
+    var trackedCursorPaths: Set<String> {
+        state.withLock { Set($0.cursors.keys) }
     }
 
     /// Lightweight `lstat` signature for the active Desktop log file so the 3-second fast poll
@@ -1100,36 +1139,67 @@ public final class SafetyAuditMonitor: @unchecked Sendable {
         includeCLIDirectory: Bool = true,
         forceFlush: Bool = false
     ) -> SafetyAuditReport {
-        lock.lock()
-        defer { lock.unlock() }
+        let canPersist = ensureLedgerLoaded(now: now)
 
-        let canPersist = loadLedgerIfNeeded(now: now)
-        var addedAny = false
+        let (eventsSnapshot, pendingFlush): ([SafetyAuditEvent], (StorageFile, UInt64)?) = scanLock.withLock { _ in
+            let (initialCursors, lastCLIScan) = state.withLock { s in
+                (s.cursors, s.lastCLIDirScanAt)
+            }
 
-        if scanLogFile(url: desktopLogURL, source: .desktop, now: now) {
-            addedAny = true
-        }
+            var cursors = initialCursors
+            var parsedEvents: [SafetyAuditEvent] = []
 
-        if includeCLIDirectory || now.timeIntervalSince(lastCLIDirScanAt) >= 20.0 {
-            lastCLIDirScanAt = now
-            if scanCLILogDirectory(now: now) {
-                addedAny = true
+            let desktopEvents = scanLogFile(url: desktopLogURL, source: .desktop, cursors: &cursors)
+            parsedEvents.append(contentsOf: desktopEvents)
+
+            let shouldScanCLI = includeCLIDirectory || now.timeIntervalSince(lastCLIScan) >= 20.0
+            if shouldScanCLI {
+                let cliEvents = scanCLILogDirectory(now: now, cursors: &cursors)
+                parsedEvents.append(contentsOf: cliEvents)
+            }
+
+            return state.withLock { s in
+                s.cursors = cursors
+                if shouldScanCLI {
+                    s.lastCLIDirScanAt = now
+                }
+
+                var addedAny = false
+                for ev in parsedEvents {
+                    let key = ev.dedupeKey
+                    if s.seenKeys.insert(key).inserted {
+                        s.events.append(ev)
+                        addedAny = true
+                    }
+                }
+
+                if addedAny {
+                    pruneOldEvents(in: &s, now: now)
+                    s.hasUnflushedChanges = true
+                    s.mutationGeneration &+= 1
+                }
+
+                let flushSnapshot: (StorageFile, UInt64)?
+                if canPersist && !s.readOnlyFutureVersion && s.hasUnflushedChanges,
+                   forceFlush || now.timeIntervalSince(s.lastFlushAt) >= 3.0 {
+                    flushSnapshot = (
+                        StorageFile(version: 1, updatedAt: now, events: s.events),
+                        s.mutationGeneration
+                    )
+                } else {
+                    flushSnapshot = nil
+                }
+
+                return (s.events, flushSnapshot)
             }
         }
 
-        if addedAny {
-            pruneOldEvents(now: now)
-            hasUnflushedChanges = true
-        }
-
-        if canPersist && !readOnlyFutureVersion && hasUnflushedChanges {
-            if forceFlush || now.timeIntervalSince(lastFlushAt) >= 3.0 {
-                saveLedger(now: now)
-            }
+        if let (payload, generation) = pendingFlush {
+            persistLedger(payload: payload, generation: generation, now: now)
         }
 
         return aggregator.aggregate(
-            events: events,
+            events: eventsSnapshot,
             now: now,
             officialFiveHourResetTime: officialFiveHourResetTime,
             officialWeeklyResetTime: officialWeeklyResetTime,
@@ -1138,24 +1208,35 @@ public final class SafetyAuditMonitor: @unchecked Sendable {
     }
 
     public func flush(now: Date = Date()) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard loadedLedger && !readOnlyFutureVersion && hasUnflushedChanges else { return }
-        saveLedger(now: now)
+        let pending: (StorageFile, UInt64)? = state.withLock { s in
+            guard s.loadedLedger && !s.readOnlyFutureVersion && s.hasUnflushedChanges else { return nil }
+            return (
+                StorageFile(version: 1, updatedAt: now, events: s.events),
+                s.mutationGeneration
+            )
+        }
+        guard let (payload, generation) = pending else { return }
+        persistLedger(payload: payload, generation: generation, now: now)
     }
 
-    private func scanCLILogDirectory(now: Date) -> Bool {
+    private func scanCLILogDirectory(now: Date, cursors: inout [String: FileCursor]) -> [SafetyAuditEvent] {
         let fm = FileManager.default
+        let desktopPath = desktopLogURL.path
+
         guard let entries = try? fm.contentsOfDirectory(
             at: cliLogDirectory,
-            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey],
             options: [.skipsHiddenFiles]
         ) else {
-            return false
+            if !fm.fileExists(atPath: cliLogDirectory.path) {
+                cursors = cursors.filter { $0.key == desktopPath }
+            }
+            return []
         }
 
         let cutoff = now.addingTimeInterval(-14 * 24 * 3600)
-        var added = false
+        var activeCLIPaths = Set<String>()
+        var collected: [SafetyAuditEvent] = []
 
         for url in entries {
             let name = url.lastPathComponent
@@ -1163,26 +1244,57 @@ public final class SafetyAuditMonitor: @unchecked Sendable {
                   (name.hasPrefix("cli-") || name.hasPrefix("acp-server-")) else {
                 continue
             }
-            guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey]),
-                  vals.isRegularFile == true else {
+            guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey]),
+                  vals.isRegularFile == true,
+                  vals.isSymbolicLink != true else {
                 continue
             }
             if let mtime = vals.contentModificationDate, mtime < cutoff {
                 continue
             }
-            if scanLogFile(url: url, source: .cli, now: now) {
-                added = true
-            }
+            activeCLIPaths.insert(url.path)
+            let evs = scanLogFile(url: url, source: .cli, cursors: &cursors)
+            collected.append(contentsOf: evs)
         }
 
-        return added
+        // Prune expired or deleted CLI/ACP log cursors so long-running sessions never leak memory.
+        cursors = cursors.filter { path, _ in
+            path == desktopPath || activeCLIPaths.contains(path)
+        }
+
+        return collected
     }
 
-    private func scanLogFile(url: URL, source: SafetyAuditSource, now: Date) -> Bool {
+    private func scanLogFile(
+        url: URL,
+        source: SafetyAuditSource,
+        cursors: inout [String: FileCursor]
+    ) -> [SafetyAuditEvent] {
         let path = url.path
+        var lst = stat()
+        guard lstat(path, &lst) == 0 else { return [] }
+        guard (lst.st_mode & S_IFMT) == S_IFREG else { return [] }
+
+        let lInode = UInt64(lst.st_ino)
+        let lFileSize = UInt64(max(0, lst.st_size))
+        let lMtimeSec = lst.st_mtimespec.tv_sec
+        let lMtimeNsec = lst.st_mtimespec.tv_nsec
+
+        if let existing = cursors[path],
+           existing.inode == lInode,
+           existing.byteOffset == lFileSize,
+           existing.mtimeSec == lMtimeSec,
+           existing.mtimeNsec == lMtimeNsec {
+            return []
+        }
+
+        // Open without following symlinks and re-stat the descriptor to eliminate TOCTOU.
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return [] }
+        defer { _ = Darwin.close(fd) }
+
         var st = stat()
-        guard lstat(path, &st) == 0 else { return false }
-        guard (st.st_mode & S_IFMT) == S_IFREG else { return false }
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return [] }
 
         let inode = UInt64(st.st_ino)
         let fileSize = UInt64(max(0, st.st_size))
@@ -1195,24 +1307,41 @@ public final class SafetyAuditMonitor: @unchecked Sendable {
             mtimeSec: 0,
             mtimeNsec: 0,
             headFingerprint: 0,
+            headFingerprintLength: 0,
+            pendingTailBytes: [],
             parseState: .init()
         )
 
         if cursor.inode == inode && cursor.byteOffset == fileSize
             && cursor.mtimeSec == mtimeSec && cursor.mtimeNsec == mtimeNsec {
-            return false
+            return []
         }
 
-        guard let handle = try? FileHandle(forReadingFrom: url) else {
-            return false
-        }
-        defer { try? handle.close() }
+        let headData = VersionedJSONFileStore.preadBytes(
+            fd: fd,
+            offset: 0,
+            maxCount: Self.headFingerprintCap
+        ) ?? Data()
 
-        let currentHeadFingerprint = Self.readHeadFingerprint(handle: handle)
+        let headMismatch: Bool
+        if cursor.byteOffset > 0 && cursor.headFingerprintLength > 0 {
+            let compareLen = min(cursor.headFingerprintLength, Self.headFingerprintCap)
+            if headData.count < compareLen {
+                headMismatch = true
+            } else {
+                let prefixHash = VersionedJSONFileStore.fnv1a64(headData.prefix(compareLen))
+                headMismatch = (prefixHash != cursor.headFingerprint)
+            }
+        } else {
+            headMismatch = false
+        }
+
+        let upgradedHash = VersionedJSONFileStore.fnv1a64(headData)
+        let upgradedLen = headData.count
 
         let wasRewritten = cursor.inode != inode
             || fileSize < cursor.byteOffset
-            || (cursor.byteOffset > 0 && cursor.headFingerprint != currentHeadFingerprint)
+            || headMismatch
 
         if wasRewritten {
             cursor = FileCursor(
@@ -1220,7 +1349,9 @@ public final class SafetyAuditMonitor: @unchecked Sendable {
                 byteOffset: 0,
                 mtimeSec: mtimeSec,
                 mtimeNsec: mtimeNsec,
-                headFingerprint: currentHeadFingerprint,
+                headFingerprint: upgradedHash,
+                headFingerprintLength: upgradedLen,
+                pendingTailBytes: [],
                 parseState: .init()
             )
         }
@@ -1228,40 +1359,67 @@ public final class SafetyAuditMonitor: @unchecked Sendable {
         guard fileSize > cursor.byteOffset else {
             cursor.mtimeSec = mtimeSec
             cursor.mtimeNsec = mtimeNsec
-            cursor.headFingerprint = currentHeadFingerprint
+            cursor.headFingerprint = upgradedHash
+            cursor.headFingerprintLength = upgradedLen
             cursors[path] = cursor
-            return false
-        }
-
-        do {
-            try handle.seek(toOffset: cursor.byteOffset)
-        } catch {
-            return false
+            return []
         }
 
         let refDate = Date(timeIntervalSince1970: TimeInterval(mtimeSec))
         let chunkSize = 1_048_576
         var offset = cursor.byteOffset
         var parseState = cursor.parseState
-        var added = false
+        var pendingTailBytes = cursor.pendingTailBytes
+        var collected: [SafetyAuditEvent] = []
 
         while offset < fileSize {
             let remaining = Int(min(UInt64(chunkSize), fileSize - offset))
             guard remaining > 0 else { break }
-            guard let data = try? handle.read(upToCount: remaining), !data.isEmpty else { break }
-            offset += UInt64(data.count)
-            let text = String(decoding: data, as: UTF8.self)
-            let parsed = SafetyAuditLogParser.parseChunk(
-                text,
-                source: source,
-                referenceDate: refDate,
-                state: &parseState
-            )
-            for ev in parsed {
-                let key = ev.dedupeKey
-                if seenKeys.insert(key).inserted {
-                    events.append(ev)
-                    added = true
+            guard let chunkData = VersionedJSONFileStore.preadBytes(
+                fd: fd,
+                offset: off_t(offset),
+                maxCount: remaining
+            ), !chunkData.isEmpty else {
+                break
+            }
+            offset += UInt64(chunkData.count)
+
+            let working: Data
+            if pendingTailBytes.isEmpty {
+                working = chunkData
+            } else {
+                var merged = Data(capacity: pendingTailBytes.count + chunkData.count)
+                merged.append(contentsOf: pendingTailBytes)
+                merged.append(chunkData)
+                working = merged
+            }
+
+            // Split strictly at the last newline byte (0x0A) before UTF-8 decoding so 1MB chunk
+            // boundaries never slice multi-byte UTF-8 sequences such as `µ` (0xC2 0xB5) or CJK characters.
+            if let lastNL = working.lastIndex(of: 0x0A) {
+                let completeSlice = working[working.startIndex...lastNL]
+                let tailStart = working.index(after: lastNL)
+                if tailStart < working.endIndex {
+                    let tailSlice = working[tailStart...]
+                    pendingTailBytes = tailSlice.count <= Self.maxPendingTailBytes ? Array(tailSlice) : []
+                } else {
+                    pendingTailBytes = []
+                }
+
+                let text = String(decoding: completeSlice, as: UTF8.self)
+                let parsed = SafetyAuditLogParser.parseChunk(
+                    text,
+                    source: source,
+                    referenceDate: refDate,
+                    calendar: aggregator.calendar,
+                    state: &parseState
+                )
+                collected.append(contentsOf: parsed)
+            } else {
+                if working.count <= Self.maxPendingTailBytes {
+                    pendingTailBytes = Array(working)
+                } else {
+                    pendingTailBytes = []
                 }
             }
         }
@@ -1269,106 +1427,86 @@ public final class SafetyAuditMonitor: @unchecked Sendable {
         cursor.byteOffset = offset
         cursor.mtimeSec = mtimeSec
         cursor.mtimeNsec = mtimeNsec
-        cursor.headFingerprint = currentHeadFingerprint
+        cursor.headFingerprint = upgradedHash
+        cursor.headFingerprintLength = upgradedLen
+        cursor.pendingTailBytes = pendingTailBytes
         cursor.parseState = parseState
         cursors[path] = cursor
-        return added
+        return collected
     }
 
-    /// Computes a fast FNV-1a 64-bit hash over the first 256 bytes of a log file
-    /// to detect same-inode truncations/overwrites even when the rewritten file grows larger than the old offset.
-    private static func readHeadFingerprint(handle: FileHandle) -> UInt64 {
-        do {
-            try handle.seek(toOffset: 0)
-            guard let head = try handle.read(upToCount: 256), !head.isEmpty else {
-                return 0
-            }
-            var hash: UInt64 = 14_695_981_039_346_656_037
-            for byte in head {
-                hash ^= UInt64(byte)
-                hash &*= 1_099_511_628_211
-            }
-            return hash
-        } catch {
-            return 0
-        }
-    }
-
-    private func pruneOldEvents(now: Date) {
+    private func pruneOldEvents(in s: inout State, now: Date) {
         let cutoff = now.timeIntervalSince1970 - retentionDays * 86_400.0
-        guard events.contains(where: { $0.t < cutoff }) else { return }
-        events.removeAll { $0.t < cutoff }
-        seenKeys = Set(events.map(\.dedupeKey))
+        guard s.events.contains(where: { $0.t < cutoff }) else { return }
+        s.events.removeAll { $0.t < cutoff }
+        s.seenKeys = Set(s.events.map(\.dedupeKey))
     }
 
-    private func loadLedgerIfNeeded(now: Date) -> Bool {
-        if loadedLedger { return true }
+    private func ensureLedgerLoaded(now: Date) -> Bool {
+        if let already = state.withLock({ s -> Bool? in
+            s.loadedLedger ? !s.readOnlyFutureVersion : nil
+        }) {
+            return already
+        }
 
-        var st = stat()
-        if lstat(ledgerURL.path, &st) != 0 {
-            if errno == ENOENT {
-                loadedLedger = true
-                return true
+        return ioState.withLock { _ in
+            if let already = state.withLock({ s -> Bool? in
+                s.loadedLedger ? !s.readOnlyFutureVersion : nil
+            }) {
+                return already
             }
-            return false
-        }
-        if (st.st_mode & S_IFMT) == S_IFLNK {
-            return false
-        }
 
-        guard let data = try? Data(contentsOf: ledgerURL) else {
-            return false
-        }
+            let loadResult: VersionedJSONLoadResult<StorageFile> = VersionedJSONFileStore.load(
+                from: ledgerURL,
+                supportedVersion: 1,
+                now: now,
+                dateDecodingStrategy: .iso8601
+            )
 
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        if let decoded = try? decoder.decode(StorageFile.self, from: data) {
-            if decoded.version == 1 {
-                self.events = decoded.events
-                self.seenKeys = Set(decoded.events.map(\.dedupeKey))
-                self.loadedLedger = true
-                return true
+            return state.withLock { s in
+                switch loadResult {
+                case .empty:
+                    s.loadedLedger = true
+                    return true
+                case .loaded(let decoded):
+                    s.events = decoded.events
+                    s.seenKeys = Set(decoded.events.map(\.dedupeKey))
+                    s.loadedLedger = true
+                    return true
+                case .futureVersion:
+                    s.readOnlyFutureVersion = true
+                    s.loadedLedger = true
+                    return false
+                case .unreadable:
+                    return false
+                }
             }
-            if decoded.version > 1 {
-                self.readOnlyFutureVersion = true
-                self.loadedLedger = true
-                return false
-            }
-        } else if let probe = try? JSONDecoder().decode(VersionProbe.self, from: data), probe.version > 1 {
-            self.readOnlyFutureVersion = true
-            self.loadedLedger = true
-            return false
         }
-
-        let backupURL = URL(fileURLWithPath: "\(ledgerURL.path).corrupt-\(Int(now.timeIntervalSince1970)).bak")
-        try? FileManager.default.moveItem(at: ledgerURL, to: backupURL)
-        loadedLedger = true
-        return true
     }
 
-    private func saveLedger(now: Date) {
-        let payload = StorageFile(version: 1, updatedAt: now, events: events)
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(payload) else { return }
-
-        let fm = FileManager.default
-        let dir = ledgerURL.deletingLastPathComponent()
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
-
-        var st = stat()
-        if lstat(ledgerURL.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK {
+    private func persistLedger(payload: StorageFile, generation: UInt64, now: Date) {
+        guard let data = VersionedJSONFileStore.encode(payload, dateEncodingStrategy: .iso8601) else {
             return
         }
 
-        do {
-            try data.write(to: ledgerURL, options: .atomic)
-            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: ledgerURL.path)
-            lastFlushAt = now
-            hasUnflushedChanges = false
-        } catch {
-            // Retain dirty flag for next flush cycle.
+        let wrote = ioState.withLock { lastPersisted -> Bool in
+            if generation < lastPersisted {
+                return false
+            }
+            guard VersionedJSONFileStore.saveData(data, to: ledgerURL) else {
+                return false
+            }
+            lastPersisted = generation
+            return true
+        }
+
+        if wrote {
+            state.withLock { s in
+                s.lastFlushAt = now
+                if s.mutationGeneration == generation {
+                    s.hasUnflushedChanges = false
+                }
+            }
         }
     }
 }

@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import SQLite3
+import Synchronization
 
 public enum RunningAgentSource: String, Sendable, Equatable {
     case desktop
@@ -57,6 +58,33 @@ public struct RunningAgentSummary: Sendable, Equatable {
 /// Read-only detector for currently running Antigravity desktop & CLI agents
 /// via the local `conversation_summaries.db` SQLite databases (zero private APIs, zero third-party deps).
 public struct RunningAgentDetector: Sendable {
+    private final class LastKnownCache: Sendable {
+        private let state = Mutex<[String: [RunningAgentInfo]]>([:])
+
+        func get(for path: String, cutoff: Date) -> [RunningAgentInfo] {
+            state.withLock { map in
+                (map[path] ?? []).filter { info in
+                    guard let ts = info.lastModifiedAt else { return false }
+                    return ts >= cutoff
+                }
+            }
+        }
+
+        func set(_ agents: [RunningAgentInfo], for path: String) {
+            state.withLock { $0[path] = agents }
+        }
+
+        func clear(for path: String) {
+            state.withLock { _ = $0.removeValue(forKey: path) }
+        }
+    }
+
+    private enum QueryOutcome {
+        case success([RunningAgentInfo])
+        case busy
+        case unavailable
+    }
+
     public static var defaultDesktopDatabaseURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".gemini/antigravity/conversation_summaries.db", isDirectory: false)
@@ -69,6 +97,7 @@ public struct RunningAgentDetector: Sendable {
 
     public let desktopDatabaseURL: URL
     public let cliDatabaseURL: URL
+    private let cache = LastKnownCache()
 
     public init(
         desktopDatabaseURL: URL = RunningAgentDetector.defaultDesktopDatabaseURL,
@@ -84,13 +113,47 @@ public struct RunningAgentDetector: Sendable {
         now: Date = Date(),
         maxStaleSeconds: TimeInterval = 6 * 3600
     ) -> RunningAgentSummary {
-        let desktop = desktopProcessAlive
-            ? queryRunningAgents(at: desktopDatabaseURL, source: .desktop, now: now, maxStaleSeconds: maxStaleSeconds)
-            : []
-        let cli = cliProcessAlive
-            ? queryRunningAgents(at: cliDatabaseURL, source: .cli, now: now, maxStaleSeconds: maxStaleSeconds)
-            : []
+        let desktop = detectSource(
+            at: desktopDatabaseURL,
+            source: .desktop,
+            processAlive: desktopProcessAlive,
+            now: now,
+            maxStaleSeconds: maxStaleSeconds
+        )
+        let cli = detectSource(
+            at: cliDatabaseURL,
+            source: .cli,
+            processAlive: cliProcessAlive,
+            now: now,
+            maxStaleSeconds: maxStaleSeconds
+        )
         return RunningAgentSummary(desktopAgents: desktop, cliAgents: cli)
+    }
+
+    private func detectSource(
+        at url: URL,
+        source: RunningAgentSource,
+        processAlive: Bool,
+        now: Date,
+        maxStaleSeconds: TimeInterval
+    ) -> [RunningAgentInfo] {
+        guard processAlive else {
+            cache.clear(for: url.path)
+            return []
+        }
+
+        let cutoff = now.addingTimeInterval(-maxStaleSeconds)
+        switch queryRunningAgents(at: url, source: source, cutoff: cutoff) {
+        case .success(let agents):
+            cache.set(agents, for: url.path)
+            return agents
+        case .busy:
+            // Preserve last known non-stale agents when SQLite is momentarily locked by writer.
+            return cache.get(for: url.path, cutoff: cutoff)
+        case .unavailable:
+            cache.clear(for: url.path)
+            return []
+        }
     }
 
     private struct RawRow {
@@ -98,25 +161,25 @@ public struct RunningAgentDetector: Sendable {
         let title: String
         let nestingDepth: Int
         let parentId: String
-        let lastModifiedAt: Date?
+        let lastModifiedAt: Date
     }
 
     private func queryRunningAgents(
         at url: URL,
         source: RunningAgentSource,
-        now: Date,
-        maxStaleSeconds: TimeInterval
-    ) -> [RunningAgentInfo] {
+        cutoff: Date
+    ) -> QueryOutcome {
         var st = stat()
         guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
-            return []
+            return .unavailable
         }
 
         var db: OpaquePointer?
         let openFlags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
-        guard sqlite3_open_v2(url.path, &db, openFlags, nil) == SQLITE_OK, let db else {
+        let openRC = sqlite3_open_v2(url.path, &db, openFlags, nil)
+        guard openRC == SQLITE_OK, let db else {
             if let db { sqlite3_close(db) }
-            return []
+            return (openRC == SQLITE_BUSY || openRC == SQLITE_LOCKED) ? .busy : .unavailable
         }
         defer { sqlite3_close(db) }
 
@@ -130,36 +193,45 @@ public struct RunningAgentDetector: Sendable {
         """
 
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-            return []
+        let prepRC = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+        guard prepRC == SQLITE_OK, let stmt else {
+            return (prepRC == SQLITE_BUSY || prepRC == SQLITE_LOCKED) ? .busy : .unavailable
         }
         defer { sqlite3_finalize(stmt) }
 
         var rows: [RawRow] = []
-        let cutoff = now.addingTimeInterval(-maxStaleSeconds)
+        var stepRC: Int32 = SQLITE_OK
+        while true {
+            stepRC = sqlite3_step(stmt)
+            if stepRC == SQLITE_ROW {
+                let id = Self.columnText(stmt, index: 0)
+                guard !id.isEmpty else { continue }
+                let title = Self.columnText(stmt, index: 1).trimmingCharacters(in: .whitespacesAndNewlines)
+                let depth = Int(sqlite3_column_int(stmt, 2))
+                let parentId = Self.columnText(stmt, index: 3)
+                let rawTime = Self.columnText(stmt, index: 4)
 
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let id = Self.columnText(stmt, index: 0)
-            guard !id.isEmpty else { continue }
-            let title = Self.columnText(stmt, index: 1).trimmingCharacters(in: .whitespacesAndNewlines)
-            let depth = Int(sqlite3_column_int(stmt, 2))
-            let parentId = Self.columnText(stmt, index: 3)
-            let rawTime = Self.columnText(stmt, index: 4)
-            let parsedTime = Self.parseSQLiteTimestamp(rawTime)
+                // Treat unparseable or missing timestamps as stale rather than immortal running rows.
+                guard let parsedTime = Self.parseSQLiteTimestamp(rawTime), parsedTime >= cutoff else {
+                    continue
+                }
 
-            if let parsedTime, parsedTime < cutoff {
-                continue
-            }
-
-            rows.append(
-                RawRow(
-                    id: id,
-                    title: title,
-                    nestingDepth: depth,
-                    parentId: parentId,
-                    lastModifiedAt: parsedTime
+                rows.append(
+                    RawRow(
+                        id: id,
+                        title: title,
+                        nestingDepth: depth,
+                        parentId: parentId,
+                        lastModifiedAt: parsedTime
+                    )
                 )
-            )
+            } else {
+                break
+            }
+        }
+
+        guard stepRC == SQLITE_DONE else {
+            return (stepRC == SQLITE_BUSY || stepRC == SQLITE_LOCKED) ? .busy : .unavailable
         }
 
         let topLevel = rows.filter { $0.nestingDepth == 0 }
@@ -185,7 +257,7 @@ public struct RunningAgentDetector: Sendable {
             }
         }
 
-        return topLevel.map { row in
+        let agents = topLevel.map { row in
             RunningAgentInfo(
                 id: row.id,
                 title: row.title.isEmpty ? String(row.id.prefix(8)) : row.title,
@@ -194,6 +266,7 @@ public struct RunningAgentDetector: Sendable {
                 lastModifiedAt: row.lastModifiedAt
             )
         }
+        return .success(agents)
     }
 
     private static func columnText(_ stmt: OpaquePointer, index: Int32) -> String {
@@ -201,7 +274,8 @@ public struct RunningAgentDetector: Sendable {
         return String(cString: cString)
     }
 
-    /// Parses SQLite timestamps such as `2026-11-28 07:34:08.83818+00:00` or RFC 3339 strings.
+    /// Parses SQLite timestamps such as `2026-11-28 07:34:08.83818+00:00`, RFC 3339 strings,
+    /// or timezone-less UTC strings like `2026-11-28 07:34:08`.
     public static func parseSQLiteTimestamp(_ raw: String) -> Date? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -224,6 +298,24 @@ public struct RunningAgentDetector: Sendable {
             normalized.removeSubrange(dotIdx..<tzIdx)
         }
 
-        return ISO8601DateParser.parse(normalized)
+        if let parsed = ISO8601DateParser.parse(normalized) {
+            return parsed
+        }
+
+        // Fallback for timezone-less SQLite timestamps (e.g. CURRENT_TIMESTAMP -> UTC).
+        let hasTimeZone: Bool
+        if let tIdx = normalized.firstIndex(of: "T") {
+            let timePart = normalized[normalized.index(after: tIdx)...]
+            hasTimeZone = timePart.contains("Z")
+                || timePart.contains("z")
+                || timePart.contains("+")
+                || timePart.contains("-")
+        } else {
+            hasTimeZone = false
+        }
+        if !hasTimeZone {
+            return ISO8601DateParser.parse(normalized + "Z")
+        }
+        return nil
     }
 }

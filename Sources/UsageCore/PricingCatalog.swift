@@ -72,8 +72,8 @@ public struct PricingCatalog: Sendable {
         comps.year = 2026; comps.month = 12; comps.day = 1
         comps.hour = 0; comps.minute = 0; comps.second = 0
         var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(secondsFromGMT: 0)!
-        return cal.date(from: comps)!.timeIntervalSince1970
+        cal.timeZone = .gmt
+        return cal.date(from: comps)?.timeIntervalSince1970 ?? 1_796_083_200
     }()
 
     private static let jan2027Cutoff: TimeInterval = {
@@ -81,8 +81,8 @@ public struct PricingCatalog: Sendable {
         comps.year = 2027; comps.month = 1; comps.day = 1
         comps.hour = 0; comps.minute = 0; comps.second = 0
         var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(secondsFromGMT: 0)!
-        return cal.date(from: comps)!.timeIntervalSince1970
+        cal.timeZone = .gmt
+        return cal.date(from: comps)?.timeIntervalSince1970 ?? 1_798_761_600
     }()
 
     private static let gemini4Codenames: [String: String] = [
@@ -169,6 +169,27 @@ public struct PricingCatalog: Sendable {
         return joined
     }
 
+    private static func isGemini4NormalizedKey(_ key: String) -> Bool {
+        key.hasPrefix("gemini 4")
+            || key.contains("gemini 4")
+            || key.contains("neon")
+            || key.contains("hydrogen")
+            || key.contains("carbon")
+            || key.contains("argon")
+    }
+
+    /// Returns true when the model belongs to the Gemini 4 series
+    /// (including codename aliases such as Neon, Hydrogen, Carbon, and Argon).
+    public static func isGemini4Model(_ rawModel: String?) -> Bool {
+        guard let rawModel, !rawModel.isEmpty else { return false }
+        let key = normalizePricingKey(rawModel)
+        guard !key.isEmpty else { return false }
+        if key.contains("claude") || key.contains("gpt") || key.hasPrefix("o1") || key.hasPrefix("o3") || key.hasPrefix("o4") {
+            return false
+        }
+        return isGemini4NormalizedKey(key)
+    }
+
     /// Returns true when the model belongs to the Gemini quota bucket (excluding Claude / GPT / o-series 3P models).
     public static func isGeminiQuotaFamily(_ rawModel: String) -> Bool {
         let key = normalizePricingKey(rawModel)
@@ -176,7 +197,7 @@ public struct PricingCatalog: Sendable {
         if key.contains("claude") || key.contains("gpt") || key.hasPrefix("o1") || key.hasPrefix("o3") || key.hasPrefix("o4") {
             return false
         }
-        return key.contains("gemini") || key.contains("neon") || key.contains("hydrogen") || key.contains("carbon") || key.contains("argon")
+        return key.contains("gemini") || isGemini4NormalizedKey(key)
     }
 
     /// Returns published API list pricing (USD / 1M tokens) at the given timestamp, or `nil` for unknown models (Decision D5).
