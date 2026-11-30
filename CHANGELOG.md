@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.14] - 2026-11-30
+
+### Security & Stability
+
+- **Fail-closed in-app updater with atomic rollback**: Enforces HTTPS and trusted GitHub release hosts, requires a valid 64-hex SHA-256 checksum match before unpacking, verifies bundle symlinks, `CFBundleIdentifier`, and `codesign --verify --deep --strict`, and replaces the installed app via same-volume atomic swap with automatic `.bak` rollback on failure.
+- **Swift 6 concurrency & POSIX hardening**: Migrates `UsageLedger`, `QuotaEstimator`, `SafetyAuditMonitor`, and `TranscriptIndex` from `@unchecked Sendable` + `NSLock` to Swift 6 `Synchronization.Mutex` with disk I/O moved outside state locks; introduces a shared symlink-safe `VersionedJSONFileStore` (`0600` atomic writes, future-version read-only guard, `.corrupt` backup); enables `ExistentialAny` across all targets; hardens POSIX FD lifecycle (`FD_CLOEXEC`, `dup2` collision remapping, `kqueue` signal/exit handling, and `DispatchSource` cancel handlers).
+
+### Fixed & Improved
+
+- **Light/dark menu bar rendering & low idle CPU**: Adds high-contrast light menu bar palette with appearance change tracking guarded against KVO redraw loops, configures status button attributes once at startup, and runs idle breathing animation at 10fps to cut steady-state CPU usage.
+- **Full English localization & UI polish**: Threads language selection through countdowns, relative timestamps, quota bucket titles, tooltips, and system notifications; splits `PanelView` into focused section views with adaptive overflow scrolling, fixed process row height to eliminate hover scrollbar flicker, and macOS HIG / VoiceOver accessibility improvements.
+- **Safety audit & local index edge cases**: Preserves multi-byte UTF-8 across 1MB log chunks, fixes cross-year glog date inference and `<256B` head-fingerprint growth resets, prunes stale CLI log cursors, upgrades Stage 1 deduplication to microsecond + reason precision, and adds `SQLITE_BUSY` fallback in `RunningAgentDetector`.
+- **Homebrew Cask & build scripts**: Updates the Cask to `postflight_steps` with a `zap` stanza and aligns `build-app.sh` / `build-dmg.sh` version, architecture, and signing checks.
+
 ## [0.1.13] - 2026-11-30
 
 ### Added

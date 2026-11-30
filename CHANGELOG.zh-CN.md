@@ -7,6 +7,20 @@
 
 ## [Unreleased]
 
+## [0.1.14] - 2026-11-30
+
+### 安全与稳定性
+
+- **自更新改为 fail-closed 校验与原子回滚**：下载与校验强制要求 HTTPS 及 GitHub 可信域名白名单，缺失或校验不通过 64 位 SHA-256 时直接中止；解压后核验符号链接、`CFBundleIdentifier` 与 `codesign --verify --deep --strict` 签名；替换脚本改为同卷原子交换并在异常时自动回滚 `.bak`。
+- **Swift 6 并发与 POSIX 生命周期加固**：`UsageLedger`、`QuotaEstimator`、`SafetyAuditMonitor`、`TranscriptIndex` 全面迁移至 Swift 6 `Synchronization.Mutex` 并将磁盘 I/O 移出状态锁；抽取统一的 `VersionedJSONFileStore`（`0600` 原子写盘、拒跟符号链接、高版本只读、损坏自动备份）；全目标启用 `ExistentialAny`；加固 POSIX `FD_CLOEXEC`、`dup2` 碰撞重映射、`kqueue` 信号/退出检测与 `DispatchSource` 释放。
+
+### 修复与优化
+
+- **浅色菜单栏适配与低常驻 CPU**：新增浅色菜单栏高对比度配色，消除 `effectiveAppearance` KVO 引起的菜单栏重绘循环，按钮排版属性仅初始化设置一次，常驻呼吸动画降至 10fps（保持 2 秒周期），显著降低后台 CPU 占用。
+- **英文界面补齐与面板交互打磨**：额度倒计时、上次同步时间、配额分组名、悬浮 Tip 与系统通知全面随语言切换；拆分 `PanelView` 为独立子视图并支持小屏自适应滚动，固定活跃进程行高并在未溢出时关闭滚动条以消除 hover 闪烁，补齐 VoiceOver 无障碍与 macOS HIG 规范。
+- **日志解析与索引边界修复**：修复安全审计 1MB 字节切分截断多字节 UTF-8、跨年日期推断、`<256B` 文件头指纹增长误判、CLI 游标累积与微秒级 Stage 1 去重；`RunningAgentDetector` 在 `SQLITE_BUSY` 时保留最近缓存避免空列表闪烁。
+- **Homebrew Cask 与打包脚本升级**：Cask 升级至 `postflight_steps` 并补充 `zap` 卸载清理，修复打包脚本的架构参数、`CFBundleVersion` 同步、签名与 DMG 版本一致性校验。
+
 ## [0.1.13] - 2026-11-30
 
 ### 新增
