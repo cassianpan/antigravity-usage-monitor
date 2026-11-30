@@ -316,20 +316,37 @@ struct UsageCoreSelfTest {
               "html_url": "https://github.com/cassianpan/antigravity-usage-monitor/releases/tag/v0.1.4",
               "body": "## What's New\\n- In-app updater",
               "assets": [
-                {"name": "AntigravityUsageMonitor-0.1.4-macOS-arm64.dmg", "browser_download_url": "https://example.com/app.dmg"},
-                {"name": "AntigravityUsageMonitor-0.1.4-macOS-arm64.zip", "browser_download_url": "https://example.com/app.zip"},
-                {"name": "SHA256SUMS.txt", "browser_download_url": "https://example.com/SHA256SUMS.txt"}
+                {"name": "AntigravityUsageMonitor-0.1.4-macOS-arm64.dmg", "browser_download_url": "https://github.com/cassianpan/antigravity-usage-monitor/releases/download/v0.1.4/app.dmg"},
+                {"name": "AntigravityUsageMonitor-0.1.4-macOS-arm64.zip", "browser_download_url": "https://github.com/cassianpan/antigravity-usage-monitor/releases/download/v0.1.4/app.zip"},
+                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/cassianpan/antigravity-usage-monitor/releases/download/v0.1.4/SHA256SUMS.txt"}
               ]
             }
             """
             let res = try UpdateChecker.decodeGitHubRelease(Data(sampleJSON.utf8), currentVersion: "0.1.3")
             if case .updateAvailable(let info) = res {
                 check(info.version == "0.1.4", "Expected 0.1.4")
-                check(info.zipURL?.absoluteString == "https://example.com/app.zip", "Expected macOS zip asset URL")
-                check(info.checksumsURL?.absoluteString == "https://example.com/SHA256SUMS.txt", "Expected SHA256SUMS.txt URL")
+                check(info.zipURL?.absoluteString == "https://github.com/cassianpan/antigravity-usage-monitor/releases/download/v0.1.4/app.zip", "Expected macOS zip asset URL")
+                check(info.checksumsURL?.absoluteString == "https://github.com/cassianpan/antigravity-usage-monitor/releases/download/v0.1.4/SHA256SUMS.txt", "Expected SHA256SUMS.txt URL")
                 check(info.releaseNotes.contains("In-app updater"), "Expected release notes body")
             } else {
                 check(false, "Expected .updateAvailable")
+            }
+
+            let untrustedJSON = """
+            {
+              "tag_name": "v0.1.4",
+              "html_url": "https://github.com/cassianpan/antigravity-usage-monitor/releases/tag/v0.1.4",
+              "assets": [
+                {"name": "AntigravityUsageMonitor-0.1.4-macOS-arm64.zip", "browser_download_url": "https://example.com/evil.zip"},
+                {"name": "SHA256SUMS.txt", "browser_download_url": "http://github.com/insecure/SHA256SUMS.txt"}
+              ]
+            }
+            """
+            do {
+                _ = try UpdateChecker.decodeGitHubRelease(Data(untrustedJSON.utf8), currentVersion: "0.1.3")
+                check(false, "Untrusted asset host must throw UpdateCheckerError.untrustedURL")
+            } catch UpdateCheckerError.untrustedURL {
+                check(true, "Untrusted asset host rejected with untrustedURL")
             }
 
             let payload = Data("hello-antigravity".utf8)
@@ -340,6 +357,8 @@ struct UsageCoreSelfTest {
             """
             let parsed = UpdateChecker.parseSHA256(from: sumsText, matchingFileName: "AntigravityUsageMonitor-0.1.4-macOS-arm64.zip")
             check(parsed == expected, "SHA256SUMS parser must match exact zip filename")
+            check(UpdateChecker.parseSHA256(from: sumsText, matchingFileName: "missing.zip", requireFileNameMatch: true) == nil, "Missing filename in SHA256SUMS must return nil")
+            check(UpdateChecker.parseSHA256(from: "not-a-valid-hash  app.zip", matchingFileName: "app.zip") == nil, "Non-64-hex hash must be rejected")
             check(UpdateChecker.verifySHA256(data: payload, expectedHex: expected) == true, "SHA-256 verify must succeed")
             check(UpdateChecker.verifySHA256(data: Data("tampered".utf8), expectedHex: expected) == false, "SHA-256 verify must reject tampered data")
         }
@@ -968,6 +987,52 @@ struct UsageCoreSelfTest {
             check(mult > 1.5, "Expected burn multiplier > 1.5x, got \(mult)")
             check(SafetyAuditLogParser.isGemini4Model("Gemini 4 Neon (High)"), "Gemini 4 Neon must match")
             check(!SafetyAuditLogParser.isGemini4Model("claude-sonnet-4-5"), "Claude must not match Gemini 4")
+        }
+
+        runner.runCase("S5: Bilingual formatting, NaN safety, and VersionedJSONFileStore guards") {
+            check(UsageFormatter.countdown(2 * 3600 + 34 * 60, zh: true) == "2小时 34分", "ZH countdown")
+            check(UsageFormatter.countdown(2 * 3600 + 34 * 60, zh: false) == "2h 34m", "EN countdown")
+            check(UsageFormatter.relativeAge(5 * 60, zh: false) == "5m ago", "EN relativeAge")
+            check(UsageFormatter.countdown(.nan, zh: false) == "resetting", "NaN countdown safe")
+            check(UsageFormatter.relativeAge(.infinity, zh: false) == "just now", "Infinite relativeAge safe")
+            check(QuotaEvaluator.displayName(for: "gemini-5h", kind: .fiveHour, zh: false) == "5h · Gemini", "EN bucket displayName")
+            check(QuotaEvaluator.displayName(for: "3p-weekly", kind: .weekly, zh: false) == "Weekly · 3P Models", "EN 3P displayName")
+
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory.appendingPathComponent("aum-selftest-store-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tmp) }
+
+            let target = tmp.appendingPathComponent("target.json")
+            try Data("{\"version\":1,\"updatedAt\":0,\"conversations\":{}}".utf8).write(to: target)
+            let link = tmp.appendingPathComponent("link.json")
+            try fm.createSymbolicLink(at: link, withDestinationURL: target)
+
+            let symLedger = UsageLedger(fileURL: link)
+            _ = symLedger.mergeAndPersist(
+                liveByConversation: [
+                    "sym-test": [
+                        TranscriptRecord(
+                            timestamp: Date(),
+                            model: "gemini-3-flash",
+                            inputTokens: 100,
+                            cacheReadTokens: 0,
+                            outputTokens: 10,
+                            conversationId: "sym-test"
+                        )
+                    ]
+                ],
+                forceFlush: true
+            )
+            let targetAfter = try String(contentsOf: target, encoding: .utf8)
+            check(targetAfter == "{\"version\":1,\"updatedAt\":0,\"conversations\":{}}", "Symlink ledger must NOT overwrite link target")
+
+            let corruptURL = tmp.appendingPathComponent("corrupt.json")
+            try Data("{broken json".utf8).write(to: corruptURL)
+            let corruptLedger = UsageLedger(fileURL: corruptURL)
+            _ = corruptLedger.mergeAndPersist(liveByConversation: [:], forceFlush: true)
+            let files = (try? fm.contentsOfDirectory(atPath: tmp.path)) ?? []
+            check(files.contains(where: { $0.hasPrefix("corrupt.json.corrupt-") }), "Corrupt backup file created")
         }
 
         print("Summary: \(runner.passed) assertions passed, \(runner.failed) failed.")

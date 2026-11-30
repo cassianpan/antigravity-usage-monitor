@@ -439,7 +439,7 @@ struct SafetyAuditSectionView: View {
         ))
 
         if let lastS3 = store.safetyAuditReport.lastStage3At, store.safetyAuditReport.lastStage3Chars > 0 {
-            let age = UsageFormatter.relativeAge(max(0, Date().timeIntervalSince(lastS3)))
+            let age = UsageFormatter.relativeAge(max(0, Date().timeIntervalSince(lastS3)), zh: zh)
             let chars = compactChars(store.safetyAuditReport.lastStage3Chars)
             rows.append(Tip.Row(
                 zh ? "最近一次 S3" : "Latest Stage 3",

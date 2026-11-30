@@ -91,6 +91,7 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
         if preferences.enableUsageAlerts && official.hasSnapshot {
             for bucket in official.buckets where !bucket.isResetElapsed && !bucket.isDisabled {
                 let resetStamp = bucket.resetTime.map { String(Int($0.timeIntervalSince1970)) } ?? "none"
+                let bucketName = QuotaEvaluator.displayName(for: bucket.bucketId, kind: bucket.windowKind, zh: zh)
 
                 if bucket.usedFraction >= 0.95 {
                     let key = "95.\(bucket.bucketId).\(resetStamp)"
@@ -99,8 +100,8 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
                             id: key,
                             title: zh ? "Antigravity 额度即将耗尽" : "Antigravity limit nearly reached",
                             body: zh
-                                ? "\(bucket.displayName) 已使用 \(bucket.usedPercentageInt)%，请注意控制节奏。"
-                                : "\(bucket.displayName) reached \(bucket.usedPercentageInt)%."
+                                ? "\(bucketName) 已使用 \(bucket.usedPercentageInt)%，请注意控制节奏。"
+                                : "\(bucketName) reached \(bucket.usedPercentageInt)%."
                         )
                     }
                 } else if bucket.isOverPace, let safe = bucket.safeLineFraction {
@@ -110,8 +111,8 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
                             id: key,
                             title: zh ? "Antigravity 消耗超过安全线" : "Antigravity usage past safe line",
                             body: zh
-                                ? "\(bucket.displayName) 已用 \(bucket.usedPercentageInt)%（当前安全线 \(UsageFormatter.percentage(safe))）。"
-                                : "\(bucket.displayName) is at \(bucket.usedPercentageInt)% (safe line \(UsageFormatter.percentage(safe)))."
+                                ? "\(bucketName) 已用 \(bucket.usedPercentageInt)%（当前安全线 \(UsageFormatter.percentage(safe))）。"
+                                : "\(bucketName) is at \(bucket.usedPercentageInt)% (safe line \(UsageFormatter.percentage(safe)))."
                         )
                     }
                 }

@@ -205,7 +205,7 @@ private func runningAgentsTip(agents: [RunningAgentInfo], l10n: L10n) -> Tip? {
             guard let modified = agent.lastModifiedAt else { return "" }
             let age = max(0, now.timeIntervalSince(modified))
             if age < 60 { return l10n.zh ? "刚刚" : "now" }
-            return UsageFormatter.relativeAge(age)
+            return UsageFormatter.relativeAge(age, zh: l10n.zh)
         }()
         let rightValue: String
         if agent.subagentCount > 0 {

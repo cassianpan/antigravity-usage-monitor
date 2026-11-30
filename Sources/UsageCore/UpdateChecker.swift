@@ -280,7 +280,7 @@ public struct UpdateChecker: Sendable {
         return sha256Hex(of: data) == normalized
     }
 
-    public func fetchExpectedSHA256(from checksumsURL: URL, matchingFileName: String) async throws -> String? {
+    public func fetchExpectedSHA256(from checksumsURL: URL, matchingFileName: String) async throws -> String {
         guard Self.isTrustedReleaseURL(checksumsURL) else {
             throw UpdateCheckerError.untrustedURL(checksumsURL.absoluteString)
         }
@@ -331,12 +331,12 @@ private final class UpdateDownloadDelegate: NSObject, URLSessionDownloadDelegate
     private let lock = NSLock()
     private var finished = false
     private let onProgress: (@MainActor @Sendable (Double) -> Void)?
-    private let continuation: CheckedContinuation<Data, Error>
+    private let continuation: CheckedContinuation<Data, any Error>
     var session: URLSession?
 
     init(
         onProgress: (@MainActor @Sendable (Double) -> Void)?,
-        continuation: CheckedContinuation<Data, Error>
+        continuation: CheckedContinuation<Data, any Error>
     ) {
         self.onProgress = onProgress
         self.continuation = continuation
@@ -399,7 +399,7 @@ private final class UpdateDownloadDelegate: NSObject, URLSessionDownloadDelegate
         }
     }
 
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
         if let error {
             finish(.failure(error))
         } else {
@@ -407,7 +407,7 @@ private final class UpdateDownloadDelegate: NSObject, URLSessionDownloadDelegate
         }
     }
 
-    private func finish(_ result: Result<Data, Error>) {
+    private func finish(_ result: Result<Data, any Error>) {
         lock.lock()
         let isFirst = !finished
         if isFirst { finished = true }

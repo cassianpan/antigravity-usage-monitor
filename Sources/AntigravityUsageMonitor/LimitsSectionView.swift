@@ -27,7 +27,7 @@ struct LimitsSectionView: View {
                             .font(.system(size: 10.5))
                             .foregroundStyle(Palette.accent)
                     } else if let age = store.officialReport.staleAgeSeconds {
-                        let ageText = UsageFormatter.relativeAge(age)
+                        let ageText = UsageFormatter.relativeAge(age, zh: l10n.zh)
                         let label = l10n.zh ? "\(ageText)同步" : "Synced \(ageText)"
                         Text(store.officialReport.isStale && l10n.zh ? "\(label) · 建议刷新" : label)
                             .font(.system(size: 10.5))
@@ -279,7 +279,7 @@ private struct QuotaGroupView: View {
         case .weekly:
             return l10n.zh ? "本周" : "Weekly"
         case .other:
-            return bucket.displayName
+            return QuotaEvaluator.displayName(for: bucket.bucketId, kind: bucket.windowKind, zh: l10n.zh)
         }
     }
 }
@@ -368,7 +368,7 @@ private struct LimitRowView: View {
                             .font(.system(size: 10.5))
                             .foregroundStyle(Palette.tertiary)
                     } else if let secs = bucket.remainingSecondsUntilReset {
-                        Text("\(l10n.resetsIn)\(UsageFormatter.countdown(secs))")
+                        Text("\(l10n.resetsIn)\(UsageFormatter.countdown(secs, zh: l10n.zh))")
                             .font(.system(size: 10.5))
                             .foregroundStyle(Palette.tertiary)
                     } else {
@@ -395,10 +395,13 @@ private struct LimitRowView: View {
             ))
         }
         if let secs = bucket.remainingSecondsUntilReset, !bucket.isResetElapsed {
-            rows.append(Tip.Row(l10n.zh ? "距离重置" : "Resets in", UsageFormatter.countdown(secs), separated: true))
+            rows.append(Tip.Row(l10n.zh ? "距离重置" : "Resets in", UsageFormatter.countdown(secs, zh: l10n.zh), separated: true))
         } else if bucket.resetTime == nil && !bucket.isResetElapsed {
             rows.append(Tip.Row(l10n.zh ? "周期状态" : "Window", l10n.zh ? "本周期未使用" : "Not used yet", separated: true))
         }
-        return Tip(title: bucket.displayName, rows: rows)
+        return Tip(
+            title: QuotaEvaluator.displayName(for: bucket.bucketId, kind: bucket.windowKind, zh: l10n.zh),
+            rows: rows
+        )
     }
 }

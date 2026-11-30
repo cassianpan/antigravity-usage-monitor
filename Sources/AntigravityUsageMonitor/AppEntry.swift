@@ -82,11 +82,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var menuBarBreathPhase: CGFloat = .pi
     private var cachedMenuBarColumns: [MenuBarColumnItem] = []
     private var buttonAppearanceObservation: NSKeyValueObservation?
-    private var interfaceThemeObserver: NSObjectProtocol?
+    private var interfaceThemeObserver: (any NSObjectProtocol)?
     private var disclosureTracks: [String: DisclosureTrack] = [:]
     private var disclosureDisplayLink: CADisplayLink?
     private var liveRefreshTimer: Timer?
-    private var signalSources: [DispatchSourceSignal] = []
+    private var signalSources: [any DispatchSourceSignal] = []
 
     private var isDarkMenuBar: Bool {
         guard let button = statusItem?.button else { return true }

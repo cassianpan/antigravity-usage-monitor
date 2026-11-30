@@ -147,7 +147,7 @@ final class UsageMonitorStore {
     @ObservationIgnored private var agentPollTick: Int = 0
     @ObservationIgnored private var loginTerminalWatchTask: Task<Void, Never>?
     @ObservationIgnored private var uninstallBridgeTask: Task<Void, Never>?
-    @ObservationIgnored private var directoryWatcher: DispatchSourceFileSystemObject?
+    @ObservationIgnored private var directoryWatcher: (any DispatchSourceFileSystemObject)?
     @ObservationIgnored private var lastObservedSnapshotSignature: String? = nil
     @ObservationIgnored private var watcherProbeTask: Task<Void, Never>?
     @ObservationIgnored private var watcherDebounceTask: Task<Void, Never>?
@@ -166,7 +166,7 @@ final class UsageMonitorStore {
     @ObservationIgnored private var wakeGraceUntil: Date = .distantPast
     @ObservationIgnored private var consecutiveAuthRequiredCount: Int = 0
     @ObservationIgnored private var transientRetryAttempt: Int = 0
-    @ObservationIgnored private var wakeObserver: NSObjectProtocol?
+    @ObservationIgnored private var wakeObserver: (any NSObjectProtocol)?
     @ObservationIgnored private var lastAutoSyncAttempt: Date = .distantPast
     @ObservationIgnored private var lastUpdateCheckAt: Date = .distantPast
     @ObservationIgnored private var lastSeenTotalTokens: Int = 0
@@ -309,13 +309,10 @@ final class UsageMonitorStore {
                 self.updateStatusText = zh ? "正在下载 v\(info.version) (\(pct)%)" : "Downloading v\(info.version) (\(pct)%)"
             }
 
-            let expectedHashOpt: String? = try await updateChecker.fetchExpectedSHA256(
+            let expectedHash = try await updateChecker.fetchExpectedSHA256(
                 from: checksumsURL,
                 matchingFileName: zipName
             )
-            guard let expectedHash = expectedHashOpt, !expectedHash.isEmpty else {
-                throw UpdateInstallError.missingChecksums
-            }
             guard UpdateChecker.verifySHA256(data: zipData, expectedHex: expectedHash) else {
                 throw UpdateInstallError.checksumMismatch
             }
@@ -898,7 +895,7 @@ final class UsageMonitorStore {
         let zh = preferences.language.isChinese
         uninstallBridgeTask?.cancel()
         uninstallBridgeTask = Task { [weak self] in
-            let outcome: Result<BridgeStatus, Error> = await Task.detached(priority: .userInitiated) {
+            let outcome: Result<BridgeStatus, any Error> = await Task.detached(priority: .userInitiated) {
                 do {
                     try installer.uninstall()
                     return .success(installer.status())

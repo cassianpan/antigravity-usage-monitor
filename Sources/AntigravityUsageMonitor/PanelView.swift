@@ -201,9 +201,9 @@ struct PanelView: View {
 
             let lastSyncText: String = {
                 if let age = store.officialReport.staleAgeSeconds {
-                    return UsageFormatter.relativeAge(age)
+                    return UsageFormatter.relativeAge(age, zh: l10n.zh)
                 }
-                return UsageFormatter.relativeAge(max(0, Date().timeIntervalSince(store.localReport.updatedAt)))
+                return UsageFormatter.relativeAge(max(0, Date().timeIntervalSince(store.localReport.updatedAt)), zh: l10n.zh)
             }()
 
             FooterActionButton(

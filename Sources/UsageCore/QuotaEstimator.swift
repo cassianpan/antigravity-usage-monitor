@@ -89,7 +89,7 @@ public final class QuotaEstimator: Sendable {
             self.awaitingPostBounceSlope = awaitingPostBounceSlope
         }
 
-        init(from decoder: Decoder) throws {
+        init(from decoder: any Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             self.resetEpoch = try c.decode(Double.self, forKey: .resetEpoch)
             self.samples = try c.decode([Sample].self, forKey: .samples)
