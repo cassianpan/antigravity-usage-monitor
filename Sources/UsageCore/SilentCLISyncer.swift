@@ -119,6 +119,8 @@ public actor SilentCLISyncer {
         guard openpty(&masterFD, &slaveFD, nil, nil, &winSize) == 0 else {
             return .failed("无法分配后台伪终端 (openpty)")
         }
+        Self.setCloseOnExec(masterFD)
+        Self.setCloseOnExec(slaveFD)
 
         let masterFlags = fcntl(masterFD, F_GETFL)
         if masterFlags >= 0 {
@@ -131,8 +133,10 @@ public actor SilentCLISyncer {
             _ = close(masterFD)
             return .failed("无法创建看门狗管道")
         }
+        Self.setCloseOnExec(wdPipe[0])
+        Self.setCloseOnExec(wdPipe[1])
         let wdReadFD = wdPipe[0]
-        var wdWriteFD = wdPipe[1]
+        let wdWriteFD = wdPipe[1]
 
         var wrapperPID: pid_t = -1
         var agyPID: pid_t = -1
@@ -146,6 +150,8 @@ public actor SilentCLISyncer {
                 _ = close(slaveFD); _ = close(masterFD)
                 return .failed("无法创建 PID 通道")
             }
+            Self.setCloseOnExec(pidPipe[0])
+            Self.setCloseOnExec(pidPipe[1])
             let pidReadFD = pidPipe[0]
             let pidWriteFD = pidPipe[1]
 
@@ -236,7 +242,11 @@ public actor SilentCLISyncer {
                     )
                 )
             } catch {
-                if wrapperPID > 0 { _ = kill(wrapperPID, SIGKILL) }
+                if wrapperPID > 0 {
+                    _ = kill(wrapperPID, SIGKILL)
+                    var st: Int32 = 0
+                    _ = waitpid(wrapperPID, &st, 0)
+                }
                 _ = close(wdReadFD); _ = close(wdWriteFD)
                 _ = close(slaveFD); _ = close(masterFD)
                 return .failed("启动 agy 失败：\(error.localizedDescription)")
@@ -259,54 +269,66 @@ public actor SilentCLISyncer {
 
         activeChildPID = agyPID > 0 ? agyPID : wrapperPID
 
+        var childAlreadyReaped = false
         var didCleanupChild = false
         func stopChildIfNeeded() {
             guard !didCleanupChild else { return }
             didCleanupChild = true
             if usingNativeWrapper {
-                // Signal graceful stop ("G") then close pipe.
-                if wdWriteFD >= 0 {
-                    var marker: UInt8 = UInt8(ascii: "G")
-                    _ = write(wdWriteFD, &marker, 1)
-                    _ = close(wdWriteFD)
-                    wdWriteFD = -1
-                }
-                let reapDeadline = Date().addingTimeInterval(0.35)
-                var st: Int32 = 0
-                var exited = false
-                while Date() < reapDeadline {
-                    if waitpid(wrapperPID, &st, WNOHANG) == wrapperPID {
-                        exited = true
-                        break
+                // Atomically take exclusive ownership of watchdog FD before signaling/closing.
+                if let fd = ActiveSyncProcessRegistry.shared.takeWatchdogFD(for: wrapperPID) {
+                    if !childAlreadyReaped {
+                        var marker: UInt8 = UInt8(ascii: "G")
+                        _ = write(fd, &marker, 1)
                     }
-                    usleep(20_000)
+                    _ = close(fd)
                 }
-                if !exited {
-                    if agyPID > 0 { _ = kill(-agyPID, SIGKILL) }
-                    _ = kill(wrapperPID, SIGKILL)
-                    _ = waitpid(wrapperPID, &st, 0)
-                } else if agyPID > 0 {
-                    _ = kill(-agyPID, SIGKILL)
+                if !childAlreadyReaped {
+                    let reapDeadline = Date().addingTimeInterval(0.35)
+                    var st: Int32 = 0
+                    var exited = false
+                    while Date() < reapDeadline {
+                        let waited = waitpid(wrapperPID, &st, WNOHANG)
+                        if waited == wrapperPID || (waited < 0 && errno == ECHILD) {
+                            exited = true
+                            break
+                        }
+                        usleep(20_000)
+                    }
+                    if !exited {
+                        if agyPID > 0 { _ = kill(-agyPID, SIGKILL) }
+                        _ = kill(wrapperPID, SIGKILL)
+                        _ = waitpid(wrapperPID, &st, 0)
+                    } else if agyPID > 0 {
+                        _ = kill(-agyPID, SIGKILL)
+                    }
                 }
             } else {
-                if wdWriteFD >= 0 {
-                    _ = close(wdWriteFD)
-                    wdWriteFD = -1
+                if let fd = ActiveSyncProcessRegistry.shared.takeWatchdogFD(for: wrapperPID) {
+                    _ = close(fd)
                 }
-                if agyPID > 0 {
+                if agyPID > 0 && !childAlreadyReaped {
                     _ = kill(agyPID, SIGTERM)
                     let killDeadline = Date().addingTimeInterval(0.15)
                     var st: Int32 = 0
+                    var agyExited = false
                     while Date() < killDeadline {
-                        if waitpid(agyPID, &st, WNOHANG) == agyPID { break }
+                        let waited = waitpid(agyPID, &st, WNOHANG)
+                        if waited == agyPID || (waited < 0 && errno == ECHILD) {
+                            agyExited = true
+                            break
+                        }
                         usleep(20_000)
                     }
                     _ = kill(-agyPID, SIGKILL)
-                    _ = waitpid(agyPID, &st, WNOHANG)
+                    if !agyExited {
+                        _ = waitpid(agyPID, &st, 0)
+                    }
                 }
                 if wrapperPID > 0 {
                     var st: Int32 = 0
-                    if waitpid(wrapperPID, &st, WNOHANG) != wrapperPID {
+                    let waited = waitpid(wrapperPID, &st, WNOHANG)
+                    if waited != wrapperPID && !(waited < 0 && errno == ECHILD) {
                         _ = kill(wrapperPID, SIGKILL)
                         _ = waitpid(wrapperPID, &st, 0)
                     }
@@ -324,9 +346,10 @@ public actor SilentCLISyncer {
         var firstAuthAt: Date?
         var latestSnapshot: StatusLineSnapshot?
         var sawAuthRequired = false
+        var wasCancelled = false
         var drainBuffer = [UInt8](repeating: 0, count: 4096)
 
-        while Date() < deadline {
+        while !Task.isCancelled && Date() < deadline {
             while read(masterFD, &drainBuffer, drainBuffer.count) > 0 {}
 
             if fm.fileExists(atPath: tempSnapshotURL.path),
@@ -357,15 +380,31 @@ public actor SilentCLISyncer {
             // Check if child exited early.
             var status: Int32 = 0
             let monitoredPID = usingNativeWrapper ? wrapperPID : agyPID
-            if monitoredPID > 0, waitpid(monitoredPID, &status, WNOHANG) == monitoredPID {
-                break
+            if monitoredPID > 0 {
+                let waited = waitpid(monitoredPID, &status, WNOHANG)
+                if waited == monitoredPID || (waited < 0 && errno == ECHILD) {
+                    childAlreadyReaped = true
+                    break
+                }
             }
 
-            try? await Task.sleep(for: .milliseconds(200))
+            do {
+                try await Task.sleep(for: .milliseconds(200))
+            } catch {
+                wasCancelled = true
+                break
+            }
+        }
+        if Task.isCancelled {
+            wasCancelled = true
         }
 
         // Stop child cleanly before inspecting probe.log so agy flushes its final log lines.
         stopChildIfNeeded()
+
+        if wasCancelled {
+            return .failed("同步已取消")
+        }
 
         if let captured = latestSnapshot, let quota = captured.quota, !quota.isEmpty {
             do {
@@ -488,6 +527,14 @@ public actor SilentCLISyncer {
                     try? fm.removeItem(at: item)
                 }
             }
+        }
+    }
+
+    private nonisolated static func setCloseOnExec(_ fd: Int32) {
+        guard fd >= 0 else { return }
+        let flags = fcntl(fd, F_GETFD)
+        if flags >= 0 {
+            _ = fcntl(fd, F_SETFD, flags | FD_CLOEXEC)
         }
     }
 

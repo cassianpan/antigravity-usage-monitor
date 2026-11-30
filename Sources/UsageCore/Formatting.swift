@@ -47,13 +47,18 @@ public enum FXRates {
         guard raw.base == "USD" else {
             throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "expected USD base"))
         }
-        var rates = raw.rates
+        var rates: [String: Double] = [:]
+        for (code, value) in raw.rates where value.isFinite && value > 0 {
+            rates[code] = value
+        }
         rates["USD"] = 1.0
         return rates
     }
 }
 
 public enum UsageFormatter {
+    private static let maxSafeInt = 4_503_599_627_370_496 // 2^52, exact in IEEE 754 Double
+
     private static let groupedLock = NSLock()
     private static let groupedFormatters: [NumberFormatter] = (0...2).map { digits in
         let f = NumberFormatter()
@@ -65,16 +70,34 @@ public enum UsageFormatter {
         return f
     }
 
+    public static func clamp01(_ value: Double) -> Double {
+        guard value.isFinite else { return 0.0 }
+        return max(0.0, min(1.0, value))
+    }
+
+    private static func safeNonNegativeInt(_ value: Double) -> Int {
+        guard value.isFinite, value > 0 else { return 0 }
+        if value >= Double(maxSafeInt) { return maxSafeInt }
+        return Int(value)
+    }
+
+    private static func safeRate(for currency: DisplayCurrency, ratePerUSD: Double) -> Double {
+        if currency == .usd { return 1.0 }
+        guard ratePerUSD.isFinite, ratePerUSD > 0 else { return currency.fallbackPerUSD }
+        return max(0.0001, ratePerUSD)
+    }
+
     private static func formatDecimal(_ value: Double, digits: Int) -> String {
         let idx = min(max(digits, 0), 2)
+        let safeVal = value.isFinite ? value : 0.0
         groupedLock.lock()
         defer { groupedLock.unlock() }
-        return groupedFormatters[idx].string(from: NSNumber(value: value))
-            ?? String(format: "%.\(idx)f", value)
+        return groupedFormatters[idx].string(from: NSNumber(value: safeVal))
+            ?? String(format: "%.\(idx)f", safeVal)
     }
 
     public static func compactTokens(_ count: Int) -> String {
-        let absCount = abs(count)
+        let absCount = count.magnitude
         let sign = count < 0 ? "-" : ""
         switch absCount {
         case 1_000_000_000...:
@@ -95,8 +118,10 @@ public enum UsageFormatter {
     /// Formats a USD amount in `currency` using `ratePerUSD` (units of `currency` per 1 USD).
     /// Matches claude-usage-monitor: grouped thousands, 0 decimals for JPY/KRW or values >= 10,000.
     public static func money(_ usdAmount: Double, currency: DisplayCurrency, ratePerUSD: Double) -> String {
-        let effectiveRate = currency == .usd ? 1.0 : max(0.0001, ratePerUSD)
-        let converted = usdAmount * effectiveRate
+        let safeAmount = usdAmount.isFinite ? usdAmount : 0.0
+        let effectiveRate = safeRate(for: currency, ratePerUSD: ratePerUSD)
+        let rawConverted = safeAmount * effectiveRate
+        let converted = rawConverted.isFinite ? rawConverted : 0.0
         if currency.fractionDigits == 0 {
             return currency.symbol + formatDecimal(converted.rounded(), digits: 0)
         }
@@ -115,8 +140,10 @@ public enum UsageFormatter {
 
     /// Whole / compact amount for projections and cache savings (mirrors claude-usage-monitor).
     public static func moneyCompact(_ usdAmount: Double, currency: DisplayCurrency, ratePerUSD: Double) -> String {
-        let effectiveRate = currency == .usd ? 1.0 : max(0.0001, ratePerUSD)
-        let converted = usdAmount * effectiveRate
+        let safeAmount = usdAmount.isFinite ? usdAmount : 0.0
+        let effectiveRate = safeRate(for: currency, ratePerUSD: ratePerUSD)
+        let rawConverted = safeAmount * effectiveRate
+        let converted = rawConverted.isFinite ? rawConverted : 0.0
         if abs(converted) >= 1_000_000 {
             return String(format: "%@%.2fM", currency.symbol, converted / 1_000_000.0)
         }
@@ -126,7 +153,7 @@ public enum UsageFormatter {
         if abs(converted) >= 100 {
             return currency.symbol + formatDecimal(converted.rounded(), digits: 0)
         }
-        return money(usdAmount, currency: currency, ratePerUSD: effectiveRate)
+        return money(safeAmount, currency: currency, ratePerUSD: effectiveRate)
     }
 
     /// Backward-compatible overload kept for existing callers/tests.
@@ -136,12 +163,12 @@ public enum UsageFormatter {
     }
 
     public static func percentage(_ fraction: Double) -> String {
-        let clamped = max(0, min(1, fraction))
+        let clamped = clamp01(fraction)
         return "\(Int(floor(clamped * 100.0 + 1e-9)))%"
     }
 
     public static func percentageOneDecimal(_ fraction: Double) -> String {
-        let clamped = max(0, min(1, fraction))
+        let clamped = clamp01(fraction)
         return String(format: "%.1f%%", clamped * 100.0)
     }
 
@@ -150,10 +177,10 @@ public enum UsageFormatter {
         guard !weights.isEmpty else { return [] }
         let safe = weights.map { ($0.isFinite && $0 > 0) ? $0 : 0.0 }
         let sum = safe.reduce(0, +)
-        guard sum > 0, total > 0 else { return Array(repeating: 0, count: weights.count) }
+        guard sum.isFinite, sum > 0, total > 0 else { return Array(repeating: 0, count: weights.count) }
 
         let exact = safe.map { $0 / sum * Double(total) }
-        var floors = exact.map { Int(floor($0)) }
+        var floors = exact.map { safeNonNegativeInt(floor($0)) }
         var remainder = total - floors.reduce(0, +)
         if remainder > 0 {
             let order = exact.indices.sorted { i, j in
@@ -186,47 +213,60 @@ public enum UsageFormatter {
         currency: DisplayCurrency,
         ratePerUSD: Double
     ) -> [String] {
-        let effectiveRate = currency == .usd ? 1.0 : max(0.0001, ratePerUSD)
-        let convertedTotal = totalUSD * effectiveRate
+        let safeTotal = totalUSD.isFinite ? totalUSD : 0.0
+        let effectiveRate = safeRate(for: currency, ratePerUSD: ratePerUSD)
+        let rawConvertedTotal = safeTotal * effectiveRate
+        let convertedTotal = rawConvertedTotal.isFinite ? rawConvertedTotal : 0.0
         let digits = abs(convertedTotal) >= 10_000 ? 0 : 2
         let scale = pow(10.0, Double(digits))
-        let totalUnits = Int((convertedTotal * scale).rounded())
-        let units = apportionLargestRemainder(partsUSD.map { $0 * effectiveRate }, total: totalUnits)
+        let scaled = convertedTotal * scale
+        let totalUnits = safeNonNegativeInt(scaled.rounded())
+        let scaledParts = partsUSD.map { part -> Double in
+            let v = part * effectiveRate
+            return (v.isFinite && v > 0) ? v : 0.0
+        }
+        let units = apportionLargestRemainder(scaledParts, total: totalUnits)
         return units.map { currency.symbol + formatDecimal(Double($0) / scale, digits: digits) }
     }
 
-    public static func countdown(_ seconds: TimeInterval) -> String {
-        let total = max(0, Int(seconds))
+    public static func countdown(_ seconds: TimeInterval, zh: Bool = true) -> String {
+        guard seconds.isFinite else {
+            return zh ? "即将重置" : "resetting"
+        }
+        let total = safeNonNegativeInt(seconds)
         let days = total / 86400
         let hours = (total % 86400) / 3600
         let minutes = (total % 3600) / 60
 
         if days > 0 {
-            return "\(days)天 \(hours)小时"
+            return zh ? "\(days)天 \(hours)小时" : "\(days)d \(hours)h"
         }
         if hours > 0 {
-            return "\(hours)小时 \(minutes)分"
+            return zh ? "\(hours)小时 \(minutes)分" : "\(hours)h \(minutes)m"
         }
         if minutes > 0 {
-            return "\(minutes)分钟"
+            return zh ? "\(minutes)分钟" : "\(minutes)m"
         }
-        return "即将重置"
+        return zh ? "即将重置" : "resetting"
     }
 
-    public static func relativeAge(_ seconds: TimeInterval) -> String {
-        let total = max(0, Int(seconds))
+    public static func relativeAge(_ seconds: TimeInterval, zh: Bool = true) -> String {
+        guard seconds.isFinite else {
+            return zh ? "刚刚" : "just now"
+        }
+        let total = safeNonNegativeInt(seconds)
         if total < 60 {
-            return "刚刚"
+            return zh ? "刚刚" : "just now"
         }
         let minutes = total / 60
         if minutes < 60 {
-            return "\(minutes) 分钟前"
+            return zh ? "\(minutes) 分钟前" : "\(minutes)m ago"
         }
         let hours = minutes / 60
         if hours < 24 {
-            return "\(hours) 小时前"
+            return zh ? "\(hours) 小时前" : "\(hours)h ago"
         }
         let days = hours / 24
-        return "\(days) 天前"
+        return zh ? "\(days) 天前" : "\(days)d ago"
     }
 }

@@ -2,14 +2,6 @@ import Darwin
 import Foundation
 import os
 
-// MARK: - Signal Flag for CLILoginSupervisor (POSIX async-signal-safe)
-
-private nonisolated(unsafe) var gLoginSupervisorStopSignal: sig_atomic_t = 0
-
-private func loginSupervisorSignalHandler(_ sig: Int32) {
-    gLoginSupervisorStopSignal = sig
-}
-
 // MARK: - PosixSpawn Wrapper (Swift 6 safe, zero Darwin.fork)
 
 public enum PosixSpawnError: Error, LocalizedError, Sendable {
@@ -34,6 +26,7 @@ public enum PosixSpawn {
         public var setProcessGroup: Bool
         public var startSuspended: Bool
         public var closeOnExecDefault: Bool
+        public var resetSignalDispositions: Bool
 
         public init(
             executable: String,
@@ -43,7 +36,8 @@ public enum PosixSpawn {
             inheritFDs: [Int32] = [],
             setProcessGroup: Bool = true,
             startSuspended: Bool = false,
-            closeOnExecDefault: Bool = true
+            closeOnExecDefault: Bool = true,
+            resetSignalDispositions: Bool = false
         ) {
             self.executable = executable
             self.arguments = arguments
@@ -53,33 +47,81 @@ public enum PosixSpawn {
             self.setProcessGroup = setProcessGroup
             self.startSuspended = startSuspended
             self.closeOnExecDefault = closeOnExecDefault
+            self.resetSignalDispositions = resetSignalDispositions
         }
     }
 
     public static func spawn(_ options: Options) throws -> pid_t {
         var fileActions: posix_spawn_file_actions_t?
-        posix_spawn_file_actions_init(&fileActions)
-        defer { posix_spawn_file_actions_destroy(&fileActions) }
+        let initActionsRC = posix_spawn_file_actions_init(&fileActions)
+        guard initActionsRC == 0 else {
+            throw PosixSpawnError.spawnFailed(initActionsRC)
+        }
+        defer { _ = posix_spawn_file_actions_destroy(&fileActions) }
+
+        var tempFDs: [Int32] = []
+        defer {
+            for fd in tempFDs {
+                _ = close(fd)
+            }
+        }
 
         for fd in options.inheritFDs {
-            posix_spawn_file_actions_addinherit_np(&fileActions, fd)
+            let rc = posix_spawn_file_actions_addinherit_np(&fileActions, fd)
+            guard rc == 0 else {
+                throw PosixSpawnError.spawnFailed(rc)
+            }
         }
+
+        let maxUsedFD = (options.dup2Map.flatMap { [$0.sourceFD, $0.targetFD] } + options.inheritFDs).max() ?? 9
+        let safeMinFD = max(Int32(10), maxUsedFD + 1)
+        var clobbered = Set<Int32>()
+        var relocated: [Int32: Int32] = [:]
+
         for mapping in options.dup2Map {
-            if mapping.sourceFD == mapping.targetFD {
-                posix_spawn_file_actions_addinherit_np(&fileActions, mapping.sourceFD)
+            let effectiveSource: Int32
+            if clobbered.contains(mapping.sourceFD) {
+                if let existingTemp = relocated[mapping.sourceFD] {
+                    effectiveSource = existingTemp
+                } else {
+                    let duped = fcntl(mapping.sourceFD, F_DUPFD_CLOEXEC, safeMinFD)
+                    guard duped >= 0 else {
+                        throw PosixSpawnError.spawnFailed(errno)
+                    }
+                    tempFDs.append(duped)
+                    relocated[mapping.sourceFD] = duped
+                    effectiveSource = duped
+                }
             } else {
-                posix_spawn_file_actions_adddup2(&fileActions, mapping.sourceFD, mapping.targetFD)
+                effectiveSource = mapping.sourceFD
+            }
+
+            let rc: Int32
+            if effectiveSource == mapping.targetFD {
+                rc = posix_spawn_file_actions_addinherit_np(&fileActions, effectiveSource)
+            } else {
+                rc = posix_spawn_file_actions_adddup2(&fileActions, effectiveSource, mapping.targetFD)
+                clobbered.insert(mapping.targetFD)
+            }
+            guard rc == 0 else {
+                throw PosixSpawnError.spawnFailed(rc)
             }
         }
 
         var attrs: posix_spawnattr_t?
-        posix_spawnattr_init(&attrs)
-        defer { posix_spawnattr_destroy(&attrs) }
+        let initAttrsRC = posix_spawnattr_init(&attrs)
+        guard initAttrsRC == 0 else {
+            throw PosixSpawnError.spawnFailed(initAttrsRC)
+        }
+        defer { _ = posix_spawnattr_destroy(&attrs) }
 
         var flags: Int32 = 0
         if options.setProcessGroup {
             flags |= POSIX_SPAWN_SETPGROUP
-            posix_spawnattr_setpgroup(&attrs, 0)
+            let rc = posix_spawnattr_setpgroup(&attrs, 0)
+            guard rc == 0 else {
+                throw PosixSpawnError.spawnFailed(rc)
+            }
         }
         if options.startSuspended {
             flags |= POSIX_SPAWN_START_SUSPENDED
@@ -87,7 +129,23 @@ public enum PosixSpawn {
         if options.closeOnExecDefault {
             flags |= POSIX_SPAWN_CLOEXEC_DEFAULT
         }
-        posix_spawnattr_setflags(&attrs, Int16(flags))
+        if options.resetSignalDispositions {
+            var defaultSigs = sigset_t()
+            sigemptyset(&defaultSigs)
+            sigaddset(&defaultSigs, SIGINT)
+            sigaddset(&defaultSigs, SIGTERM)
+            sigaddset(&defaultSigs, SIGHUP)
+            sigaddset(&defaultSigs, SIGPIPE)
+            flags |= POSIX_SPAWN_SETSIGDEF
+            let rc = posix_spawnattr_setsigdefault(&attrs, &defaultSigs)
+            guard rc == 0 else {
+                throw PosixSpawnError.spawnFailed(rc)
+            }
+        }
+        let setFlagsRC = posix_spawnattr_setflags(&attrs, Int16(flags))
+        guard setFlagsRC == 0 else {
+            throw PosixSpawnError.spawnFailed(setFlagsRC)
+        }
 
         let argvStrings = [options.executable] + options.arguments
         let envStrings = options.environment.map { "\($0.key)=\($0.value)" }
@@ -133,12 +191,20 @@ public final class ActiveSyncProcessRegistry: Sendable {
     private init() {}
 
     public func register(wrapperPID: Int32, agyPGID: Int32? = nil, watchdogWriteFD: Int32? = nil) {
-        state.withLock { map in
+        let displacedFD: Int32? = state.withLock { map in
+            let oldFD = map[wrapperPID]?.watchdogWriteFD
             map[wrapperPID] = Entry(
                 wrapperPID: wrapperPID,
                 agyPGID: agyPGID,
                 watchdogWriteFD: watchdogWriteFD
             )
+            if let oldFD, oldFD >= 0, oldFD != watchdogWriteFD {
+                return oldFD
+            }
+            return nil
+        }
+        if let displacedFD {
+            _ = close(displacedFD)
         }
     }
 
@@ -151,9 +217,29 @@ public final class ActiveSyncProcessRegistry: Sendable {
         }
     }
 
+    /// Atomically claims exclusive ownership of the watchdog write FD for `wrapperPID`,
+    /// clearing it from the registry so concurrent teardown paths can never double-close it.
+    public func takeWatchdogFD(for wrapperPID: Int32) -> Int32? {
+        state.withLock { map in
+            guard var entry = map[wrapperPID], let fd = entry.watchdogWriteFD, fd >= 0 else {
+                return nil
+            }
+            entry.watchdogWriteFD = nil
+            map[wrapperPID] = entry
+            return fd
+        }
+    }
+
     public func unregister(wrapperPID: Int32) {
-        _ = state.withLock { map in
-            map.removeValue(forKey: wrapperPID)
+        let unclaimedFD: Int32? = state.withLock { map in
+            let removed = map.removeValue(forKey: wrapperPID)
+            if let fd = removed?.watchdogWriteFD, fd >= 0 {
+                return fd
+            }
+            return nil
+        }
+        if let unclaimedFD {
+            _ = close(unclaimedFD)
         }
     }
 
@@ -353,7 +439,8 @@ public enum AgySyncWrapper {
                     inheritFDs: [STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO],
                     setProcessGroup: true,
                     startSuspended: false,
-                    closeOnExecDefault: true
+                    closeOnExecDefault: true,
+                    resetSignalDispositions: true
                 )
             )
         } catch {
@@ -393,7 +480,7 @@ public enum AgySyncWrapper {
             kevent(
                 ident: UInt(watchdogFD),
                 filter: Int16(EVFILT_READ),
-                flags: UInt16(EV_ADD | EV_ENABLE),
+                flags: UInt16(EV_ADD | EV_ENABLE | EV_RECEIPT),
                 fflags: 0,
                 data: 0,
                 udata: nil
@@ -401,7 +488,7 @@ public enum AgySyncWrapper {
             kevent(
                 ident: UInt(childPID),
                 filter: Int16(EVFILT_PROC),
-                flags: UInt16(EV_ADD | EV_ENABLE | EV_ONESHOT),
+                flags: UInt16(EV_ADD | EV_ENABLE | EV_ONESHOT | EV_RECEIPT),
                 fflags: UInt32(NOTE_EXIT),
                 data: 0,
                 udata: nil
@@ -409,7 +496,7 @@ public enum AgySyncWrapper {
             kevent(
                 ident: UInt(SIGTERM),
                 filter: Int16(EVFILT_SIGNAL),
-                flags: UInt16(EV_ADD | EV_ENABLE),
+                flags: UInt16(EV_ADD | EV_ENABLE | EV_RECEIPT),
                 fflags: 0,
                 data: 0,
                 udata: nil
@@ -417,7 +504,7 @@ public enum AgySyncWrapper {
             kevent(
                 ident: UInt(SIGHUP),
                 filter: Int16(EVFILT_SIGNAL),
-                flags: UInt16(EV_ADD | EV_ENABLE),
+                flags: UInt16(EV_ADD | EV_ENABLE | EV_RECEIPT),
                 fflags: 0,
                 data: 0,
                 udata: nil
@@ -425,7 +512,7 @@ public enum AgySyncWrapper {
             kevent(
                 ident: UInt(SIGINT),
                 filter: Int16(EVFILT_SIGNAL),
-                flags: UInt16(EV_ADD | EV_ENABLE),
+                flags: UInt16(EV_ADD | EV_ENABLE | EV_RECEIPT),
                 fflags: 0,
                 data: 0,
                 udata: nil
@@ -433,18 +520,17 @@ public enum AgySyncWrapper {
             kevent(
                 ident: 1,
                 filter: Int16(EVFILT_TIMER),
-                flags: UInt16(EV_ADD | EV_ENABLE | EV_ONESHOT),
+                flags: UInt16(EV_ADD | EV_ENABLE | EV_ONESHOT | EV_RECEIPT),
                 fflags: 0,
                 data: hardTimeoutMs,
                 udata: nil
             ),
         ]
 
-        _ = kevent(kq, &changes, Int32(changes.count), nil, 0, nil)
-
         func reapChild(graceful: Bool) {
             var st: Int32 = 0
-            if waitpid(childPID, &st, WNOHANG) == childPID {
+            let initialWait = waitpid(childPID, &st, WNOHANG)
+            if initialWait == childPID || (initialWait < 0 && errno == ECHILD) {
                 _ = kill(-childPID, SIGKILL)
                 return
             }
@@ -452,7 +538,8 @@ public enum AgySyncWrapper {
                 _ = kill(childPID, SIGTERM)
                 let deadline = Date().addingTimeInterval(0.10)
                 while Date() < deadline {
-                    if waitpid(childPID, &st, WNOHANG) == childPID {
+                    let waited = waitpid(childPID, &st, WNOHANG)
+                    if waited == childPID || (waited < 0 && errno == ECHILD) {
                         _ = kill(-childPID, SIGKILL)
                         return
                     }
@@ -461,6 +548,37 @@ public enum AgySyncWrapper {
             }
             _ = kill(-childPID, SIGKILL)
             _ = waitpid(childPID, &st, 0)
+        }
+
+        var receipts: [kevent] = Array(repeating: kevent(), count: changes.count)
+        let regN = kevent(kq, &changes, Int32(changes.count), &receipts, Int32(receipts.count), nil)
+        if regN < 0 {
+            reapChild(graceful: false)
+            return 4
+        }
+
+        for idx in 0..<Int(regN) {
+            let receipt = receipts[idx]
+            if (receipt.flags & UInt16(EV_ERROR)) != 0, receipt.data != 0 {
+                if receipt.filter == Int16(EVFILT_PROC) && Int32(receipt.data) == ESRCH {
+                    // Child exited before EVFILT_PROC was attached.
+                    reapChild(graceful: false)
+                    return 0
+                }
+                if receipt.filter == Int16(EVFILT_READ) {
+                    // Watchdog FD invalid/closed -> terminate child immediately.
+                    reapChild(graceful: false)
+                    return 0
+                }
+            }
+        }
+
+        // Guard against race where child exited right before kevent registration completed.
+        var earlyStatus: Int32 = 0
+        let earlyWait = waitpid(childPID, &earlyStatus, WNOHANG)
+        if earlyWait == childPID || (earlyWait < 0 && errno == ECHILD) {
+            _ = kill(-childPID, SIGKILL)
+            return 0
         }
 
         var event = kevent()
@@ -476,15 +594,40 @@ public enum AgySyncWrapper {
             switch event.filter {
             case Int16(EVFILT_PROC):
                 var st: Int32 = 0
-                _ = waitpid(childPID, &st, WNOHANG)
+                let waited = waitpid(childPID, &st, WNOHANG)
                 _ = kill(-childPID, SIGKILL)
+                if waited == 0 {
+                    _ = waitpid(childPID, &st, 0)
+                }
                 return 0
 
             case Int16(EVFILT_READ):
                 var buf = [UInt8](repeating: 0, count: 16)
-                let bytesRead = read(watchdogFD, &buf, buf.count)
-                let sawGraceful = bytesRead > 0 && buf.prefix(bytesRead).contains(UInt8(ascii: "G"))
-                let isEOF = (event.flags & UInt16(EV_EOF)) != 0 || bytesRead <= 0
+                var sawGraceful = false
+                var isEOF = (event.flags & UInt16(EV_EOF)) != 0
+                while true {
+                    let bytesRead = read(watchdogFD, &buf, buf.count)
+                    if bytesRead > 0 {
+                        if buf.prefix(bytesRead).contains(UInt8(ascii: "G")) {
+                            sawGraceful = true
+                            break
+                        }
+                        continue
+                    }
+                    if bytesRead == 0 {
+                        isEOF = true
+                        break
+                    }
+                    let err = errno
+                    if err == EINTR {
+                        continue
+                    }
+                    if err == EAGAIN || err == EWOULDBLOCK {
+                        break
+                    }
+                    isEOF = true
+                    break
+                }
                 if sawGraceful {
                     reapChild(graceful: true)
                     return 0
@@ -596,17 +739,52 @@ public enum CLILoginSupervisor {
         var origTermios = termios()
         let savedTermios = hasTTY && (tcgetattr(STDIN_FILENO, &origTermios) == 0)
 
-        // Install SIGHUP / SIGTERM handlers without SA_RESTART so poll() wakes promptly.
-        gLoginSupervisorStopSignal = 0
-        var sa = sigaction()
-        sa.__sigaction_u.__sa_handler = loginSupervisorSignalHandler
-        sigemptyset(&sa.sa_mask)
-        sa.sa_flags = 0
-        _ = sigaction(SIGHUP, &sa, nil)
-        _ = sigaction(SIGTERM, &sa, nil)
+        // Ignore SIGHUP/SIGTERM and observe them synchronously via kqueue EVFILT_SIGNAL
+        // (zero global mutable state, 100% async-signal-safe and Swift 6 strict-concurrency safe).
+        signal(SIGHUP, SIG_IGN)
+        signal(SIGTERM, SIG_IGN)
         // Ignore SIGINT in supervisor so Ctrl+C goes straight to foreground agy process group.
         signal(SIGINT, SIG_IGN)
         signal(SIGPIPE, SIG_IGN)
+
+        let sigKQ = kqueue()
+        if sigKQ >= 0 {
+            let kqFlags = fcntl(sigKQ, F_GETFD)
+            if kqFlags >= 0 {
+                _ = fcntl(sigKQ, F_SETFD, kqFlags | FD_CLOEXEC)
+            }
+            var sigChanges: [kevent] = [
+                kevent(
+                    ident: UInt(SIGHUP),
+                    filter: Int16(EVFILT_SIGNAL),
+                    flags: UInt16(EV_ADD | EV_ENABLE),
+                    fflags: 0,
+                    data: 0,
+                    udata: nil
+                ),
+                kevent(
+                    ident: UInt(SIGTERM),
+                    filter: Int16(EVFILT_SIGNAL),
+                    flags: UInt16(EV_ADD | EV_ENABLE),
+                    fflags: 0,
+                    data: 0,
+                    udata: nil
+                ),
+            ]
+            _ = kevent(sigKQ, &sigChanges, Int32(sigChanges.count), nil, 0, nil)
+        }
+        defer {
+            if sigKQ >= 0 {
+                _ = close(sigKQ)
+            }
+        }
+
+        func hasPendingStopSignal() -> Bool {
+            guard sigKQ >= 0 else { return false }
+            var ev = kevent()
+            var zero = timespec(tv_sec: 0, tv_nsec: 0)
+            return kevent(sigKQ, nil, 0, &ev, 1, &zero) > 0
+        }
 
         let childPID: pid_t
         do {
@@ -619,7 +797,8 @@ public enum CLILoginSupervisor {
                     inheritFDs: [STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO],
                     setProcessGroup: true,
                     startSuspended: true,
-                    closeOnExecDefault: true
+                    closeOnExecDefault: true,
+                    resetSignalDispositions: true
                 )
             )
         } catch {
@@ -660,6 +839,11 @@ public enum CLILoginSupervisor {
         let targetSnapshotURL = URL(fileURLWithPath: snapshotPath)
 
         while true {
+            if hasPendingStopSignal() {
+                killChildGroupAndReap()
+                return 0
+            }
+
             // Monitor ONLY hangup/error on STDIN — never POLLIN — so we never steal input from agy.
             var pfd = pollfd(fd: STDIN_FILENO, events: Int16(POLLERR | POLLHUP), revents: 0)
             let pr = poll(&pfd, 1, 150)
@@ -667,7 +851,7 @@ public enum CLILoginSupervisor {
             let ttyHungUp = (pr > 0 && (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0)
                 || (hasTTY && isatty(STDIN_FILENO) == 0)
 
-            if gLoginSupervisorStopSignal != 0 || ttyHungUp {
+            if hasPendingStopSignal() || ttyHungUp {
                 killChildGroupAndReap()
                 return 0
             }
@@ -679,7 +863,17 @@ public enum CLILoginSupervisor {
                 restoreTTYIfNeeded()
                 if let snap = evaluator.loadSnapshot(from: probeSnapshotURL),
                    let quota = snap.quota, !quota.isEmpty {
-                    _ = try? CLIProbeSupport.persistSnapshot(snap, to: targetSnapshotURL, evaluator: evaluator)
+                    do {
+                        _ = try CLIProbeSupport.persistSnapshot(snap, to: targetSnapshotURL, evaluator: evaluator)
+                    } catch {
+                        let errMsg = isChinese
+                            ? "\u{1B}[31m✗ 保存官方额度快照失败：\(error.localizedDescription)\u{1B}[0m\n"
+                            : "\u{1B}[31m✗ Failed to save official quota snapshot: \(error.localizedDescription)\u{1B}[0m\n"
+                        fputs(errMsg, stderr)
+                        fflush(stderr)
+                        writeDoneStatus("failed")
+                        return 1
+                    }
                 }
                 return 0
             }
@@ -690,7 +884,19 @@ public enum CLILoginSupervisor {
                let quota = snap.quota, !quota.isEmpty,
                let email = snap.email, !email.isEmpty,
                snap.agentState != "authenticating" {
-                _ = try? CLIProbeSupport.persistSnapshot(snap, to: targetSnapshotURL, evaluator: evaluator)
+                do {
+                    _ = try CLIProbeSupport.persistSnapshot(snap, to: targetSnapshotURL, evaluator: evaluator)
+                } catch {
+                    killChildGroupAndReap()
+                    restoreTTYIfNeeded()
+                    let errMsg = isChinese
+                        ? "\u{1B}[31m✗ 登录已完成，但保存官方额度快照失败：\(error.localizedDescription)\u{1B}[0m\n"
+                        : "\u{1B}[31m✗ Signed in, but failed to save official quota snapshot: \(error.localizedDescription)\u{1B}[0m\n"
+                    fputs(errMsg, stderr)
+                    fflush(stderr)
+                    writeDoneStatus("failed")
+                    return 1
+                }
                 // Brief grace period so agy flushes any local auth state before SIGKILL.
                 usleep(600_000)
                 killChildGroupAndReap()

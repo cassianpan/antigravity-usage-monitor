@@ -38,6 +38,29 @@ public enum UpdateCheckResult: Sendable, Equatable {
     case failed(String)
 }
 
+public enum UpdateCheckerError: Error, LocalizedError, Sendable, Equatable {
+    case untrustedURL(String)
+    case invalidResponse
+    case httpError(statusCode: Int)
+    case invalidChecksumEncoding
+    case checksumNotFound(fileName: String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .untrustedURL(let url):
+            return "不受信任的更新地址：\(url)"
+        case .invalidResponse:
+            return "服务器响应无效"
+        case .httpError(let statusCode):
+            return "HTTP \(statusCode)"
+        case .invalidChecksumEncoding:
+            return "校验和文件编码无效（非 UTF-8）"
+        case .checksumNotFound(let fileName):
+            return "校验和文件中未找到 \(fileName) 的合法 SHA-256"
+        }
+    }
+}
+
 public enum AppVersionComparator {
     public static func normalize(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -111,6 +134,33 @@ public struct UpdateChecker: Sendable {
         self.latestReleaseAPIURL = latestReleaseAPIURL
     }
 
+    public static let trustedDownloadHosts: Set<String> = [
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    ]
+
+    public static func isTrustedReleaseURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              url.user == nil,
+              url.password == nil,
+              let host = url.host?.lowercased() else {
+            return false
+        }
+        if let port = url.port, port != 443 {
+            return false
+        }
+        return trustedDownloadHosts.contains(host)
+    }
+
+    public static func isValidSHA256Hex(_ candidate: String) -> Bool {
+        let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.utf8.count == 64 else { return false }
+        return trimmed.utf8.allSatisfy { b in
+            (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+        }
+    }
+
     public static func decodeGitHubRelease(_ data: Data, currentVersion: String) throws -> UpdateCheckResult {
         let release = try JSONDecoder().decode(GitHubReleaseResponse.self, from: data)
         let localVersion = AppVersionComparator.normalize(currentVersion)
@@ -118,9 +168,12 @@ public struct UpdateChecker: Sendable {
             return .upToDate(current: localVersion)
         }
         let remoteVersion = AppVersionComparator.normalize(release.tagName)
-        guard AppVersionComparator.isNewer(remoteVersion, than: localVersion),
-              let pageURL = URL(string: release.htmlUrl) else {
+        guard AppVersionComparator.isNewer(remoteVersion, than: localVersion) else {
             return .upToDate(current: localVersion)
+        }
+
+        guard let pageURL = URL(string: release.htmlUrl), isTrustedReleaseURL(pageURL) else {
+            throw UpdateCheckerError.untrustedURL(release.htmlUrl)
         }
 
         let assets = release.assets ?? []
@@ -129,13 +182,33 @@ public struct UpdateChecker: Sendable {
         let checksumAsset = assets.first(where: { $0.name == "SHA256SUMS.txt" })
             ?? zipAsset.flatMap { z in assets.first(where: { $0.name == z.name + ".sha256" }) }
 
+        let validatedZipURL: URL?
+        if let zipAsset {
+            guard let url = URL(string: zipAsset.browserDownloadUrl), isTrustedReleaseURL(url) else {
+                throw UpdateCheckerError.untrustedURL(zipAsset.browserDownloadUrl)
+            }
+            validatedZipURL = url
+        } else {
+            validatedZipURL = nil
+        }
+
+        let validatedChecksumsURL: URL?
+        if let checksumAsset {
+            guard let url = URL(string: checksumAsset.browserDownloadUrl), isTrustedReleaseURL(url) else {
+                throw UpdateCheckerError.untrustedURL(checksumAsset.browserDownloadUrl)
+            }
+            validatedChecksumsURL = url
+        } else {
+            validatedChecksumsURL = nil
+        }
+
         let info = AppUpdateInfo(
             version: remoteVersion,
             tagName: release.tagName,
             releaseURL: pageURL,
-            zipURL: zipAsset.flatMap { URL(string: $0.browserDownloadUrl) },
+            zipURL: validatedZipURL,
             zipFileName: zipAsset?.name,
-            checksumsURL: checksumAsset.flatMap { URL(string: $0.browserDownloadUrl) },
+            checksumsURL: validatedChecksumsURL,
             releaseNotes: (release.body ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
             publishedAt: release.publishedAt
         )
@@ -162,20 +235,35 @@ public struct UpdateChecker: Sendable {
         }
     }
 
-    public static func parseSHA256(from checksumText: String, matchingFileName: String) -> String? {
+    public static func parseSHA256(
+        from checksumText: String,
+        matchingFileName: String,
+        requireFileNameMatch: Bool = false
+    ) -> String? {
         let target = matchingFileName.trimmingCharacters(in: .whitespacesAndNewlines)
-        for rawLine in checksumText.split(whereSeparator: \.isNewline) {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !line.isEmpty else { continue }
+        let nonEmptyLines = checksumText
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        for line in nonEmptyLines {
             let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
-            guard let hash = parts.first, hash.count == 64 else { continue }
+            guard let rawHash = parts.first else { continue }
+            let hash = String(rawHash)
+            guard isValidSHA256Hex(hash) else { continue }
+
             if parts.count == 1 {
-                return String(hash).lowercased()
+                if !requireFileNameMatch && nonEmptyLines.count == 1 {
+                    return hash.lowercased()
+                }
+                continue
             }
+
+            guard !target.isEmpty else { continue }
             let filePart = parts.dropFirst().joined(separator: " ")
                 .trimmingCharacters(in: CharacterSet(charactersIn: "* "))
             if filePart == target || filePart.hasSuffix("/" + target) {
-                return String(hash).lowercased()
+                return hash.lowercased()
             }
         }
         return nil
@@ -187,26 +275,47 @@ public struct UpdateChecker: Sendable {
     }
 
     public static func verifySHA256(data: Data, expectedHex: String) -> Bool {
-        sha256Hex(of: data) == expectedHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalized = expectedHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard isValidSHA256Hex(normalized) else { return false }
+        return sha256Hex(of: data) == normalized
     }
 
     public func fetchExpectedSHA256(from checksumsURL: URL, matchingFileName: String) async throws -> String? {
+        guard Self.isTrustedReleaseURL(checksumsURL) else {
+            throw UpdateCheckerError.untrustedURL(checksumsURL.absoluteString)
+        }
         var request = URLRequest(url: checksumsURL)
         request.timeoutInterval = 15
         request.setValue("AntigravityUsageMonitor", forHTTPHeaderField: "User-Agent")
         let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            return nil
+        guard let http = response as? HTTPURLResponse else {
+            throw UpdateCheckerError.invalidResponse
         }
-        guard let text = String(data: data, encoding: .utf8) else { return nil }
-        return Self.parseSHA256(from: text, matchingFileName: matchingFileName)
+        guard (200..<300).contains(http.statusCode) else {
+            throw UpdateCheckerError.httpError(statusCode: http.statusCode)
+        }
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw UpdateCheckerError.invalidChecksumEncoding
+        }
+        let requireFileNameMatch = !checksumsURL.lastPathComponent.lowercased().hasSuffix(".sha256")
+        guard let parsed = Self.parseSHA256(
+            from: text,
+            matchingFileName: matchingFileName,
+            requireFileNameMatch: requireFileNameMatch
+        ) else {
+            throw UpdateCheckerError.checksumNotFound(fileName: matchingFileName)
+        }
+        return parsed
     }
 
     public func downloadData(
         from url: URL,
         onProgress: (@MainActor @Sendable (Double) -> Void)? = nil
     ) async throws -> Data {
-        try await withCheckedThrowingContinuation { continuation in
+        guard Self.isTrustedReleaseURL(url) else {
+            throw UpdateCheckerError.untrustedURL(url.absoluteString)
+        }
+        return try await withCheckedThrowingContinuation { continuation in
             let delegate = UpdateDownloadDelegate(onProgress: onProgress, continuation: continuation)
             let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
             var request = URLRequest(url: url)
@@ -235,19 +344,49 @@ private final class UpdateDownloadDelegate: NSObject, URLSessionDownloadDelegate
 
     func urlSession(
         _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let targetURL = request.url,
+              targetURL.scheme?.lowercased() == "https",
+              targetURL.user == nil,
+              targetURL.password == nil,
+              let host = targetURL.host?.lowercased(),
+              (host == "github.com" || host.hasSuffix(".githubusercontent.com")),
+              (targetURL.port == nil || targetURL.port == 443) else {
+            completionHandler(nil)
+            finish(.failure(UpdateCheckerError.untrustedURL(request.url?.absoluteString ?? "")))
+            return
+        }
+        completionHandler(request)
+    }
+
+    func urlSession(
+        _ session: URLSession,
         downloadTask: URLSessionDownloadTask,
         didWriteData bytesWritten: Int64,
         totalBytesWritten: Int64,
         totalBytesExpectedToWrite: Int64
     ) {
-        guard totalBytesExpectedToWrite > 0, let onProgress else { return }
-        let fraction = max(0, min(1, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)))
+        guard totalBytesExpectedToWrite > 0, totalBytesWritten >= 0, let onProgress else { return }
+        let raw = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
+        let fraction = UsageFormatter.clamp01(raw)
         Task { @MainActor in
             onProgress(fraction)
         }
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        guard let http = downloadTask.response as? HTTPURLResponse else {
+            finish(.failure(UpdateCheckerError.invalidResponse))
+            return
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            finish(.failure(UpdateCheckerError.httpError(statusCode: http.statusCode)))
+            return
+        }
         do {
             let data = try Data(contentsOf: location)
             guard !data.isEmpty else {
@@ -263,6 +402,8 @@ private final class UpdateDownloadDelegate: NSObject, URLSessionDownloadDelegate
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if let error {
             finish(.failure(error))
+        } else {
+            finish(.failure(UpdateCheckerError.invalidResponse))
         }
     }
 

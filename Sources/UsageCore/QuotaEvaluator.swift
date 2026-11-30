@@ -1,6 +1,8 @@
+import Darwin
 import Foundation
 
 public struct QuotaEvaluator: Sendable {
+    public static let maxSnapshotBytes: Int64 = 2 * 1024 * 1024
     public let staleThresholdSeconds: TimeInterval
 
     public init(staleThresholdSeconds: TimeInterval = 30 * 60) {
@@ -8,11 +10,39 @@ public struct QuotaEvaluator: Sendable {
     }
 
     public func loadSnapshot(from url: URL) -> StatusLineSnapshot? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { _ = close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0 else { return nil }
+        guard (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        guard st.st_size >= 0 && st.st_size <= Self.maxSnapshotBytes else { return nil }
+
+        var data = Data()
+        if st.st_size > 0 {
+            data.reserveCapacity(Int(st.st_size))
+        }
+        var buffer = [UInt8](repeating: 0, count: 16_384)
+        while true {
+            let n = read(fd, &buffer, buffer.count)
+            if n > 0 {
+                if Int64(data.count + n) > Self.maxSnapshotBytes {
+                    return nil
+                }
+                data.append(buffer, count: n)
+            } else if n == 0 {
+                break
+            } else {
+                if errno == EINTR { continue }
+                return nil
+            }
+        }
+
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .custom { decoder in
             let container = try decoder.singleValueContainer()
-            if let timestamp = try? container.decode(Double.self) {
+            if let timestamp = try? container.decode(Double.self), timestamp.isFinite {
                 return Date(timeIntervalSince1970: timestamp)
             }
             if let string = try? container.decode(String.self), let date = ISO8601DateParser.parse(string) {
@@ -29,7 +59,10 @@ public struct QuotaEvaluator: Sendable {
             return parsed
         }
 
-        let mtime = (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date)
+        let mtime = Date(
+            timeIntervalSince1970: Double(st.st_mtimespec.tv_sec)
+                + Double(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
+        )
         return StatusLineSnapshot(
             conversationId: parsed.conversationId,
             conversationTitle: parsed.conversationTitle,
@@ -45,7 +78,7 @@ public struct QuotaEvaluator: Sendable {
         )
     }
 
-    public func evaluate(snapshot: StatusLineSnapshot?, now: Date = Date()) -> OfficialQuotaReport {
+    public func evaluate(snapshot: StatusLineSnapshot?, now: Date = Date(), zh: Bool = true) -> OfficialQuotaReport {
         guard let snapshot else {
             return OfficialQuotaReport()
         }
@@ -86,7 +119,7 @@ public struct QuotaEvaluator: Sendable {
                 evaluatedBuckets.append(
                     QuotaBucketEvaluation(
                         bucketId: bucketId,
-                        displayName: Self.displayName(for: bucketId, kind: kind),
+                        displayName: Self.displayName(for: bucketId, kind: kind, zh: zh),
                         windowKind: kind,
                         usedFraction: effectiveUsed,
                         remainingFraction: effectiveRemaining,
@@ -209,13 +242,13 @@ public struct QuotaEvaluator: Sendable {
         return nil
     }
 
-    private static func displayName(for bucketId: String, kind: QuotaWindowKind) -> String {
+    public static func displayName(for bucketId: String, kind: QuotaWindowKind, zh: Bool = true) -> String {
         let lower = bucketId.lowercased()
         let group: String
         if lower.contains("gemini") {
             group = "Gemini"
         } else if lower.contains("3p") || lower.contains("third") {
-            group = "第三方模型"
+            group = zh ? "第三方模型" : "3P Models"
         } else if lower.contains("claude") {
             group = "Claude"
         } else if lower.contains("gpt") {
@@ -232,15 +265,16 @@ public struct QuotaEvaluator: Sendable {
 
         switch kind {
         case .fiveHour:
-            return "5 小时 · \(group)"
+            return zh ? "5 小时 · \(group)" : "5h · \(group)"
         case .weekly:
-            return "本周 · \(group)"
+            return zh ? "本周 · \(group)" : "Weekly · \(group)"
         case .other:
             return group
         }
     }
 
-    private static func clamp01(_ value: Double) -> Double {
-        max(0.0, min(1.0, value))
+    public static func clamp01(_ value: Double) -> Double {
+        guard value.isFinite else { return 0.0 }
+        return max(0.0, min(1.0, value))
     }
 }

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import UsageCore
@@ -76,5 +77,94 @@ final class QuotaEvaluatorTests: XCTestCase {
         XCTAssertEqual(report.primaryFiveHour?.usedPercentageInt, 0)
         XCTAssertEqual(report.primaryFiveHour?.remainingFraction, 1.0)
         XCTAssertEqual(report.primaryFiveHour?.isOverPace, false)
+    }
+
+    func testBilingualDisplayNamesAndNaNSafety() {
+        XCTAssertEqual(QuotaEvaluator.displayName(for: "gemini-5h", kind: .fiveHour), "5 小时 · Gemini")
+        XCTAssertEqual(QuotaEvaluator.displayName(for: "gemini-5h", kind: .fiveHour, zh: false), "5h · Gemini")
+        XCTAssertEqual(QuotaEvaluator.displayName(for: "3p-weekly", kind: .weekly), "本周 · 第三方模型")
+        XCTAssertEqual(QuotaEvaluator.displayName(for: "3p-weekly", kind: .weekly, zh: false), "Weekly · 3P Models")
+        XCTAssertEqual(QuotaEvaluator.displayName(for: "claude-5h", kind: .fiveHour, zh: false), "5h · Claude")
+
+        XCTAssertEqual(QuotaEvaluator.clamp01(.nan), 0.0)
+        XCTAssertEqual(QuotaEvaluator.clamp01(.infinity), 0.0)
+        XCTAssertEqual(QuotaEvaluator.clamp01(-.infinity), 0.0)
+
+        let nanBucket = QuotaBucketEvaluation(
+            bucketId: "gemini-5h",
+            displayName: "5h · Gemini",
+            windowKind: .fiveHour,
+            usedFraction: .nan,
+            remainingFraction: .nan,
+            safeLineFraction: .nan,
+            resetTime: nil,
+            remainingSecondsUntilReset: nil,
+            isResetElapsed: false,
+            isDisabled: false
+        )
+        XCTAssertEqual(nanBucket.usedPercentageInt, 0)
+        XCTAssertEqual(nanBucket.remainingPercentageInt, 100)
+        XCTAssertNil(nanBucket.safeLinePercentageInt)
+        XCTAssertFalse(nanBucket.isOverPace)
+
+        let infBucket = QuotaBucketEvaluation(
+            bucketId: "gemini-5h",
+            displayName: "5h · Gemini",
+            windowKind: .fiveHour,
+            usedFraction: .infinity,
+            remainingFraction: -.infinity,
+            safeLineFraction: .infinity,
+            resetTime: nil,
+            remainingSecondsUntilReset: nil,
+            isResetElapsed: false,
+            isDisabled: false
+        )
+        XCTAssertEqual(infBucket.usedPercentageInt, 0)
+        XCTAssertNil(infBucket.safeLinePercentageInt)
+
+        let now = ISO8601DateParser.parse("2026-11-23T12:00:00Z")!
+        let snapshot = StatusLineSnapshot(
+            quota: [
+                "3p-5h": StatusLineQuotaBucket(remainingFraction: 0.4, resetInSeconds: 3600),
+            ],
+            capturedAt: now
+        )
+        let enReport = QuotaEvaluator().evaluate(snapshot: snapshot, now: now, zh: false)
+        XCTAssertEqual(enReport.primaryFiveHour?.displayName, "5h · 3P Models")
+    }
+
+    func testLoadSnapshotRejectsSymlinkFIFODirectoryAndOversizedFile() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("aum-quota-sec-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let evaluator = QuotaEvaluator()
+
+        // 1. Valid regular file (without _captured_at -> falls back to fstat mtime)
+        let validURL = tmp.appendingPathComponent("valid.json")
+        try #"{"plan_tier":"Ultra","email":"u@example.com"}"#.write(to: validURL, atomically: true, encoding: .utf8)
+        let loaded = evaluator.loadSnapshot(from: validURL)
+        XCTAssertEqual(loaded?.planTier, "Ultra")
+        XCTAssertNotNil(loaded?.capturedAt)
+
+        // 2. Symlink must be rejected (O_NOFOLLOW)
+        let symlinkURL = tmp.appendingPathComponent("link.json")
+        try fm.createSymbolicLink(at: symlinkURL, withDestinationURL: validURL)
+        XCTAssertNil(evaluator.loadSnapshot(from: symlinkURL))
+
+        // 3. Directory must be rejected (S_IFREG)
+        XCTAssertNil(evaluator.loadSnapshot(from: tmp))
+
+        // 4. Named pipe (FIFO) must be rejected immediately without hanging (O_NONBLOCK + S_IFREG)
+        let fifoURL = tmp.appendingPathComponent("trap.fifo")
+        XCTAssertEqual(mkfifo(fifoURL.path, 0o600), 0)
+        XCTAssertNil(evaluator.loadSnapshot(from: fifoURL))
+
+        // 5. File exceeding 2MB limit must be rejected
+        let oversizedURL = tmp.appendingPathComponent("oversized.json")
+        let hugePad = String(repeating: " ", count: Int(QuotaEvaluator.maxSnapshotBytes) + 1024)
+        try ("{\"plan_tier\":\"Pro\"}\(hugePad)").write(to: oversizedURL, atomically: true, encoding: .utf8)
+        XCTAssertNil(evaluator.loadSnapshot(from: oversizedURL))
     }
 }

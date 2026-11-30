@@ -532,7 +532,8 @@ public struct QuotaBucketEvaluation: Sendable, Equatable, Identifiable {
 
     /// Rounded down integer percentage (matching Claude Usage Monitor / official rounding).
     public var usedPercentageInt: Int {
-        Int(floor(max(0, min(1, usedFraction)) * 100.0 + 1e-9))
+        guard usedFraction.isFinite else { return 0 }
+        return Int(floor(max(0.0, min(1.0, usedFraction)) * 100.0 + 1e-9))
     }
 
     public var remainingPercentageInt: Int {
@@ -540,8 +541,8 @@ public struct QuotaBucketEvaluation: Sendable, Equatable, Identifiable {
     }
 
     public var safeLinePercentageInt: Int? {
-        guard let safe = safeLineFraction else { return nil }
-        return Int(floor(max(0, min(1, safe)) * 100.0 + 1e-9))
+        guard let safe = safeLineFraction, safe.isFinite else { return nil }
+        return Int(floor(max(0.0, min(1.0, safe)) * 100.0 + 1e-9))
     }
 
     public var isOverPace: Bool {
