@@ -77,10 +77,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var globalClickMonitor: Any?
     private var localKeyMonitor: Any?
     private var menuBarAnimTimer: Timer?
+    private var menuBarAnimInterval: TimeInterval = 0
     private var menuBarSpinning: Bool = false
     private var menuBarSpinAngle: CGFloat = 0
     private var menuBarBreathPhase: CGFloat = .pi
     private var cachedMenuBarColumns: [MenuBarColumnItem] = []
+    private var lastRenderedDarkMenuBar: Bool?
     private var buttonAppearanceObservation: NSKeyValueObservation?
     private var interfaceThemeObserver: (any NSObjectProtocol)?
     private var disclosureTracks: [String: DisclosureTrack] = [:]
@@ -108,9 +110,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             button.target = self
             button.action = #selector(handleStatusClick(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.title = ""
+            button.attributedTitle = NSAttributedString(string: "")
+            button.imagePosition = .imageOnly
             buttonAppearanceObservation = button.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
                 Task { @MainActor [weak self] in
-                    self?.renderMenuBarImage()
+                    self?.renderMenuBarImageIfAppearanceChanged()
                 }
             }
         }
@@ -120,7 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.renderMenuBarImage()
+                self?.renderMenuBarImageIfAppearanceChanged()
             }
         }
 
@@ -479,8 +484,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let needsTimer = menuBarSpinning || shouldBreathe
 
         if needsTimer {
-            guard menuBarAnimTimer == nil else { return }
-            let timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            let targetInterval: TimeInterval = menuBarSpinning ? 0.05 : 0.10
+            if menuBarAnimTimer != nil && menuBarAnimInterval == targetInterval {
+                return
+            }
+            menuBarAnimTimer?.invalidate()
+            menuBarAnimInterval = targetInterval
+            let breathStep = CGFloat((.pi * 2.0) * (targetInterval / 2.0))
+            let timer = Timer.scheduledTimer(withTimeInterval: targetInterval, repeats: true) { [weak self] _ in
                 Task { @MainActor in
                     guard let self else { return }
                     if self.menuBarSpinning {
@@ -490,7 +501,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         }
                     }
                     if self.activeMenuBarAgentCount() > 0 && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                        self.menuBarBreathPhase += (.pi * 2.0) / 40.0
+                        self.menuBarBreathPhase += breathStep
                         if self.menuBarBreathPhase >= .pi * 2.0 {
                             self.menuBarBreathPhase -= .pi * 2.0
                         }
@@ -500,11 +511,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     self.renderMenuBarImage()
                 }
             }
-            timer.tolerance = 0.01
+            timer.tolerance = targetInterval * 0.25
             menuBarAnimTimer = timer
         } else {
             menuBarAnimTimer?.invalidate()
             menuBarAnimTimer = nil
+            menuBarAnimInterval = 0
             menuBarSpinAngle = 0
             menuBarBreathPhase = .pi
         }
@@ -557,22 +569,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         updateMenuBarAccessibilityLabel()
     }
 
-    /// Lightweight render path used both on data changes and 20fps animation frames (reuses cached columns).
+    private func renderMenuBarImageIfAppearanceChanged() {
+        let dark = isDarkMenuBar
+        guard dark != lastRenderedDarkMenuBar else { return }
+        renderMenuBarImage()
+    }
+
+    /// Lightweight render path used both on data changes and animation frames (reuses cached columns).
     private func renderMenuBarImage() {
         guard let button = statusItem?.button else { return }
         let agentCount = activeMenuBarAgentCount()
         let phase: CGFloat = (agentCount > 0 && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
             ? menuBarBreathPhase
             : .pi
-        button.title = ""
-        button.attributedTitle = NSAttributedString(string: "")
-        button.imagePosition = .imageOnly
+        let dark = isDarkMenuBar
+        lastRenderedDarkMenuBar = dark
         button.image = MenuBarRenderer.render(
             columns: cachedMenuBarColumns,
             spinAngleRadians: menuBarSpinAngle,
             runningAgentCount: agentCount,
             breathingPhase: phase,
-            isDarkMenuBar: isDarkMenuBar
+            isDarkMenuBar: dark
         )
     }
 
