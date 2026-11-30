@@ -2,6 +2,27 @@ import AppKit
 import SwiftUI
 import UsageCore
 
+/// Native `SwiftUI.State<Value>` wrapper exposed via `DynamicProperty`.
+/// Avoids Xcode-only `SwiftUIMacros.StateMacro` so CommandLineTools builds get real view-local state.
+@MainActor
+@propertyWrapper
+struct LocalState<Value>: DynamicProperty {
+    private var storage: SwiftUI.State<Value>
+
+    init(wrappedValue: Value) {
+        self.storage = SwiftUI.State(initialValue: wrappedValue)
+    }
+
+    var wrappedValue: Value {
+        get { storage.wrappedValue }
+        nonmutating set { storage.wrappedValue = newValue }
+    }
+
+    var projectedValue: Binding<Value> {
+        storage.projectedValue
+    }
+}
+
 extension Color {
     init(hex: UInt32, opacity: Double = 1) {
         self.init(
@@ -25,7 +46,7 @@ extension NSColor {
     }
 }
 
-/// 1:1 aligned with claude-usage-monitor translucent dark glass + Antigravity Blue (#4F8CFF) accent.
+/// Translucent dark glass palette + Antigravity Blue (#4F8CFF) accent.
 enum Palette {
     static let accentHex: UInt32 = 0x4F8CFF
     static let accent = Color(hex: accentHex)
@@ -54,10 +75,11 @@ enum Palette {
     static let output = Color.white.opacity(0.36)
 
     static func levelHex(for fraction: Double, overPace: Bool = false) -> UInt32 {
-        if overPace || fraction >= 0.90 { return 0xE5584F }
-        if fraction >= 0.75 { return 0xE57A4B }
-        if fraction >= 0.55 { return 0xE3A24B }
-        if fraction >= 0.35 { return 0x9EC95A }
+        let safeFraction = fraction.isFinite ? fraction : 0
+        if overPace || safeFraction >= 0.90 { return 0xE5584F }
+        if safeFraction >= 0.75 { return 0xE57A4B }
+        if safeFraction >= 0.55 { return 0xE3A24B }
+        if safeFraction >= 0.35 { return 0x9EC95A }
         return 0x5EC27B
     }
 
@@ -73,7 +95,7 @@ enum Metrics {
     static let padding: CGFloat = 16
 }
 
-// MARK: - Native macOS Frosted Glass (1:1 aligned with Surfaces.swift)
+// MARK: - Native macOS Frosted Glass
 
 struct GlassEffect: NSViewRepresentable {
     var material: NSVisualEffectView.Material = .popover
@@ -151,7 +173,7 @@ struct Hairline: View {
     }
 }
 
-/// Plan badge matching claude-usage-monitor's PlanTag (Pro outlined, Max tinted, Ultra solid).
+/// Plan badge (Pro outlined, Max tinted, Ultra solid gradient).
 struct PlanTagView: View {
     let rawTier: String
 
@@ -197,16 +219,18 @@ struct PlanTagView: View {
     }
 }
 
-/// Quiet icon-box hint row matching Claude Usage Monitor's login/empty notice blocks.
+/// Quiet icon-box hint row with local `@State` hover isolation.
 struct QuietNoticeRow: View {
     let systemImage: String
     let title: String
     let subtitle: String
     var actionTitle: String? = nil
     var actionIcon: String = "chevron.forward.square"
-    var isActionHovered: Bool = false
-    var onActionHover: ((Bool) -> Void)? = nil
+    var hoverResetToken: UInt64 = 0
     var onAction: (() -> Void)? = nil
+
+    @LocalState private var isActionHovered: Bool = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(alignment: .top, spacing: 11) {
@@ -218,6 +242,7 @@ struct QuietNoticeRow: View {
                     .foregroundStyle(Palette.secondary)
             }
             .frame(width: 32, height: 32)
+            .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
@@ -247,9 +272,16 @@ struct QuietNoticeRow: View {
                     }
                     .buttonStyle(PressableStyle())
                     .onHover { inside in
-                        withAnimation(.easeOut(duration: 0.14)) {
-                            onActionHover?(inside)
+                        if reduceMotion {
+                            isActionHovered = inside
+                        } else {
+                            withAnimation(.easeOut(duration: 0.14)) {
+                                isActionHovered = inside
+                            }
                         }
+                    }
+                    .onChange(of: hoverResetToken) { _, _ in
+                        isActionHovered = false
                     }
                     .padding(.top, 5)
                 }
@@ -322,7 +354,6 @@ struct L10n {
     var resetsIn: String { zh ? "重置倒计时 " : "Resets in " }
     var resetDone: String { zh ? "已重置" : "Reset" }
     var safeLine: String { zh ? "安全线 " : "Safe line " }
-    var syncedSuffix: String { zh ? "同步" : "ago" }
     var contextIdleTitle: String { zh ? "当前没有活跃的 agy 会话" : "No active agy session" }
     var contextIdleSubtitle: String {
         zh
@@ -345,13 +376,16 @@ struct ThinBar: View {
     var safeLine: Double? = nil
     var exceeded: Bool = false
     var isPointed: Bool = false
+    var accessibilityLabelText: String? = nil
+    var accessibilityValueText: String? = nil
 
     var body: some View {
+        let clamped = fraction.isFinite ? max(0, min(1, fraction)) : 0
+        let defaultPct = "\(Int((clamped * 100).rounded()))%"
         GeometryReader { geo in
             let width = geo.size.width
-            let clamped = max(0, min(1, fraction))
             let fillWidth = clamped > 0 ? max(height, width * clamped) : 0
-            let markX = safeLine.map { width * max(0, min(1, $0)) }
+            let markX = safeLine.flatMap { $0.isFinite ? width * max(0, min(1, $0)) : nil }
 
             ZStack(alignment: .leading) {
                 Capsule()
@@ -392,24 +426,36 @@ struct ThinBar: View {
             }
         }
         .frame(height: height + 8)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityLabelText ?? "Progress")
+        .accessibilityValue(accessibilityValueText ?? defaultPct)
     }
 }
 
 struct MiniBarsView: View {
     let points: [DailyUsagePoint]
     let highlightIndex: Int
-    let interaction: PanelInteractionState
+    let hoverResetToken: UInt64
     let tipCenter: TipCenter
     let isChinese: Bool
     let formatMoney: (Double) -> String
 
+    @LocalState private var hoveredBarIndex: Int? = nil
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
         let maxVal = max(1, points.map(\.totalTokens).max() ?? 1)
+        let totalTokens = points.reduce(0) { $0 + $1.totalTokens }
+        let chartLabel = isChinese ? "近 \(points.count) 天用量柱状图" : "\(points.count)-day usage bar chart"
+        let chartValue = isChinese
+            ? "合计 \(UsageFormatter.compactTokens(totalTokens)) tokens"
+            : "Total \(UsageFormatter.compactTokens(totalTokens)) tokens"
+
         HStack(alignment: .bottom, spacing: 3) {
             ForEach(Array(points.enumerated()), id: \.offset) { idx, point in
                 let ratio = Double(point.totalTokens) / Double(maxVal)
                 let isToday = idx == highlightIndex
-                let isHovered = interaction.hoveredBarIndex == idx
+                let isHovered = hoveredBarIndex == idx
                 RoundedRectangle(cornerRadius: 1.5)
                     .fill(
                         isToday
@@ -422,13 +468,20 @@ struct MiniBarsView: View {
                     .frame(height: 32, alignment: .bottom)
                     .contentShape(Rectangle())
                     .onHover { inside in
-                        withAnimation(.easeOut(duration: 0.12)) {
+                        let update = {
                             if inside {
-                                if interaction.hoveredBarIndex != idx {
-                                    interaction.hoveredBarIndex = idx
+                                if hoveredBarIndex != idx {
+                                    hoveredBarIndex = idx
                                 }
-                            } else if interaction.hoveredBarIndex == idx {
-                                interaction.hoveredBarIndex = nil
+                            } else if hoveredBarIndex == idx {
+                                hoveredBarIndex = nil
+                            }
+                        }
+                        if reduceMotion {
+                            update()
+                        } else {
+                            withAnimation(.easeOut(duration: 0.12)) {
+                                update()
                             }
                         }
                     }
@@ -444,18 +497,28 @@ struct MiniBarsView: View {
             }
         }
         .frame(height: 32, alignment: .bottom)
+        .onChange(of: hoverResetToken) { _, _ in
+            hoveredBarIndex = nil
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(chartLabel)
+        .accessibilityValue(chartValue)
     }
 }
 
 struct SparklineView: View {
     let samples: [OutputSpeedSample]
     let hoveredIndex: Int?
+    let isChinese: Bool
     let onHoverIndex: (Int?) -> Void
     let onTap: () -> Void
 
     var body: some View {
         let recent = Array(samples.suffix(18))
-        let values = recent.map(\.tokensPerSec)
+        let values = recent.map { $0.tokensPerSec.isFinite ? max(0, $0.tokensPerSec) : 0 }
+        let latestVal = values.last ?? 0
+        let latestRounded = Int(latestVal.rounded())
+
         GeometryReader { geo in
             let w = geo.size.width
             let h = geo.size.height
@@ -512,10 +575,18 @@ struct SparklineView: View {
             }
         }
         .frame(width: 104, height: 30)
+        .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel(isChinese ? "输出速度折线图" : "Output speed sparkline")
+        .accessibilityValue(isChinese ? "最新约 \(latestRounded) tok/s，共 \(recent.count) 个样本" : "Latest ~\(latestRounded) tok/s across \(recent.count) samples")
+        .accessibilityHint(isChinese ? "点击切换为 1 小时回复散点图" : "Activate to switch to the 1-hour reply dot plot")
+        .accessibilityAction {
+            onTap()
+        }
     }
 
-    /// Monotone cubic Hermite spline (Steffen / D3 monotoneX) matching claude-usage-monitor:
-    /// smoothly interpolates through every point without ever overshooting local extrema.
+    /// Monotone cubic Hermite spline (Steffen / D3 monotoneX):
+    /// smoothly interpolates through every point without overshooting local extrema.
     private static func monotoneCubicPath(_ p: [CGPoint]) -> Path {
         var path = Path()
         guard let first = p.first else { return path }
@@ -567,18 +638,20 @@ struct SparklineView: View {
     }
 }
 
-/// 1-hour reply dot/heat scatter plot (matching claude-usage-monitor SpeedChart).
+/// 1-hour reply dot/heat scatter plot.
 /// Tap anywhere to toggle back to the compact sparkline.
 struct SpeedDotChartView: View {
     let samples: [OutputSpeedSample]
     let now: Date
     let hoveredSampleId: Int?
+    let isChinese: Bool
     let onHoverSample: (Int?) -> Void
     let onTap: () -> Void
 
     var body: some View {
-        let minSpeed = max(0, (samples.map(\.tokensPerSec).min() ?? 0) * 0.8)
-        let maxSpeed = max(minSpeed + 10, (samples.map(\.tokensPerSec).max() ?? 60) * 1.1)
+        let speeds = samples.map { $0.tokensPerSec.isFinite ? max(0, $0.tokensPerSec) : 0 }
+        let minSpeed = max(0, (speeds.min() ?? 0) * 0.8)
+        let maxSpeed = max(minSpeed + 10, (speeds.max() ?? 60) * 1.1)
         let maxOut = max(1, samples.map(\.outputTokens).max() ?? 1)
 
         GeometryReader { geo in
@@ -599,9 +672,10 @@ struct SpeedDotChartView: View {
                 ForEach(samples) { sample in
                     let age = max(0, min(span, now.timeIntervalSince(sample.timestamp)))
                     let x = w * CGFloat(1.0 - age / span)
-                    let normY = (sample.tokensPerSec - minSpeed) / (maxSpeed - minSpeed)
+                    let safeSpeed = sample.tokensPerSec.isFinite ? max(0, sample.tokensPerSec) : 0
+                    let normY = (safeSpeed - minSpeed) / (maxSpeed - minSpeed)
                     let y = h - CGFloat(normY) * (h - 14) - 7
-                    let sizeRatio = sqrt(Double(sample.outputTokens) / Double(maxOut))
+                    let sizeRatio = sqrt(Double(max(0, sample.outputTokens)) / Double(maxOut))
                     let baseSize = CGFloat(4.5 + sizeRatio * 5.0)
                     let isHovered = hoveredSampleId == sample.id
                     let isLatest = sample.id == samples.last?.id
@@ -626,7 +700,8 @@ struct SpeedDotChartView: View {
                     for sample in samples {
                         let age = max(0, min(span, now.timeIntervalSince(sample.timestamp)))
                         let sx = max(6, min(w - 6, w * CGFloat(1.0 - age / span)))
-                        let normY = (sample.tokensPerSec - minSpeed) / (maxSpeed - minSpeed)
+                        let safeSpeed = sample.tokensPerSec.isFinite ? max(0, sample.tokensPerSec) : 0
+                        let normY = (safeSpeed - minSpeed) / (maxSpeed - minSpeed)
                         let sy = h - CGFloat(normY) * (h - 14) - 7
                         let d = hypot(loc.x - sx, loc.y - sy)
                         if d < bestDist {
@@ -650,6 +725,14 @@ struct SpeedDotChartView: View {
         .frame(height: 62)
         .padding(.horizontal, 4)
         .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel(isChinese ? "近 1 小时回复速度散点图" : "1-hour reply speed dot plot")
+        .accessibilityValue(isChinese ? "共 \(samples.count) 次回复" : "\(samples.count) replies")
+        .accessibilityHint(isChinese ? "点击切换回紧凑折线图" : "Activate to switch back to sparkline")
+        .accessibilityAction {
+            onTap()
+        }
     }
 }
 
@@ -688,9 +771,15 @@ enum CachedFormatters {
         f.dateFormat = "MMM d"
         return f
     }()
+
+    static let memoryBytes: ByteCountFormatter = {
+        let f = ByteCountFormatter()
+        f.countStyle = .memory
+        return f
+    }()
 }
 
-/// Unified zero-lag segmented switch with full-area hit targets and smooth transitions.
+/// Unified zero-lag segmented switch with full-area hit targets and accessibility traits.
 struct SegmentSwitch<Option: Hashable & Identifiable>: View {
     let options: [Option]
     let selection: Option
@@ -698,14 +787,20 @@ struct SegmentSwitch<Option: Hashable & Identifiable>: View {
     var fullWidth: Bool = false
     let onSelect: (Option) -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
         HStack(spacing: 2) {
             ForEach(options) { option in
                 let active = selection == option
                 Button {
                     guard selection != option else { return }
-                    withAnimation(.easeOut(duration: 0.14)) {
+                    if reduceMotion {
                         onSelect(option)
+                    } else {
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            onSelect(option)
+                        }
                     }
                 } label: {
                     Text(label(option))
@@ -721,6 +816,7 @@ struct SegmentSwitch<Option: Hashable & Identifiable>: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(active ? [.isSelected] : [])
             }
         }
         .padding(2)
@@ -759,5 +855,6 @@ struct BrandMarkView: View {
             )
             .rotationEffect(.degrees(30))
             .frame(width: size, height: size)
+            .accessibilityHidden(true)
     }
 }

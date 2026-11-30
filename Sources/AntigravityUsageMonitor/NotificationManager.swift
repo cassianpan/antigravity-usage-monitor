@@ -4,26 +4,60 @@ import UsageCore
 import UserNotifications
 
 @MainActor
-final class NotificationManager {
+@Observable
+final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
     static let shared = NotificationManager()
 
-    private let defaults = UserDefaults.standard
-    private var sentKeys: Set<String>
-    private let sentKeysStorageKey = "notifications.sentKeys"
+    private(set) var authorizationStatus: UNAuthorizationStatus = .notDetermined
 
-    private init() {
+    @ObservationIgnored private let defaults = UserDefaults.standard
+    @ObservationIgnored private var sentKeysOrder: [String]
+    @ObservationIgnored private var sentKeysSet: Set<String>
+    @ObservationIgnored private let sentKeysStorageKey = "notifications.sentKeys"
+
+    private override init() {
         let saved = defaults.stringArray(forKey: sentKeysStorageKey) ?? []
-        self.sentKeys = Set(saved)
+        var dedupedOrder: [String] = []
+        var dedupedSet: Set<String> = []
+        dedupedOrder.reserveCapacity(saved.count)
+        for key in saved where !dedupedSet.contains(key) {
+            dedupedSet.insert(key)
+            dedupedOrder.append(key)
+        }
+        self.sentKeysOrder = dedupedOrder
+        self.sentKeysSet = dedupedSet
+        super.init()
+
+        if hasBundleIdentifier {
+            UNUserNotificationCenter.current().delegate = self
+            refreshAuthorizationStatus()
+        }
     }
 
     private var hasBundleIdentifier: Bool {
         Bundle.main.bundleIdentifier != nil
     }
 
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .sound]
+    }
+
+    func refreshAuthorizationStatus() {
+        guard hasBundleIdentifier else { return }
+        Task { [weak self] in
+            let settings = await UNUserNotificationCenter.current().notificationSettings()
+            self?.authorizationStatus = settings.authorizationStatus
+        }
+    }
+
     func requestPermissionIfNeeded() {
         guard hasBundleIdentifier else { return }
-        Task {
+        Task { [weak self] in
             _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+            self?.refreshAuthorizationStatus()
         }
     }
 
@@ -105,13 +139,19 @@ final class NotificationManager {
     }
 
     private func markIfNew(_ key: String) -> Bool {
-        guard !sentKeys.contains(key) else { return false }
-        sentKeys.insert(key)
-        // Keep bounded history
-        if sentKeys.count > 120 {
-            sentKeys = Set(sentKeys.suffix(80))
+        guard !sentKeysSet.contains(key) else { return false }
+        sentKeysOrder.append(key)
+        sentKeysSet.insert(key)
+        // Keep bounded FIFO history so oldest notification keys age out deterministically.
+        if sentKeysOrder.count > 120 {
+            let overflow = sentKeysOrder.count - 80
+            let removed = sentKeysOrder.prefix(overflow)
+            sentKeysOrder.removeFirst(overflow)
+            for item in removed {
+                sentKeysSet.remove(item)
+            }
         }
-        defaults.set(Array(sentKeys), forKey: sentKeysStorageKey)
+        defaults.set(sentKeysOrder, forKey: sentKeysStorageKey)
         return true
     }
 

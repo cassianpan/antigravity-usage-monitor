@@ -12,11 +12,16 @@ cask "antigravity-usage-monitor" do
 
   app "Antigravity Usage Monitor.app"
 
-  postflight do
+  postflight_steps do
     system_command "/usr/bin/xattr",
                    args: ["-dr", "com.apple.quarantine", "#{appdir}/Antigravity Usage Monitor.app"],
                    sudo: false
   end
+
+  zap trash: [
+    "~/Library/Application Support/AntigravityUsageMonitor",
+    "~/Library/Preferences/com.cassian.antigravity-usage-monitor.plist",
+  ]
 
   caveats <<~EOS
     This app is ad-hoc self-signed (not notarized by Apple).

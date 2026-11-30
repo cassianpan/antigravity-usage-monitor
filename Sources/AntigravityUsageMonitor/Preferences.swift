@@ -181,10 +181,6 @@ final class AppPreferences {
         didSet { defaults.set(displayCurrency.rawValue, forKey: Keys.displayCurrency) }
     }
 
-    var cnyExchangeRate: Double {
-        didSet { defaults.set(cnyExchangeRate, forKey: Keys.cnyRate) }
-    }
-
     var enableUsageAlerts: Bool {
         didSet { defaults.set(enableUsageAlerts, forKey: Keys.enableUsageAlerts) }
     }
@@ -239,14 +235,10 @@ final class AppPreferences {
         didSet { defaults.set(selectedSafetyAuditTab.rawValue, forKey: Keys.safetyAuditTab) }
     }
 
-    // Ephemeral UI disclosure states (no @State macro needed for CLT build)
-    var processesExpanded: Bool = false
-    var limitsCollapsed: Bool = false
-    var safetyAuditCollapsed: Bool = false
-    var contextCollapsed: Bool = false
-    var spendCollapsed: Bool = false
+    // Cross-window settings tab & Login Item status
     var selectedSettingsTab: SettingsTab = .menuBar
     var launchAtLoginEnabled: Bool = false
+    var launchAtLoginRequiresApproval: Bool = false
     var launchAtLoginError: String?
 
     var l10n: L10n {
@@ -254,7 +246,13 @@ final class AppPreferences {
     }
 
     func syncLaunchAtLoginStatus() {
-        launchAtLoginEnabled = SMAppService.mainApp.status == .enabled
+        let status = SMAppService.mainApp.status
+        launchAtLoginEnabled = (status == .enabled || status == .requiresApproval)
+        launchAtLoginRequiresApproval = (status == .requiresApproval)
+    }
+
+    func openSystemLoginItemsSettings() {
+        SMAppService.openSystemSettingsLoginItems()
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
@@ -292,7 +290,6 @@ final class AppPreferences {
         static let refreshInterval = "refresh.intervalSeconds"
         static let billingDay = "subscription.billingDay"
         static let displayCurrency = "general.displayCurrency"
-        static let cnyRate = "general.cnyExchangeRate"
         static let enableUsageAlerts = "alerts.usage"
         static let enableBillingReminders = "alerts.billing"
         static let autoCheckUpdates = "updates.autoCheck"
@@ -322,7 +319,6 @@ final class AppPreferences {
             Keys.refreshInterval: 30,
             Keys.billingDay: 0,
             Keys.displayCurrency: DisplayCurrency.usd.rawValue,
-            Keys.cnyRate: 7.25,
             Keys.enableUsageAlerts: true,
             Keys.enableBillingReminders: true,
             Keys.autoCheckUpdates: true,
@@ -361,8 +357,6 @@ final class AppPreferences {
         self.refreshIntervalSeconds = max(10, defaults.integer(forKey: Keys.refreshInterval))
         self.billingDay = max(0, min(31, defaults.integer(forKey: Keys.billingDay)))
         self.displayCurrency = DisplayCurrency(rawValue: defaults.string(forKey: Keys.displayCurrency) ?? "") ?? .usd
-        let savedRate = defaults.double(forKey: Keys.cnyRate)
-        self.cnyExchangeRate = savedRate > 0.5 ? savedRate : 7.25
         self.enableUsageAlerts = defaults.bool(forKey: Keys.enableUsageAlerts)
         self.enableBillingReminders = defaults.bool(forKey: Keys.enableBillingReminders)
         self.autoCheckUpdates = defaults.bool(forKey: Keys.autoCheckUpdates)

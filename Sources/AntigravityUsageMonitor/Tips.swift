@@ -1,6 +1,7 @@
+import AppKit
 import SwiftUI
 
-// MARK: - 1:1 Ported Tip System from claude-usage-monitor (Zero @State macro)
+// MARK: - Tip System
 
 struct Tip: Equatable {
     var title: String?
@@ -92,14 +93,22 @@ final class TipCenter {
 
     private func show(_ id: String) {
         guard active, hovered == id else { return }
-        withAnimation(.easeOut(duration: 0.12)) {
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             shown = id
+        } else {
+            withAnimation(.easeOut(duration: 0.12)) {
+                shown = id
+            }
         }
     }
 
     private func hide() {
-        withAnimation(.easeOut(duration: 0.10)) {
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             shown = nil
+        } else {
+            withAnimation(.easeOut(duration: 0.10)) {
+                shown = nil
+            }
         }
         hiddenAt = Date()
     }
@@ -286,55 +295,47 @@ private struct TipBubble: View {
     }
 }
 
-// MARK: - Interactive Controls (Zero @State macro)
+// MARK: - AppKit-Coordinated Panel Interaction State
 
+/// Holds only state shared between AppKit (`AppDelegate`) and SwiftUI (`PanelView`);
+/// pure local hover and section collapse states live inside their own `@State` subviews.
 @MainActor
 @Observable
 final class PanelInteractionState {
-    var hoveredFooterId: String? = nil
-    var hoveredBucketId: String? = nil
-    var hoveredBarIndex: Int? = nil
-    var hoveredTab: SpendWindowTab? = nil
-    var hoveredProcessId: Int32? = nil
-    var isLoginButtonHovered: Bool = false
-    var showSpeedDotChart: Bool = false
-    var hoveredSparkSampleIndex: Int? = nil
-    var hoveredDotSampleId: Int? = nil
     var refreshSpinDegrees: Double = 0
     var expandedUnusedQuotaGroups: Set<String> = []
     /// 0.0 = collapsed, 1.0 = expanded; driven frame-by-frame by CADisplayLink for lockstep window resizing.
     var disclosureProgress: [String: Double] = [:]
+    /// Maximum visible card height (excluding shadowInset) computed from the active screen.
+    var maxCardHeight: CGFloat = 720
+    /// Incremented whenever the panel opens/closes so leaf `@State` hover states clear cleanly.
+    var hoverResetToken: UInt64 = 0
 
     func progress(for key: String, defaultExpanded: Bool) -> Double {
         disclosureProgress[key] ?? (defaultExpanded ? 1.0 : 0.0)
     }
 
     func triggerRefreshSpin() {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
         withAnimation(.timingCurve(0.25, 0.1, 0.25, 1, duration: 0.55)) {
             refreshSpinDegrees += 360
         }
     }
 
     func resetHovers() {
-        hoveredFooterId = nil
-        hoveredBucketId = nil
-        hoveredBarIndex = nil
-        hoveredTab = nil
-        hoveredProcessId = nil
-        isLoginButtonHovered = false
-        hoveredSparkSampleIndex = nil
-        hoveredDotSampleId = nil
+        hoverResetToken &+= 1
     }
 }
 
 struct PressableStyle: ButtonStyle {
     var scale: CGFloat = 0.97
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? scale : 1)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? scale : 1)
             .opacity(configuration.isPressed ? 0.75 : 1)
-            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: configuration.isPressed)
     }
 }
 
@@ -351,34 +352,41 @@ struct FooterActionButton: View {
     let isChinese: Bool
     let action: () -> Void
 
+    @LocalState private var isHovered: Bool = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
-        let hovering = interaction.hoveredFooterId == id
         Button(action: action) {
             HStack(spacing: 5) {
                 Image(systemName: systemImage)
                     .font(.system(size: 11.5, weight: .regular))
-                    .rotationEffect(.degrees(rotation))
+                    .rotationEffect(.degrees(reduceMotion ? 0 : rotation))
                 Text(title)
                     .font(.system(size: 11.5, weight: .regular))
             }
-            .foregroundStyle(hovering ? Palette.text : Palette.secondary)
+            .foregroundStyle(isHovered ? Palette.text : Palette.secondary)
             .padding(.horizontal, 8)
             .frame(height: 24)
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(hovering ? Palette.hover : .clear)
+                    .fill(isHovered ? Palette.hover : .clear)
             )
             .contentShape(Rectangle())
         }
         .buttonStyle(PressableStyle())
+        .accessibilityLabel(title)
+        .accessibilityHint(isChinese ? "快捷键 \(shortcut)" : "Shortcut \(shortcut)")
         .onHover { inside in
-            withAnimation(.easeOut(duration: 0.14)) {
-                if inside {
-                    interaction.hoveredFooterId = id
-                } else if interaction.hoveredFooterId == id {
-                    interaction.hoveredFooterId = nil
+            if reduceMotion {
+                isHovered = inside
+            } else {
+                withAnimation(.easeOut(duration: 0.14)) {
+                    isHovered = inside
                 }
             }
+        }
+        .onChange(of: interaction.hoverResetToken) { _, _ in
+            isHovered = false
         }
         .panelTip("footer.\(id)", center: tipCenter, alignment: tipAlignment) {
             var rows = extraTipRows

@@ -4,37 +4,6 @@ import Foundation
 import SwiftUI
 import UsageCore
 
-struct RunningProcessInfo: Identifiable, Sendable, Equatable {
-    let id: Int32
-    let memberPIDs: [Int32]
-    let name: String
-    let detail: String?
-    let kind: String
-    let tty: String?
-    let isDetached: Bool
-    let memoryBytes: Int64
-
-    init(
-        id: Int32,
-        memberPIDs: [Int32] = [],
-        name: String,
-        detail: String? = nil,
-        kind: String,
-        tty: String? = nil,
-        isDetached: Bool = false,
-        memoryBytes: Int64 = 0
-    ) {
-        self.id = id
-        self.memberPIDs = memberPIDs.isEmpty ? [id] : memberPIDs
-        self.name = name
-        self.detail = detail
-        self.kind = kind
-        self.tty = tty
-        self.isDetached = isDetached
-        self.memoryBytes = memoryBytes
-    }
-}
-
 struct MenuBarColumnItem: Identifiable, Equatable {
     var id: String { topLabel }
     let topLabel: String
@@ -62,6 +31,9 @@ enum UpdateInstallPhase: Equatable {
 }
 
 private struct RefreshPayload: Sendable {
+    let refreshGeneration: UInt64
+    let agentGeneration: UInt64
+    let auditGeneration: UInt64
     let bridgeStatus: BridgeStatus
     let cliBinaryPath: String?
     let officialReport: OfficialQuotaReport
@@ -70,6 +42,21 @@ private struct RefreshPayload: Sendable {
     let weeklyCapacityEstimate: QuotaCapacityEstimate?
     let runningProcesses: [RunningProcessInfo]
     let runningAgents: RunningAgentSummary
+    let agentDBSignature: String
+    let auditLogSignature: String
+}
+
+private struct AgentPollPayload: Sendable {
+    let generation: UInt64
+    let dbSignature: String
+    let procs: [RunningProcessInfo]?
+    let agents: RunningAgentSummary?
+}
+
+private struct AuditPollPayload: Sendable {
+    let generation: UInt64
+    let logSignature: String
+    let report: SafetyAuditReport?
 }
 
 @MainActor
@@ -98,7 +85,7 @@ final class UsageMonitorStore {
     var isRefreshing: Bool = false
     var isSyncingOfficial: Bool = false
     var officialAuthRequired: Bool = false
-    var cliBinaryPath: String? = SilentCLISyncer.locateAgyBinary()?.path
+    var cliBinaryPath: String? = nil
 
     let currentAppVersion: String = {
         let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
@@ -109,9 +96,6 @@ final class UsageMonitorStore {
     var isCheckingUpdates: Bool = false
     var updateStatusText: String? = nil
     var updateNotesVisible: Bool = false
-    var isUpdateStatusHovered: Bool = false
-    var isUpdateBrowserLinkHovered: Bool = false
-    var copiedBrewUpgrade: Bool = false
 
     var visibleAvailableUpdate: AppUpdateInfo? {
         guard let info = availableUpdate else { return nil }
@@ -149,31 +133,44 @@ final class UsageMonitorStore {
         return !updatePhase.isBusy
     }
 
-    var onMenuBarUpdate: (() -> Void)?
-    var onSyncStateChanged: ((Bool) -> Void)?
+    @ObservationIgnored var onMenuBarUpdate: (() -> Void)?
+    @ObservationIgnored var onSyncStateChanged: ((Bool) -> Void)?
 
-    private var timer: Timer?
-    private var agentPollTimer: Timer?
-    private var agentPollTask: Task<Void, Never>?
-    private var auditPollTask: Task<Void, Never>?
-    private var lastAgentDBSignature: String = ""
-    private var lastAuditLogSignature: String = ""
-    private var agentPollTick: Int = 0
-    private var loginTerminalWatchTask: Task<Void, Never>?
-    private var directoryWatcher: DispatchSourceFileSystemObject?
-    private var watchedFD: Int32 = -1
-    private var lastObservedSnapshotSignature: String? = nil
-    private var watcherDebounceTask: Task<Void, Never>?
-    private var refreshTask: Task<Void, Never>?
-    private var retrySyncTask: Task<Void, Never>?
-    private var wakeGraceUntil: Date = .distantPast
-    private var consecutiveAuthRequiredCount: Int = 0
-    private var transientRetryAttempt: Int = 0
+    @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var agentPollTimer: Timer?
+    @ObservationIgnored private var agentPollTask: Task<Void, Never>?
+    @ObservationIgnored private var auditPollTask: Task<Void, Never>?
+    @ObservationIgnored private var isAgentPollInFlight: Bool = false
+    @ObservationIgnored private var isAuditPollInFlight: Bool = false
+    @ObservationIgnored private var lastAgentDBSignature: String = ""
+    @ObservationIgnored private var lastAuditLogSignature: String = ""
+    @ObservationIgnored private var agentPollTick: Int = 0
+    @ObservationIgnored private var loginTerminalWatchTask: Task<Void, Never>?
+    @ObservationIgnored private var uninstallBridgeTask: Task<Void, Never>?
+    @ObservationIgnored private var directoryWatcher: DispatchSourceFileSystemObject?
+    @ObservationIgnored private var lastObservedSnapshotSignature: String? = nil
+    @ObservationIgnored private var watcherProbeTask: Task<Void, Never>?
+    @ObservationIgnored private var watcherDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var isRefreshInFlight: Bool = false
+    @ObservationIgnored private var hasPendingRefresh: Bool = false
+    @ObservationIgnored private var refreshGeneration: UInt64 = 0
+    @ObservationIgnored private var appliedRefreshGeneration: UInt64 = 0
+    @ObservationIgnored private var agentStateGeneration: UInt64 = 0
+    @ObservationIgnored private var appliedAgentStateGeneration: UInt64 = 0
+    @ObservationIgnored private var auditStateGeneration: UInt64 = 0
+    @ObservationIgnored private var appliedAuditStateGeneration: UInt64 = 0
+    @ObservationIgnored private var retrySyncTask: Task<Void, Never>?
+    @ObservationIgnored private var startupSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var startupUpdateCheckTask: Task<Void, Never>?
+    @ObservationIgnored private var wakeGraceUntil: Date = .distantPast
+    @ObservationIgnored private var consecutiveAuthRequiredCount: Int = 0
+    @ObservationIgnored private var transientRetryAttempt: Int = 0
     @ObservationIgnored private var wakeObserver: NSObjectProtocol?
-    private var lastAutoSyncAttempt: Date = .distantPast
-    private var lastUpdateCheckAt: Date = .distantPast
-    private var lastSeenTotalTokens: Int = 0
-    private var hasLoadedInitialReport: Bool = false
+    @ObservationIgnored private var lastAutoSyncAttempt: Date = .distantPast
+    @ObservationIgnored private var lastUpdateCheckAt: Date = .distantPast
+    @ObservationIgnored private var lastSeenTotalTokens: Int = 0
+    @ObservationIgnored private var hasLoadedInitialReport: Bool = false
 
     init(
         preferences: AppPreferences,
@@ -203,11 +200,12 @@ final class UsageMonitorStore {
         startSnapshotWatcher()
         startWakeObserver()
 
-        Task { [weak self] in
+        startupSyncTask = Task { [weak self] in
             await self?.syncOfficialInBackground(force: true)
         }
-        Task { [weak self] in
+        startupUpdateCheckTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
             await self?.checkForUpdatesIfNeeded()
         }
     }
@@ -291,36 +289,62 @@ final class UsageMonitorStore {
             return
         }
 
+        // Fail-closed: refuse to install if release metadata lacks checksums.
+        guard let checksumsURL = info.checksumsURL, let zipName = info.zipFileName else {
+            let msg = UpdateInstallError.missingChecksums.localizedMessage(zh: zh)
+            updatePhase = .failed(msg)
+            updateStatusText = msg
+            return
+        }
+
         updatePhase = .downloading(version: info.version, progress: 0)
         updateStatusText = zh ? "正在下载 v\(info.version)…" : "Downloading v\(info.version)…"
 
         do {
             let zipData = try await updateChecker.downloadData(from: zipURL) { [weak self] fraction in
                 guard let self else { return }
-                self.updatePhase = .downloading(version: info.version, progress: fraction)
-                let pct = Int(round(fraction * 100))
+                let clamped = fraction.isFinite ? max(0.0, min(1.0, fraction)) : 0.0
+                self.updatePhase = .downloading(version: info.version, progress: clamped)
+                let pct = Int((clamped * 100.0).rounded())
                 self.updateStatusText = zh ? "正在下载 v\(info.version) (\(pct)%)" : "Downloading v\(info.version) (\(pct)%)"
             }
 
-            if let checksumsURL = info.checksumsURL, let zipName = info.zipFileName {
-                if let expectedHash = try await updateChecker.fetchExpectedSHA256(from: checksumsURL, matchingFileName: zipName) {
-                    guard UpdateChecker.verifySHA256(data: zipData, expectedHex: expectedHash) else {
-                        let msg = zh ? "安装包 SHA-256 校验失败，已中止更新" : "SHA-256 verification failed. Update aborted."
-                        updatePhase = .failed(msg)
-                        updateStatusText = msg
-                        return
-                    }
-                }
+            let expectedHashOpt: String? = try await updateChecker.fetchExpectedSHA256(
+                from: checksumsURL,
+                matchingFileName: zipName
+            )
+            guard let expectedHash = expectedHashOpt, !expectedHash.isEmpty else {
+                throw UpdateInstallError.missingChecksums
+            }
+            guard UpdateChecker.verifySHA256(data: zipData, expectedHex: expectedHash) else {
+                throw UpdateInstallError.checksumMismatch
             }
 
             updatePhase = .installing(version: info.version)
-            updateStatusText = zh ? "正在安装 v\(info.version)，即将重启…" : "Installing v\(info.version), restarting…"
+            updateStatusText = zh ? "正在校验并安装 v\(info.version)，即将重启…" : "Verifying and installing v\(info.version), restarting…"
 
+            let expectedBundleID = Bundle.main.bundleIdentifier
+            let currentPID = ProcessInfo.processInfo.processIdentifier
             let extractedAppURL = try await Task.detached(priority: .userInitiated) {
-                try Self.unpackUpdateZip(zipData)
+                try UpdateInstaller.unpackAndVerifyUpdateZip(
+                    zipData,
+                    expectedBundleIdentifier: expectedBundleID
+                )
             }.value
 
-            try Self.launchRelaunchScript(replacing: targetAppURL, with: extractedAppURL)
+            try await Task.detached(priority: .userInitiated) {
+                try UpdateInstaller.launchRelaunchScript(
+                    replacing: targetAppURL,
+                    with: extractedAppURL,
+                    currentPID: currentPID
+                )
+            }.value
+
+            NSApp.terminate(nil)
+        } catch let installError as UpdateInstallError {
+            let msg = installError.localizedMessage(zh: zh)
+            updatePhase = .failed(msg)
+            updateStatusText = msg
         } catch {
             let msg = zh ? "更新失败：\(error.localizedDescription)" : "Update failed: \(error.localizedDescription)"
             updatePhase = .failed(msg)
@@ -328,83 +352,10 @@ final class UsageMonitorStore {
         }
     }
 
-    private nonisolated static func unpackUpdateZip(_ zipData: Data) throws -> URL {
-        let fm = FileManager.default
-        let stagingDir = fm.temporaryDirectory
-            .appendingPathComponent("aum-update-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
-        let zipFile = stagingDir.appendingPathComponent("update.zip")
-        try zipData.write(to: zipFile, options: .atomic)
-
-        let unpackDir = stagingDir.appendingPathComponent("unpacked", isDirectory: true)
-        try fm.createDirectory(at: unpackDir, withIntermediateDirectories: true)
-
-        let ditto = Process()
-        ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        ditto.arguments = ["-x", "-k", zipFile.path, unpackDir.path]
-        try ditto.run()
-        ditto.waitUntilExit()
-        guard ditto.terminationStatus == 0 else {
-            throw NSError(domain: "UpdateInstaller", code: Int(ditto.terminationStatus), userInfo: [
-                NSLocalizedDescriptionKey: "解压安装包失败",
-            ])
-        }
-
-        let contents = try fm.contentsOfDirectory(at: unpackDir, includingPropertiesForKeys: nil)
-        guard let appBundle = contents.first(where: { $0.pathExtension == "app" }) else {
-            throw NSError(domain: "UpdateInstaller", code: 2, userInfo: [
-                NSLocalizedDescriptionKey: "安装包内未找到 .app 文件",
-            ])
-        }
-        return appBundle
-    }
-
-    private static func launchRelaunchScript(replacing target: URL, with source: URL) throws {
-        func shellQuote(_ path: String) -> String {
-            "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        }
-        let pid = ProcessInfo.processInfo.processIdentifier
-        let stagingRoot = source.deletingLastPathComponent().deletingLastPathComponent()
-        let script = """
-        #!/bin/zsh
-        while /bin/kill -0 \(pid) 2>/dev/null; do
-          sleep 0.2
-        done
-        /bin/rm -rf \(shellQuote(target.path))
-        /usr/bin/ditto \(shellQuote(source.path)) \(shellQuote(target.path))
-        /usr/bin/xattr -dr com.apple.quarantine \(shellQuote(target.path)) 2>/dev/null || true
-        /usr/bin/open \(shellQuote(target.path))
-        /bin/rm -rf \(shellQuote(stagingRoot.path))
-        """
-        let scriptFile = FileManager.default.temporaryDirectory
-            .appendingPathComponent("aum-relaunch-\(UUID().uuidString).zsh")
-        try Data(script.utf8).write(to: scriptFile, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptFile.path)
-
-        let runner = Process()
-        runner.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        runner.arguments = ["-c", "nohup /bin/zsh \(shellQuote(scriptFile.path)) >/dev/null 2>&1 &"]
-        try runner.run()
-        runner.waitUntilExit()
-
-        NSApp.terminate(nil)
-    }
-
     func openUpdateReleasePage() {
         let url = availableUpdate?.releaseURL
             ?? URL(string: "https://github.com/cassianpan/antigravity-usage-monitor/releases/latest")!
         NSWorkspace.shared.open(url)
-    }
-
-    func copyBrewUpgradeCommand() {
-        let cmd = "brew update && brew upgrade --cask antigravity-usage-monitor"
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(cmd, forType: .string)
-        copiedBrewUpgrade = true
-        Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2))
-            self?.copiedBrewUpgrade = false
-        }
     }
 
     func dismissAvailableUpdate() {
@@ -415,10 +366,23 @@ final class UsageMonitorStore {
         }
     }
 
-    /// Non-blocking refresh: all disk I/O, JSONL parsing, aggregation, and pgrep run off the main thread.
+    /// Coalescing non-blocking refresh: never cancels an in-flight full scan or piles up detached tasks;
+    /// captures DB/log signatures BEFORE scanning and guards state updates with monotonic generations.
     func refreshNow() {
-        refreshTask?.cancel()
+        if isRefreshInFlight {
+            hasPendingRefresh = true
+            return
+        }
+        isRefreshInFlight = true
+        hasPendingRefresh = false
         isRefreshing = true
+
+        refreshGeneration &+= 1
+        agentStateGeneration &+= 1
+        auditStateGeneration &+= 1
+        let targetRefreshGen = refreshGeneration
+        let targetAgentGen = agentStateGeneration
+        let targetAuditGen = auditStateGeneration
 
         let index = transcriptIndex
         let agg = aggregator
@@ -435,6 +399,10 @@ final class UsageMonitorStore {
         refreshTask = Task { [weak self] in
             let payload: RefreshPayload = await Task.detached(priority: .utility) {
                 let now = Date()
+                // Capture signatures BEFORE scanning so writes arriving mid-scan are detected next tick.
+                let preAgentDBSig = ProcessMonitor.agentDatabaseSignature(detector: agentDetector)
+                let preAuditLogSig = auditMonitor.activeLogSignature()
+
                 let status = installer.status()
                 let cliPath = SilentCLISyncer.locateAgyBinary()?.path
                 let snapshot = evaluator.loadSnapshot(from: installer.snapshotURL)
@@ -490,7 +458,7 @@ final class UsageMonitorStore {
                         fallbackPriorTokens: savedPriorTokens
                     )
                 }()
-                let procs = Self.detectRunningProcesses(excluding: selfPid)
+                let procs = ProcessMonitor.detectRunningProcesses(excluding: selfPid)
                 let desktopAlive = procs.contains { $0.name == "Antigravity" }
                 let cliAlive = procs.contains { $0.name == "agy CLI" }
                 let agents = agentDetector.detect(
@@ -499,6 +467,9 @@ final class UsageMonitorStore {
                     now: now
                 )
                 return RefreshPayload(
+                    refreshGeneration: targetRefreshGen,
+                    agentGeneration: targetAgentGen,
+                    auditGeneration: targetAuditGen,
                     bridgeStatus: status,
                     cliBinaryPath: cliPath,
                     officialReport: official,
@@ -506,33 +477,53 @@ final class UsageMonitorStore {
                     safetyAuditReport: safetyAudit,
                     weeklyCapacityEstimate: weeklyEstimate,
                     runningProcesses: procs,
-                    runningAgents: agents
+                    runningAgents: agents,
+                    agentDBSignature: preAgentDBSig,
+                    auditLogSignature: preAuditLogSig
                 )
             }.value
 
-            guard !Task.isCancelled, let self else { return }
+            guard let self else { return }
+            self.isRefreshInFlight = false
+            guard !Task.isCancelled else {
+                self.isRefreshing = false
+                return
+            }
 
             let now = Date()
-            self.bridgeStatus = payload.bridgeStatus
-            self.cliBinaryPath = payload.cliBinaryPath
-            if self.hasLoadedInitialReport {
-                withAnimation(.smooth(duration: 0.5)) {
+            if payload.refreshGeneration >= self.appliedRefreshGeneration {
+                self.appliedRefreshGeneration = payload.refreshGeneration
+                self.bridgeStatus = payload.bridgeStatus
+                self.cliBinaryPath = payload.cliBinaryPath
+
+                let applyCoreReports = {
                     self.officialReport = payload.officialReport
                     self.localReport = payload.localReport
-                    self.safetyAuditReport = payload.safetyAuditReport
                     self.weeklyCapacityEstimate = payload.weeklyCapacityEstimate
+                    if payload.auditGeneration >= self.appliedAuditStateGeneration {
+                        self.appliedAuditStateGeneration = payload.auditGeneration
+                        self.safetyAuditReport = payload.safetyAuditReport
+                        self.lastAuditLogSignature = payload.auditLogSignature
+                    }
                 }
-            } else {
-                self.officialReport = payload.officialReport
-                self.localReport = payload.localReport
-                self.safetyAuditReport = payload.safetyAuditReport
-                self.weeklyCapacityEstimate = payload.weeklyCapacityEstimate
-                self.hasLoadedInitialReport = true
+
+                if self.hasLoadedInitialReport && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                    withAnimation(.smooth(duration: 0.5)) {
+                        applyCoreReports()
+                    }
+                } else {
+                    applyCoreReports()
+                    self.hasLoadedInitialReport = true
+                }
             }
-            self.runningProcesses = payload.runningProcesses
-            self.runningAgents = payload.runningAgents
-            self.lastAgentDBSignature = Self.agentDatabaseSignature(detector: self.runningAgentDetector)
-            self.lastAuditLogSignature = self.safetyAuditMonitor.activeLogSignature()
+
+            if payload.agentGeneration >= self.appliedAgentStateGeneration {
+                self.appliedAgentStateGeneration = payload.agentGeneration
+                self.runningProcesses = payload.runningProcesses
+                self.runningAgents = payload.runningAgents
+                self.lastAgentDBSignature = payload.agentDBSignature
+            }
+
             ExchangeRates.shared.refreshIfStale()
 
             if payload.officialReport.hasSnapshot,
@@ -555,7 +546,6 @@ final class UsageMonitorStore {
             let tokensIncreased = currentTokens > self.lastSeenTotalTokens
             self.lastSeenTotalTokens = currentTokens
 
-            self.isRefreshing = false
             self.onMenuBarUpdate?()
             NotificationManager.shared.evaluateAlerts(
                 official: payload.officialReport,
@@ -578,21 +568,54 @@ final class UsageMonitorStore {
                     }
                 }
             }
+
+            if self.hasPendingRefresh {
+                self.hasPendingRefresh = false
+                self.refreshNow()
+            } else {
+                self.isRefreshing = false
+            }
         }
     }
 
     func restartTimer() {
         timer?.invalidate()
+        timer = nil
         startTimer()
     }
 
-    /// Flushes any throttled local ledger mutations immediately (called on app quit / SIGTERM).
+    /// Cancels all watchers, timers, and background tasks and flushes throttled local ledgers (called on quit / SIGTERM).
     func flushPendingState() {
+        timer?.invalidate()
+        timer = nil
         agentPollTimer?.invalidate()
         agentPollTimer = nil
+        directoryWatcher?.cancel()
+        directoryWatcher = nil
+        watcherProbeTask?.cancel()
+        watcherProbeTask = nil
+        watcherDebounceTask?.cancel()
+        watcherDebounceTask = nil
+        refreshTask?.cancel()
+        refreshTask = nil
+        hasPendingRefresh = false
+        isRefreshInFlight = false
         agentPollTask?.cancel()
+        agentPollTask = nil
+        isAgentPollInFlight = false
         auditPollTask?.cancel()
+        auditPollTask = nil
+        isAuditPollInFlight = false
         retrySyncTask?.cancel()
+        retrySyncTask = nil
+        startupSyncTask?.cancel()
+        startupSyncTask = nil
+        startupUpdateCheckTask?.cancel()
+        startupUpdateCheckTask = nil
+        loginTerminalWatchTask?.cancel()
+        loginTerminalWatchTask = nil
+        uninstallBridgeTask?.cancel()
+        uninstallBridgeTask = nil
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil
@@ -685,7 +708,6 @@ final class UsageMonitorStore {
         let snapshotPath = bridgeInstaller.snapshotURL.path
         let doneFileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("agy-login-done-\(UUID().uuidString)")
-        try? FileManager.default.removeItem(at: doneFileURL)
 
         func shQuote(_ value: String) -> String {
             "'" + value.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
@@ -699,22 +721,19 @@ final class UsageMonitorStore {
             terminalCommand = "clear; exec \(shQuote(appExec.path)) \(CLILoginSupervisor.flag) --snapshot \(shQuote(snapshotPath)) --lang \(langFlag) --done-file \(shQuote(doneFileURL.path))"
         } else {
             usingSupervisor = false
-            terminalCommand = """
-            export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; \
-            clear; agy
-            """
+            terminalCommand = "export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; clear; agy"
         }
 
-        let escaped = terminalCommand
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-
-        let appleScript = """
-        tell application "Terminal"
-            activate
-            do script "\(escaped)"
-            return id of front window
-        end tell
+        // Pass command via `on run argv` so quotes, backslashes, or newlines can never inject AppleScript.
+        let openAppleScript = """
+        on run argv
+            set targetCmd to item 1 of argv
+            tell application "Terminal"
+                activate
+                do script targetCmd
+                return id of front window
+            end tell
+        end run
         """
 
         bridgeFeedback = isChinese
@@ -724,9 +743,10 @@ final class UsageMonitorStore {
         loginTerminalWatchTask?.cancel()
         loginTerminalWatchTask = Task { [weak self] in
             let launchResult: (windowId: Int?, errorMessage: String?) = await Task.detached(priority: .userInitiated) {
+                try? FileManager.default.removeItem(at: doneFileURL)
                 let process = Process()
                 process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-                process.arguments = ["-e", appleScript]
+                process.arguments = ["-e", openAppleScript, "--", terminalCommand]
                 let outPipe = Pipe()
                 let errPipe = Pipe()
                 process.standardOutput = outPipe
@@ -766,47 +786,59 @@ final class UsageMonitorStore {
 
             guard usingSupervisor, let windowId = launchResult.windowId else { return }
 
-            // Poll doneFile for up to 10 minutes; auto-close ONLY this exact Terminal window on success.
-            let deadline = Date().addingTimeInterval(600)
-            while !Task.isCancelled && Date() < deadline {
-                if let status = try? String(contentsOf: doneFileURL, encoding: .utf8)
-                    .trimmingCharacters(in: .whitespacesAndNewlines) {
-                    try? FileManager.default.removeItem(at: doneFileURL)
-                    if status == "ok" {
-                        // Brief pause so user sees the green checkmark and helper process fully exits before closing window.
-                        try? await Task.sleep(for: .milliseconds(800))
-                        guard !Task.isCancelled else { return }
-                        await Task.detached(priority: .utility) {
+            // Poll doneFile entirely off @MainActor for up to 10 minutes; auto-close ONLY this exact Terminal window on success.
+            let loginSucceeded: Bool = await Task.detached(priority: .utility) {
+                let deadline = Date().addingTimeInterval(600)
+                defer { try? FileManager.default.removeItem(at: doneFileURL) }
+
+                while !Task.isCancelled && Date() < deadline {
+                    if let raw = try? String(contentsOf: doneFileURL, encoding: .utf8) {
+                        let status = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                        try? FileManager.default.removeItem(at: doneFileURL)
+                        if status == "ok" {
+                            // Brief pause so user sees the green checkmark and helper process fully exits before closing window.
+                            try? await Task.sleep(for: .milliseconds(800))
+                            guard !Task.isCancelled else { return false }
+
                             let closeScript = """
-                            tell application "Terminal"
-                                repeat with w in windows
-                                    if id of w is \(windowId) then
-                                        if (count of tabs of w) is 1 then
-                                            close w saving no
+                            on run argv
+                                set targetId to (item 1 of argv) as integer
+                                tell application "Terminal"
+                                    repeat with w in windows
+                                        if id of w is targetId then
+                                            if (count of tabs of w) is 1 then
+                                                close w saving no
+                                            end if
+                                            exit repeat
                                         end if
-                                        exit repeat
-                                    end if
-                                end repeat
-                            end tell
+                                    end repeat
+                                end tell
+                            end run
                             """
                             let proc = Process()
                             proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-                            proc.arguments = ["-e", closeScript]
+                            proc.arguments = ["-e", closeScript, "--", String(windowId)]
                             proc.standardOutput = FileHandle.nullDevice
                             proc.standardError = FileHandle.nullDevice
-                            try? proc.run()
-                            proc.waitUntilExit()
-                        }.value
-
-                        self.officialAuthRequired = false
-                        self.bridgeFeedback = nil
-                        self.refreshNow()
+                            do {
+                                try proc.run()
+                                proc.waitUntilExit()
+                            } catch {
+                                // Ignore if osascript cannot be launched; never call waitUntilExit() after failed run().
+                            }
+                            return true
+                        }
+                        return false
                     }
-                    return
+                    try? await Task.sleep(for: .milliseconds(250))
                 }
-                try? await Task.sleep(for: .milliseconds(250))
-            }
-            try? FileManager.default.removeItem(at: doneFileURL)
+                return false
+            }.value
+
+            guard !Task.isCancelled, loginSucceeded else { return }
+            self.officialAuthRequired = false
+            self.bridgeFeedback = nil
+            self.refreshNow()
         }
     }
 
@@ -820,9 +852,9 @@ final class UsageMonitorStore {
         Task { [weak self] in
             await Task.detached(priority: .userInitiated) {
                 // 1) Re-sample live subtree so we don't miss freshly spawned helpers or kill stale PIDs.
-                let liveSubtree = Self.collectLiveSubtreePIDs(rootPID: rootPID, seedMembers: knownMembers)
+                let liveSubtree = ProcessMonitor.collectLiveSubtreePIDs(rootPID: rootPID, seedMembers: knownMembers)
                 let stampedTargets: [(pid: Int32, startSec: UInt64, startUsec: UInt64)] = liveSubtree.compactMap { pid in
-                    guard let stamp = Self.processStartStamp(pid) else { return nil }
+                    guard let stamp = ProcessMonitor.processStartStamp(pid) else { return nil }
                     return (pid: pid, startSec: stamp.sec, startUsec: stamp.usec)
                 }
 
@@ -839,7 +871,7 @@ final class UsageMonitorStore {
                 let deadline = Date().addingTimeInterval(waitBudget)
                 while Date() < deadline {
                     let anyAlive = stampedTargets.contains { target in
-                        Self.isSameProcessAlive(pid: target.pid, startSec: target.startSec, startUsec: target.startUsec)
+                        ProcessMonitor.isSameProcessAlive(pid: target.pid, startSec: target.startSec, startUsec: target.startUsec)
                     }
                     if !anyAlive { break }
                     try? await Task.sleep(for: .milliseconds(50))
@@ -847,7 +879,7 @@ final class UsageMonitorStore {
 
                 // 3) Force-kill remaining subtree members only if start timestamp still matches (PID-reuse safe).
                 for target in stampedTargets {
-                    if Self.isSameProcessAlive(pid: target.pid, startSec: target.startSec, startUsec: target.startUsec) {
+                    if ProcessMonitor.isSameProcessAlive(pid: target.pid, startSec: target.startSec, startUsec: target.startUsec) {
                         _ = kill(target.pid, SIGKILL)
                     }
                 }
@@ -862,17 +894,32 @@ final class UsageMonitorStore {
     }
 
     func uninstallBridge() {
-        do {
-            try bridgeInstaller.uninstall()
-            bridgeStatus = bridgeInstaller.status()
-            bridgeFeedback = preferences.language.isChinese
-                ? "已移除桥接脚本并还原 settings.json。"
-                : "Removed statusLine bridge and restored settings.json."
-            refreshNow()
-        } catch {
-            bridgeFeedback = preferences.language.isChinese
-                ? "卸载失败：\(error.localizedDescription)"
-                : "Uninstall failed: \(error.localizedDescription)"
+        let installer = bridgeInstaller
+        let zh = preferences.language.isChinese
+        uninstallBridgeTask?.cancel()
+        uninstallBridgeTask = Task { [weak self] in
+            let outcome: Result<BridgeStatus, Error> = await Task.detached(priority: .userInitiated) {
+                do {
+                    try installer.uninstall()
+                    return .success(installer.status())
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+
+            guard !Task.isCancelled, let self else { return }
+            switch outcome {
+            case .success(let updatedStatus):
+                self.bridgeStatus = updatedStatus
+                self.bridgeFeedback = zh
+                    ? "已移除桥接脚本并还原 settings.json。"
+                    : "Removed statusLine bridge and restored settings.json."
+                self.refreshNow()
+            case .failure(let error):
+                self.bridgeFeedback = zh
+                    ? "卸载失败：\(error.localizedDescription)"
+                    : "Uninstall failed: \(error.localizedDescription)"
+            }
         }
     }
 
@@ -926,11 +973,12 @@ final class UsageMonitorStore {
         }
 
         if preferences.showContextInMenuBar {
-            if let used = officialReport.contextWindow?.usedPercentage {
-                let frac = max(0, min(1, used / 100.0))
+            if let used = officialReport.contextWindow?.usedPercentage, used.isFinite {
+                let clampedPct = max(0.0, min(100.0, used))
+                let frac = clampedPct / 100.0
                 columns.append(MenuBarColumnItem(
                     topLabel: "CTX",
-                    value: "\(Int(used))%",
+                    value: "\(Int(clampedPct.rounded()))%",
                     valueHex: Palette.levelHex(for: frac)
                 ))
             } else {
@@ -972,7 +1020,7 @@ final class UsageMonitorStore {
         } else {
             hex = 0x5EC27B
         }
-        if let mult = audit.burnMultiplier(visibleCostUSD: visible) {
+        if let mult = audit.burnMultiplier(visibleCostUSD: visible), mult.isFinite {
             let formatted = mult >= 10 ? String(format: "%.0f×", mult) : String(format: "%.1f×", mult)
             return (formatted, hex)
         }
@@ -987,300 +1035,52 @@ final class UsageMonitorStore {
         return MenuBarColumnItem(topLabel: "AUDIT", value: sample.text, valueHex: sample.hex)
     }
 
-    private enum ProcessKind: Equatable {
-        case desktop(main: Bool)
-        case cli
-    }
-
-    private struct RawProcess {
-        let pid: Int32
-        let ppid: Int32
-        let kind: ProcessKind
-        let tty: String?
-        let bytes: Int64
-    }
-
-    /// Groups Antigravity desktop app + helpers into 1 row (with summed memory),
-    /// and lists each real user `agy` CLI session with its working directory, detached state, and memory,
-    /// excluding our own monitor app, XPC services, and background `agy-silent-sync-` probes.
-    private nonisolated static func detectRunningProcesses(excluding selfPid: Int32) -> [RunningProcessInfo] {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/ps")
-        proc.arguments = ["-axo", "pid=,ppid=,rss=,tty=,ucomm="]
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = FileHandle.nullDevice
-        guard (try? proc.run()) != nil else { return [] }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        guard let output = String(data: data, encoding: .utf8) else { return [] }
-
-        struct PSRow {
-            let pid: Int32
-            let ppid: Int32
-            let rssKB: Int64
-            let tty: String?
-            let ucomm: String
-        }
-
-        var rows: [PSRow] = []
-        var allChildren: [Int32: [Int32]] = [:]
-        for line in output.split(whereSeparator: \.isNewline) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            let parts = trimmed.split(separator: " ", maxSplits: 4, omittingEmptySubsequences: true)
-            guard parts.count == 5,
-                  let pid = Int32(parts[0]),
-                  let ppid = Int32(parts[1]),
-                  let rssKB = Int64(parts[2]) else { continue }
-            let rawTTY = String(parts[3]).trimmingCharacters(in: .whitespaces)
-            let tty: String? = (rawTTY == "??" || rawTTY == "-" || rawTTY.isEmpty) ? nil : rawTTY
-            let ucomm = String(parts[4]).trimmingCharacters(in: .whitespaces)
-            rows.append(PSRow(pid: pid, ppid: ppid, rssKB: rssKB, tty: tty, ucomm: ucomm))
-            if ppid != pid {
-                allChildren[ppid, default: []].append(pid)
-            }
-        }
-
-        // Exclude our own monitor app AND its entire descendant subtree (e.g., --agy-sync-wrapper + ephemeral agy probe).
-        var excludedPIDs: Set<Int32> = [selfPid]
-        var queue: [Int32] = [selfPid]
-        var qIdx = 0
-        while qIdx < queue.count {
-            let cur = queue[qIdx]
-            qIdx += 1
-            for child in allChildren[cur] ?? [] where !excludedPIDs.contains(child) {
-                excludedPIDs.insert(child)
-                queue.append(child)
-            }
-        }
-
-        var raw: [RawProcess] = []
-        for row in rows where !excludedPIDs.contains(row.pid) {
-            guard let kind = classifyProcess(pid: row.pid, ucomm: row.ucomm) else { continue }
-            raw.append(RawProcess(pid: row.pid, ppid: row.ppid, kind: kind, tty: row.tty, bytes: row.rssKB * 1024))
-        }
-
-        let ids = Set(raw.map(\.pid))
-        var children: [Int32: [RawProcess]] = [:]
-        var roots: [RawProcess] = []
-        for item in raw {
-            if item.ppid != item.pid && ids.contains(item.ppid) {
-                children[item.ppid, default: []].append(item)
-            } else {
-                roots.append(item)
-            }
-        }
-        func subtree(_ item: RawProcess) -> [RawProcess] {
-            [item] + (children[item.pid] ?? []).flatMap(subtree)
-        }
-
-        var results: [RunningProcessInfo] = []
-
-        // 1) Antigravity Desktop: merge main app + all helpers/subprocesses into one row.
-        let desktopRoots = roots.filter {
-            if case .desktop = $0.kind { return true }
-            return false
-        }
-        if !desktopRoots.isEmpty {
-            let mainRoot = desktopRoots.first(where: { $0.kind == .desktop(main: true) })
-                ?? desktopRoots.min(by: { $0.pid < $1.pid })!
-            let allDesktopMembers = desktopRoots.flatMap(subtree)
-            let totalBytes = allDesktopMembers.reduce(Int64(0)) { $0 + $1.bytes }
-            results.append(RunningProcessInfo(
-                id: mainRoot.pid,
-                memberPIDs: Array(Set(allDesktopMembers.map(\.pid))).sorted(),
-                name: "Antigravity",
-                detail: nil,
-                kind: "App",
-                tty: nil,
-                isDetached: false,
-                memoryBytes: totalBytes
-            ))
-        }
-
-        // 2) Real agy CLI sessions: one row per root session with working directory, detached flag & summed memory.
-        for root in roots.filter({ $0.kind == .cli }).sorted(by: { $0.pid < $1.pid }) {
-            let members = subtree(root)
-            let totalBytes = members.reduce(Int64(0)) { $0 + $1.bytes }
-            let isDetached = (root.tty == nil && root.ppid == 1)
-            results.append(RunningProcessInfo(
-                id: root.pid,
-                memberPIDs: Array(Set(members.map(\.pid))).sorted(),
-                name: "agy CLI",
-                detail: processWorkingDirectory(root.pid),
-                kind: "CLI",
-                tty: root.tty,
-                isDetached: isDetached,
-                memoryBytes: totalBytes
-            ))
-        }
-
-        return results
-    }
-
-    private nonisolated static func collectLiveSubtreePIDs(rootPID: Int32, seedMembers: [Int32]) -> [Int32] {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/ps")
-        proc.arguments = ["-axo", "pid=,ppid="]
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = FileHandle.nullDevice
-        guard (try? proc.run()) != nil else { return seedMembers }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        guard let output = String(data: data, encoding: .utf8) else { return seedMembers }
-
-        var childrenByPPID: [Int32: [Int32]] = [:]
-        var allPIDs = Set<Int32>()
-        for line in output.split(whereSeparator: \.isNewline) {
-            let parts = line.trimmingCharacters(in: .whitespaces).split(whereSeparator: \.isWhitespace)
-            guard parts.count >= 2, let pid = Int32(parts[0]), let ppid = Int32(parts[1]) else { continue }
-            allPIDs.insert(pid)
-            if ppid != pid {
-                childrenByPPID[ppid, default: []].append(pid)
-            }
-        }
-
-        // BFS from rootPID + any still-alive seed members (covers Desktop helpers reparented to PID 1).
-        var visited = Set<Int32>()
-        var queue: [Int32] = []
-        for candidate in ([rootPID] + seedMembers) where allPIDs.contains(candidate) && !visited.contains(candidate) {
-            visited.insert(candidate)
-            queue.append(candidate)
-        }
-        var idx = 0
-        while idx < queue.count {
-            let cur = queue[idx]
-            idx += 1
-            for child in childrenByPPID[cur] ?? [] where !visited.contains(child) {
-                visited.insert(child)
-                queue.append(child)
-            }
-        }
-        return Array(visited)
-    }
-
-    private nonisolated static func processStartStamp(_ pid: Int32) -> (sec: UInt64, usec: UInt64)? {
-        var info = proc_bsdinfo()
-        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
-        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
-        return (sec: info.pbi_start_tvsec, usec: info.pbi_start_tvusec)
-    }
-
-    private nonisolated static func isSameProcessAlive(pid: Int32, startSec: UInt64, startUsec: UInt64) -> Bool {
-        guard let current = processStartStamp(pid) else { return false }
-        return current.sec == startSec && current.usec == startUsec
-    }
-
-    private nonisolated static func classifyProcess(pid: Int32, ucomm: String) -> ProcessKind? {
-        let lower = ucomm.lowercased()
-        if lower.hasPrefix("antigravityusage") { return nil }
-        guard let path = processExecutablePath(pid) else {
-            if lower == "agy" {
-                let args = processArguments(pid)
-                if args.contains(where: { $0.contains("agy-silent-sync-") }) {
-                    return nil
-                }
-                return .cli
-            }
-            return nil
-        }
-        let pathLower = path.lowercased()
-        if pathLower.contains("antigravityusagemonitor") || pathLower.contains("antigravity usage monitor") {
-            return nil
-        }
-        // Only match actual Antigravity.app bundle processes (excludes macOS XPC services like AutoFill / OpenPanel / QuickLook).
-        if pathLower.contains("/antigravity.app/") {
-            let isMain = pathLower.hasSuffix("/antigravity.app/contents/macos/antigravity")
-            return .desktop(main: isMain)
-        }
-        let base = URL(fileURLWithPath: path).lastPathComponent.lowercased()
-        if base == "agy" {
-            // Exclude our own ephemeral background quota probes.
-            let args = processArguments(pid)
-            if args.contains(where: { $0.contains("agy-silent-sync-") }) {
-                return nil
-            }
-            return .cli
-        }
-        return nil
-    }
-
-    private nonisolated static func processExecutablePath(_ pid: Int32) -> String? {
-        var buffer = [UInt8](repeating: 0, count: 4096)
-        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
-        guard length > 0 else { return nil }
-        return String(decoding: buffer.prefix(Int(length)), as: UTF8.self)
-    }
-
-    private nonisolated static func processWorkingDirectory(_ pid: Int32) -> String? {
-        var info = proc_vnodepathinfo()
-        let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
-        guard proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, size) == size else { return nil }
-        let path = withUnsafeBytes(of: &info.pvi_cdir.vip_path) { bytes in
-            String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
-        }
-        guard !path.isEmpty else { return nil }
-        if path == FileManager.default.homeDirectoryForCurrentUser.path { return "~" }
-        return URL(fileURLWithPath: path).lastPathComponent
-    }
-
-    private nonisolated static func processArguments(_ pid: Int32) -> [String] {
-        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
-        var size = 0
-        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return [] }
-        var buffer = [UInt8](repeating: 0, count: size)
-        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return [] }
-        let argc = buffer.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
-        var index = MemoryLayout<Int32>.size
-        while index < size, buffer[index] != 0 { index += 1 }
-        while index < size, buffer[index] == 0 { index += 1 }
-        var args: [String] = []
-        while args.count < argc, index < size {
-            let start = index
-            while index < size, buffer[index] != 0 { index += 1 }
-            args.append(String(decoding: buffer[start..<index], as: UTF8.self))
-            index += 1
-        }
-        return args
-    }
-
     private func startTimer() {
         let interval = TimeInterval(max(10, preferences.refreshIntervalSeconds))
-        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+        let newTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.refreshNow()
             }
         }
+        newTimer.tolerance = min(interval * 0.2, 10.0)
+        timer = newTimer
     }
 
-    /// Lightweight 3-second check guarded by `lstat` on SQLite DB/WAL files so the menu bar
-    /// breathing indicator reacts quickly whenever an Antigravity agent starts or finishes.
+    /// Lightweight 3-second check whose `lstat` probes run asynchronously off `@MainActor`
+    /// so the menu bar breathing indicator reacts quickly without touching disk on the main thread.
     private func startAgentPollTimer() {
         agentPollTimer?.invalidate()
-        agentPollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+        let newTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.pollRunningAgentsIfNeeded()
             }
         }
+        newTimer.tolerance = 0.6
+        agentPollTimer = newTimer
     }
 
     private func pollRunningAgentsIfNeeded() {
         agentPollTick &+= 1
         pollSafetyAuditLogIfNeeded()
 
-        let detector = runningAgentDetector
-        let currentSig = Self.agentDatabaseSignature(detector: detector)
-        let dbChanged = currentSig != lastAgentDBSignature
-        let periodicLiveness = runningAgents.totalCount > 0 && (agentPollTick % 5 == 0)
-        guard dbChanged || periodicLiveness else { return }
-        lastAgentDBSignature = currentSig
+        guard !isAgentPollInFlight else { return }
+        isAgentPollInFlight = true
+        agentStateGeneration &+= 1
+        let targetGen = agentStateGeneration
 
-        agentPollTask?.cancel()
+        let detector = runningAgentDetector
+        let previousSig = lastAgentDBSignature
+        let periodicLiveness = runningAgents.totalCount > 0 && (agentPollTick % 5 == 0)
         let selfPid = Int32(ProcessInfo.processInfo.processIdentifier)
+
         agentPollTask = Task { [weak self] in
-            let (procs, agents) = await Task.detached(priority: .utility) {
-                let procs = Self.detectRunningProcesses(excluding: selfPid)
+            let payload: AgentPollPayload = await Task.detached(priority: .utility) {
+                let currentSig = ProcessMonitor.agentDatabaseSignature(detector: detector)
+                let dbChanged = currentSig != previousSig
+                guard dbChanged || periodicLiveness else {
+                    return AgentPollPayload(generation: targetGen, dbSignature: currentSig, procs: nil, agents: nil)
+                }
+                let procs = ProcessMonitor.detectRunningProcesses(excluding: selfPid)
                 let desktopAlive = procs.contains { $0.name == "Antigravity" }
                 let cliAlive = procs.contains { $0.name == "agy CLI" }
                 let agents = detector.detect(
@@ -1288,9 +1088,17 @@ final class UsageMonitorStore {
                     cliProcessAlive: cliAlive,
                     now: Date()
                 )
-                return (procs, agents)
+                return AgentPollPayload(generation: targetGen, dbSignature: currentSig, procs: procs, agents: agents)
             }.value
-            guard !Task.isCancelled, let self else { return }
+
+            guard let self else { return }
+            self.isAgentPollInFlight = false
+            guard !Task.isCancelled else { return }
+            guard payload.generation >= self.appliedAgentStateGeneration else { return }
+            self.appliedAgentStateGeneration = payload.generation
+            self.lastAgentDBSignature = payload.dbSignature
+
+            guard let procs = payload.procs, let agents = payload.agents else { return }
             let countChanged = self.runningAgents.totalCount != agents.totalCount
             if self.runningAgents != agents {
                 self.runningAgents = agents
@@ -1304,36 +1112,54 @@ final class UsageMonitorStore {
         }
     }
 
-    /// Near-zero-overhead 3-second `lstat` check on Desktop `language_server.log` for live safety audit updates.
+    /// Near-zero-overhead 3-second `lstat` check off `@MainActor` on Desktop `language_server.log` for live safety audit updates.
     private func pollSafetyAuditLogIfNeeded() {
-        let currentSig = safetyAuditMonitor.activeLogSignature()
-        guard currentSig != lastAuditLogSignature else { return }
-        lastAuditLogSignature = currentSig
+        guard !isAuditPollInFlight else { return }
+        isAuditPollInFlight = true
+        auditStateGeneration &+= 1
+        let targetGen = auditStateGeneration
 
         let monitor = safetyAuditMonitor
+        let previousSig = lastAuditLogSignature
         let reset5h = officialReport.primaryFiveHour?.resetTime
         let resetWeek = officialReport.primaryWeekly?.resetTime
         let billingDay = preferences.billingDay > 0 ? preferences.billingDay : nil
 
-        auditPollTask?.cancel()
         auditPollTask = Task { [weak self] in
-            let report = await Task.detached(priority: .utility) {
-                monitor.refresh(
+            let payload: AuditPollPayload = await Task.detached(priority: .utility) {
+                let currentSig = monitor.activeLogSignature()
+                guard currentSig != previousSig else {
+                    return AuditPollPayload(generation: targetGen, logSignature: currentSig, report: nil)
+                }
+                let report = monitor.refresh(
                     now: Date(),
                     officialFiveHourResetTime: reset5h,
                     officialWeeklyResetTime: resetWeek,
                     billingDay: billingDay,
                     includeCLIDirectory: false
                 )
+                return AuditPollPayload(generation: targetGen, logSignature: currentSig, report: report)
             }.value
-            guard !Task.isCancelled, let self else { return }
+
+            guard let self else { return }
+            self.isAuditPollInFlight = false
+            guard !Task.isCancelled else { return }
+            guard payload.generation >= self.appliedAuditStateGeneration else { return }
+            self.appliedAuditStateGeneration = payload.generation
+            self.lastAuditLogSignature = payload.logSignature
+
+            guard let report = payload.report else { return }
             let changed = self.safetyAuditReport.fiveHour != report.fiveHour
                 || self.safetyAuditReport.today != report.today
                 || self.safetyAuditReport.week != report.week
                 || self.safetyAuditReport.lastStage3At != report.lastStage3At
             if changed {
-                withAnimation(.smooth(duration: 0.35)) {
+                if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                     self.safetyAuditReport = report
+                } else {
+                    withAnimation(.smooth(duration: 0.35)) {
+                        self.safetyAuditReport = report
+                    }
                 }
                 if self.preferences.showSafetyAuditInMenuBar {
                     self.onMenuBarUpdate?()
@@ -1342,23 +1168,9 @@ final class UsageMonitorStore {
         }
     }
 
-    private nonisolated static func agentDatabaseSignature(detector: RunningAgentDetector) -> String {
-        let paths = [
-            detector.desktopDatabaseURL.path,
-            detector.desktopDatabaseURL.path + "-wal",
-            detector.cliDatabaseURL.path,
-            detector.cliDatabaseURL.path + "-wal",
-        ]
-        return paths.map { fileSignature(atPath: $0) ?? "-" }.joined(separator: "|")
-    }
-
     private func startSnapshotWatcher() {
         directoryWatcher?.cancel()
         directoryWatcher = nil
-        if watchedFD >= 0 {
-            close(watchedFD)
-            watchedFD = -1
-        }
 
         let dirURL = bridgeInstaller.cliConfigDirectory
         let dirPath = dirURL.path
@@ -1371,38 +1183,41 @@ final class UsageMonitorStore {
         }
         guard FileManager.default.fileExists(atPath: dirPath) else { return }
 
-        lastObservedSnapshotSignature = Self.fileSignature(atPath: bridgeInstaller.snapshotURL.path)
+        let snapshotPath = bridgeInstaller.snapshotURL.path
+        lastObservedSnapshotSignature = ProcessMonitor.fileSignature(atPath: snapshotPath)
 
-        let fd = open(dirPath, O_EVTONLY)
+        let fd = open(dirPath, O_EVTONLY | O_CLOEXEC)
         guard fd >= 0 else { return }
-        watchedFD = fd
 
         let source = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: fd,
             eventMask: [.write, .rename, .extend],
             queue: .main
         )
+        source.setCancelHandler {
+            Darwin.close(fd)
+        }
         source.setEventHandler { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
-                let currentSignature = Self.fileSignature(atPath: self.bridgeInstaller.snapshotURL.path)
-                guard currentSignature != self.lastObservedSnapshotSignature else { return }
-                self.lastObservedSnapshotSignature = currentSignature
-                self.watcherDebounceTask?.cancel()
-                self.watcherDebounceTask = Task { [weak self] in
-                    try? await Task.sleep(for: .milliseconds(300))
-                    guard !Task.isCancelled else { return }
-                    self?.refreshNow()
+                self.watcherProbeTask?.cancel()
+                self.watcherProbeTask = Task { [weak self] in
+                    let currentSignature = await Task.detached(priority: .utility) {
+                        ProcessMonitor.fileSignature(atPath: snapshotPath)
+                    }.value
+                    guard !Task.isCancelled, let self else { return }
+                    guard currentSignature != self.lastObservedSnapshotSignature else { return }
+                    self.lastObservedSnapshotSignature = currentSignature
+                    self.watcherDebounceTask?.cancel()
+                    self.watcherDebounceTask = Task { [weak self] in
+                        try? await Task.sleep(for: .milliseconds(300))
+                        guard !Task.isCancelled else { return }
+                        self?.refreshNow()
+                    }
                 }
             }
         }
         source.resume()
         directoryWatcher = source
-    }
-
-    private nonisolated static func fileSignature(atPath path: String) -> String? {
-        var st = stat()
-        guard lstat(path, &st) == 0 else { return nil }
-        return "\(st.st_ino):\(st.st_size):\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)"
     }
 }

@@ -1,9 +1,14 @@
 import SwiftUI
 import UsageCore
+import UserNotifications
 
 struct SettingsView: View {
     @Bindable var store: UsageMonitorStore
     @Bindable var preferences: AppPreferences
+
+    @LocalState private var isUpdateStatusHovered: Bool = false
+    @LocalState private var isUpdateBrowserLinkHovered: Bool = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let l10n = preferences.l10n
@@ -39,6 +44,7 @@ struct SettingsView: View {
         .preferredColorScheme(.dark)
         .onAppear {
             preferences.syncLaunchAtLoginStatus()
+            NotificationManager.shared.refreshAuthorizationStatus()
         }
     }
 
@@ -60,8 +66,12 @@ struct SettingsView: View {
         let active = preferences.selectedSettingsTab == tab
         return Button {
             guard preferences.selectedSettingsTab != tab else { return }
-            withAnimation(.easeOut(duration: 0.14)) {
+            if reduceMotion {
                 preferences.selectedSettingsTab = tab
+            } else {
+                withAnimation(.easeOut(duration: 0.14)) {
+                    preferences.selectedSettingsTab = tab
+                }
             }
         } label: {
             VStack(spacing: 4) {
@@ -79,6 +89,8 @@ struct SettingsView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(active ? [.isSelected] : [])
     }
 
     // MARK: - Menu Bar Tab
@@ -86,6 +98,14 @@ struct SettingsView: View {
     private func menuBarContent(l10n: L10n) -> some View {
         let zh = l10n.zh
         let columns = store.menuBarColumns()
+        let ctxSample: String = {
+            guard let used = store.officialReport.contextWindow?.usedPercentage, used.isFinite else {
+                return "--"
+            }
+            let clamped = max(0.0, min(100.0, used))
+            return "\(Int(clamped.rounded()))%"
+        }()
+
         return VStack(alignment: .leading, spacing: 20) {
             VStack(alignment: .leading, spacing: 8) {
                 Text(zh ? "菜单栏" : "Menu bar")
@@ -166,6 +186,8 @@ struct SettingsView: View {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .stroke(Color.white.opacity(0.06), lineWidth: 1)
                 )
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(zh ? "菜单栏实时预览" : "Menu bar preview")
             }
 
             Hairline()
@@ -183,21 +205,24 @@ struct SettingsView: View {
                         label: zh ? "运行" : "AGENTS",
                         sample: "\(store.runningAgents.totalCount)",
                         isOn: $preferences.showRunningAgentsInMenuBar,
-                        accentHex: 0x7AB8FF
+                        accentHex: 0x7AB8FF,
+                        zh: zh
                     )
                     pillSeparator
                     metricTogglePill(
                         label: "5H",
                         sample: store.officialReport.primaryFiveHour.map { "\($0.usedPercentageInt)%" } ?? "--",
                         isOn: $preferences.showFiveHourInMenuBar,
-                        accentHex: 0x5EC27B
+                        accentHex: 0x5EC27B,
+                        zh: zh
                     )
                     pillSeparator
                     metricTogglePill(
                         label: "WEEK",
                         sample: store.officialReport.primaryWeekly.map { "\($0.usedPercentageInt)%" } ?? "--",
                         isOn: $preferences.showWeeklyInMenuBar,
-                        accentHex: 0x5EC27B
+                        accentHex: 0x5EC27B,
+                        zh: zh
                     )
                     pillSeparator
                     metricTogglePill(
@@ -206,21 +231,24 @@ struct SettingsView: View {
                             ? UsageFormatter.percentage(store.localReport.today.cacheHitRate)
                             : "--",
                         isOn: $preferences.showCacheRateInMenuBar,
-                        accentHex: Palette.accentHex
+                        accentHex: Palette.accentHex,
+                        zh: zh
                     )
                     pillSeparator
                     metricTogglePill(
                         label: "TODAY",
                         sample: preferences.formatMoneyCompact(store.localReport.today.estimatedCostUSD),
                         isOn: $preferences.showTodayCostInMenuBar,
-                        accentHex: 0xECECEC
+                        accentHex: 0xECECEC,
+                        zh: zh
                     )
                     pillSeparator
                     metricTogglePill(
                         label: "CTX",
-                        sample: store.officialReport.contextWindow?.usedPercentage.map { "\(Int($0))%" } ?? "--",
+                        sample: ctxSample,
                         isOn: $preferences.showContextInMenuBar,
-                        accentHex: 0xE3A24B
+                        accentHex: 0xE3A24B,
+                        zh: zh
                     )
                     pillSeparator
                     let auditSample = store.safetyAuditMenuBarSample()
@@ -228,7 +256,8 @@ struct SettingsView: View {
                         label: "AUDIT",
                         sample: auditSample.text,
                         isOn: $preferences.showSafetyAuditInMenuBar,
-                        accentHex: auditSample.hex
+                        accentHex: auditSample.hex,
+                        zh: zh
                     )
                 }
                 .padding(.vertical, 7)
@@ -247,7 +276,13 @@ struct SettingsView: View {
             .frame(width: 1, height: 26)
     }
 
-    private func metricTogglePill(label: String, sample: String, isOn: Binding<Bool>, accentHex: UInt32) -> some View {
+    private func metricTogglePill(
+        label: String,
+        sample: String,
+        isOn: Binding<Bool>,
+        accentHex: UInt32,
+        zh: Bool
+    ) -> some View {
         Button {
             isOn.wrappedValue.toggle()
             store.onMenuBarUpdate?()
@@ -265,6 +300,9 @@ struct SettingsView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel("\(label) \(sample)")
+        .accessibilityValue(isOn.wrappedValue ? (zh ? "已开启" : "On") : (zh ? "已关闭" : "Off"))
+        .accessibilityAddTraits(isOn.wrappedValue ? [.isSelected] : [])
     }
 
     // MARK: - Panel Layout Tab
@@ -293,7 +331,7 @@ struct SettingsView: View {
                         .foregroundStyle(Palette.tertiary)
                 }
                 Spacer()
-                Toggle("", isOn: $preferences.showEstimatedOutputSpeed)
+                Toggle(zh ? "近似输出速度（估算）" : "Estimated output speed", isOn: $preferences.showEstimatedOutputSpeed)
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .tint(Palette.accent)
@@ -349,18 +387,27 @@ struct SettingsView: View {
                 }
 
                 HStack(alignment: .lastTextBaseline, spacing: 8) {
-                    Text(preferences.formatMoney(all.estimatedCostUSD))
-                        .font(.system(size: 24, weight: .semibold, design: .monospaced))
-                        .monospacedDigit()
-                        .contentTransition(.numericText(value: preferences.convertUSD(all.estimatedCostUSD)))
-                        .foregroundStyle(Palette.text)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
+                    Button {
+                        if reduceMotion {
+                            preferences.cycleCurrency()
+                        } else {
                             withAnimation(.easeOut(duration: 0.22)) {
                                 preferences.cycleCurrency()
                             }
-                            store.onMenuBarUpdate?()
                         }
+                        store.onMenuBarUpdate?()
+                    } label: {
+                        Text(preferences.formatMoney(all.estimatedCostUSD))
+                            .font(.system(size: 24, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .contentTransition(.numericText(value: preferences.convertUSD(all.estimatedCostUSD)))
+                            .foregroundStyle(Palette.text)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(zh ? "累计估算花费 \(preferences.formatMoney(all.estimatedCostUSD))" : "All-time estimated spend \(preferences.formatMoney(all.estimatedCostUSD))")
+                    .accessibilityHint(zh ? "点击切换货币单位" : "Activate to switch display currency")
+
                     if all.cacheSavingsUSD > 0 {
                         Text(zh ? "缓存累计省 \(preferences.formatMoney(all.cacheSavingsUSD))" : "Saved \(preferences.formatMoney(all.cacheSavingsUSD))")
                             .font(.system(size: 11, design: .monospaced))
@@ -482,6 +529,7 @@ struct SettingsView: View {
 
     private func generalContent(l10n: L10n) -> some View {
         let zh = l10n.zh
+        let notifStatus = NotificationManager.shared.authorizationStatus
         return VStack(alignment: .leading, spacing: 16) {
             HStack {
                 Text(zh ? "界面语言" : "Language")
@@ -524,8 +572,12 @@ struct SettingsView: View {
                     selection: preferences.displayCurrency,
                     label: { $0 == .usd ? "USD ($)" : "CNY (¥)" },
                     onSelect: { selected in
-                        withAnimation(.easeOut(duration: 0.22)) {
+                        if reduceMotion {
                             preferences.displayCurrency = selected
+                        } else {
+                            withAnimation(.easeOut(duration: 0.22)) {
+                                preferences.displayCurrency = selected
+                            }
                         }
                         store.onMenuBarUpdate?()
                     }
@@ -544,7 +596,7 @@ struct SettingsView: View {
                         .foregroundStyle(Palette.tertiary)
                 }
                 Spacer()
-                Toggle("", isOn: $preferences.enableUsageAlerts)
+                Toggle(zh ? "额度预警通知" : "Usage alerts", isOn: $preferences.enableUsageAlerts)
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .tint(Palette.accent)
@@ -563,13 +615,40 @@ struct SettingsView: View {
                         .foregroundStyle(Palette.tertiary)
                 }
                 Spacer()
-                Toggle("", isOn: $preferences.enableBillingReminders)
+                Toggle(zh ? "订阅到期提醒" : "Billing reminders", isOn: $preferences.enableBillingReminders)
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .tint(Palette.accent)
                     .onChange(of: preferences.enableBillingReminders) { _, on in
                         if on { NotificationManager.shared.requestPermissionIfNeeded() }
                     }
+            }
+
+            if (preferences.enableUsageAlerts || preferences.enableBillingReminders) && notifStatus == .denied {
+                HStack(spacing: 8) {
+                    Image(systemName: "bell.slash.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Palette.warning)
+                    Text(zh ? "系统通知权限已关闭，请前往系统设置开启。" : "Notifications are disabled in System Settings.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Palette.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 6)
+                    Button {
+                        NotificationManager.shared.openSystemNotificationSettings()
+                    } label: {
+                        Text(zh ? "打开通知设置" : "Open Settings")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(Palette.accent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(Palette.controlSurface, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Palette.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             }
 
             Hairline()
@@ -584,7 +663,7 @@ struct SettingsView: View {
                         .foregroundStyle(Palette.tertiary)
                 }
                 Spacer()
-                Picker("", selection: $preferences.billingDay) {
+                Picker(zh ? "订阅账单日" : "Billing day", selection: $preferences.billingDay) {
                     Text(zh ? "未设置" : "Unset").tag(0)
                     ForEach(1...31, id: \.self) { day in
                         Text(zh ? "每月 \(day) 日" : "Day \(day)").tag(day)
@@ -604,7 +683,7 @@ struct SettingsView: View {
                     .font(.system(size: 12.5))
                     .foregroundStyle(Palette.text)
                 Spacer()
-                Picker("", selection: $preferences.refreshIntervalSeconds) {
+                Picker(zh ? "刷新频率" : "Refresh interval", selection: $preferences.refreshIntervalSeconds) {
                     Text("10s").tag(10)
                     Text("30s").tag(30)
                     Text("60s").tag(60)
@@ -629,13 +708,40 @@ struct SettingsView: View {
                         .foregroundStyle(Palette.tertiary)
                 }
                 Spacer()
-                Toggle("", isOn: Binding(
+                Toggle(zh ? "开机自动启动" : "Launch at login", isOn: Binding(
                     get: { preferences.launchAtLoginEnabled },
                     set: { preferences.setLaunchAtLogin($0) }
                 ))
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .tint(Palette.accent)
+            }
+
+            if preferences.launchAtLoginRequiresApproval {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Palette.warning)
+                    Text(zh ? "需在「系统设置 › 登录项」中允许后台启动。" : "Approval required in System Settings › Login Items.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Palette.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 6)
+                    Button {
+                        preferences.openSystemLoginItemsSettings()
+                    } label: {
+                        Text(zh ? "打开登录项" : "Open Login Items")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(Palette.accent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(Palette.controlSurface, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Palette.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             }
 
             if let err = preferences.launchAtLoginError {
@@ -663,26 +769,30 @@ struct SettingsView: View {
 
                         if store.availableUpdate != nil {
                             Button {
-                                withAnimation(.easeOut(duration: 0.16)) {
+                                if reduceMotion {
                                     store.toggleUpdateNotes()
+                                } else {
+                                    withAnimation(.easeOut(duration: 0.16)) {
+                                        store.toggleUpdateNotes()
+                                    }
                                 }
                             } label: {
                                 HStack(spacing: 4) {
                                     Text(statusLabel)
-                                        .underline(store.isUpdateStatusHovered || store.updateNotesVisible)
+                                        .underline(isUpdateStatusHovered || store.updateNotesVisible)
                                     Image(systemName: store.updateNotesVisible ? "chevron.up" : "chevron.down")
                                         .font(.system(size: 8.5, weight: .semibold))
                                 }
                                 .font(.system(size: 11))
                                 .foregroundStyle(
-                                    store.isUpdateStatusHovered || store.updateNotesVisible
+                                    isUpdateStatusHovered || store.updateNotesVisible
                                         ? Palette.accent
                                         : Palette.accent.opacity(0.88)
                                 )
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .onHover { store.isUpdateStatusHovered = $0 }
+                            .onHover { isUpdateStatusHovered = $0 }
                             .help(zh ? "点击展开或收起更新说明" : "Click to show or hide release notes")
                         } else {
                             Text(statusLabel)
@@ -746,13 +856,17 @@ struct SettingsView: View {
                 }
 
                 if let fraction = store.updateDownloadFraction {
+                    let safeFraction = fraction.isFinite ? max(0, min(1, fraction)) : 0
+                    let pct = Int((safeFraction * 100.0).rounded())
                     HStack(spacing: 8) {
                         ThinBar(
-                            fraction: fraction,
+                            fraction: safeFraction,
                             color: Palette.accent,
-                            height: 5
+                            height: 5,
+                            accessibilityLabelText: zh ? "更新下载进度" : "Update download progress",
+                            accessibilityValueText: "\(pct)%"
                         )
-                        Text("\(Int(round(fraction * 100)))%")
+                        Text("\(pct)%")
                             .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                             .foregroundStyle(Palette.accent)
                             .frame(width: 34, alignment: .trailing)
@@ -779,10 +893,10 @@ struct SettingsView: View {
                                         .font(.system(size: 9, weight: .semibold))
                                 }
                                 .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(store.isUpdateBrowserLinkHovered ? Palette.accent : Palette.tertiary)
+                                .foregroundStyle(isUpdateBrowserLinkHovered ? Palette.accent : Palette.tertiary)
                             }
                             .buttonStyle(.plain)
-                            .onHover { store.isUpdateBrowserLinkHovered = $0 }
+                            .onHover { isUpdateBrowserLinkHovered = $0 }
                         }
 
                         ScrollView(.vertical, showsIndicators: false) {
@@ -804,7 +918,7 @@ struct SettingsView: View {
                         .font(.system(size: 10.5))
                         .foregroundStyle(Palette.tertiary)
                     Spacer()
-                    Toggle("", isOn: $preferences.autoCheckUpdates)
+                    Toggle(zh ? "自动检查新版本" : "Check for updates automatically", isOn: $preferences.autoCheckUpdates)
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .controlSize(.small)

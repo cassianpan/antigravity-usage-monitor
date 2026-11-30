@@ -3,7 +3,7 @@ import QuartzCore
 import SwiftUI
 import UsageCore
 
-/// Borderless dark floating panel matching claude-usage-monitor (no native NSPopover arrow).
+/// Borderless dark floating panel (no native NSPopover arrow).
 @MainActor
 final class FloatingPanel: NSPanel {
     var onCloseRequested: (() -> Void)?
@@ -58,7 +58,7 @@ final class FloatingPanel: NSPanel {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private struct DisclosureTrack {
         var startValue: Double
         var targetValue: Double
@@ -80,10 +80,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var menuBarSpinning: Bool = false
     private var menuBarSpinAngle: CGFloat = 0
     private var menuBarBreathPhase: CGFloat = .pi
+    private var cachedMenuBarColumns: [MenuBarColumnItem] = []
+    private var buttonAppearanceObservation: NSKeyValueObservation?
+    private var interfaceThemeObserver: NSObjectProtocol?
     private var disclosureTracks: [String: DisclosureTrack] = [:]
     private var disclosureDisplayLink: CADisplayLink?
     private var liveRefreshTimer: Timer?
     private var signalSources: [DispatchSourceSignal] = []
+
+    private var isDarkMenuBar: Bool {
+        guard let button = statusItem?.button else { return true }
+        return button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) != .aqua
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -100,6 +108,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.target = self
             button.action = #selector(handleStatusClick(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            buttonAppearanceObservation = button.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    self?.renderMenuBarImage()
+                }
+            }
+        }
+        interfaceThemeObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.renderMenuBarImage()
+            }
         }
 
         hostingController = NSHostingController(
@@ -125,12 +147,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.onCloseRequested = { [weak self] in self?.closePanel() }
 
         store.onMenuBarUpdate = { [weak self] in
-            self?.updateStatusButton()
+            self?.refreshMenuBarData()
         }
         store.onSyncStateChanged = { [weak self] syncing in
             self?.setMenuBarSpinning(syncing)
         }
-        updateStatusButton()
+        refreshMenuBarData()
         if store.isSyncingOfficial {
             setMenuBarSpinning(true)
         }
@@ -140,13 +162,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let event = NSApp.currentEvent, event.type == .rightMouseUp {
             let l10n = preferences.l10n
             let menu = NSMenu()
-            menu.addItem(withTitle: l10n.refresh, action: #selector(refreshAction), keyEquivalent: "r")
-            menu.addItem(withTitle: l10n.settings, action: #selector(openSettingsAction), keyEquivalent: ",")
+            let refreshItem = menu.addItem(withTitle: l10n.refresh, action: #selector(refreshAction), keyEquivalent: "r")
+            refreshItem.target = self
+            let settingsItem = menu.addItem(withTitle: l10n.settings, action: #selector(openSettingsAction), keyEquivalent: ",")
+            settingsItem.target = self
             menu.addItem(.separator())
-            menu.addItem(withTitle: l10n.quit, action: #selector(quitAction), keyEquivalent: "q")
-            statusItem.menu = menu
-            statusItem.button?.performClick(nil)
-            statusItem.menu = nil
+            let quitItem = menu.addItem(withTitle: l10n.quit, action: #selector(quitAction), keyEquivalent: "q")
+            quitItem.target = self
+            if let button = statusItem.button {
+                menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 4), in: button)
+            }
             return
         }
 
@@ -163,16 +188,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.refreshNow()
         positionPanelUnderStatusItem()
         panel.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         installDismissMonitors()
         interaction.triggerRefreshSpin()
         liveRefreshTimer?.invalidate()
-        liveRefreshTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.panel.isVisible else { return }
                 self.store.refreshNow()
             }
         }
+        timer.tolerance = 0.5
+        liveRefreshTimer = timer
         Task { [weak self] in
             await self?.store.syncOfficialInBackground(force: false)
             await self?.store.checkForUpdatesIfNeeded()
@@ -197,6 +224,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func maxPanelHeight(for screenFrame: NSRect) -> CGFloat {
+        max(420, screenFrame.height - 24)
+    }
+
     private func positionPanelUnderStatusItem() {
         guard let button = statusItem.button, let buttonWindow = button.window else { return }
         let buttonFrame = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
@@ -204,7 +235,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let inset = Metrics.shadowInset
         let panelWidth = Metrics.popoverWidth + inset * 2
         let screenFrame = buttonWindow.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? .zero
-        let maxHeight = max(420, screenFrame.height - 24)
+        let maxHeight = maxPanelHeight(for: screenFrame)
+        let cardBudget = max(320, maxHeight - inset * 2)
+        if abs(interaction.maxCardHeight - cardBudget) > 0.5 {
+            interaction.maxCardHeight = cardBudget
+        }
         let fittingSize = hostingController.sizeThatFits(
             in: CGSize(width: panelWidth, height: .greatestFiniteMagnitude)
         )
@@ -222,7 +257,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func clampedPanelHeight(for preferredHeight: CGFloat) -> CGFloat {
         let screenFrame = panel.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? .zero
-        let maxHeight = max(420, screenFrame.height - 24)
+        let maxHeight = maxPanelHeight(for: screenFrame)
+        let cardBudget = max(320, maxHeight - Metrics.shadowInset * 2)
+        if abs(interaction.maxCardHeight - cardBudget) > 0.5 {
+            interaction.maxCardHeight = cardBudget
+        }
         return min(maxHeight, max(120, ceil(preferredHeight)))
     }
 
@@ -376,7 +415,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func refreshAction() {
-        store.refreshNow()
+        triggerRefreshWithSpin()
     }
 
     @objc private func openSettingsAction() {
@@ -391,7 +430,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         closePanel()
         if let existing = settingsWindow {
             existing.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp.activate()
             return
         }
 
@@ -399,17 +438,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             rootView: SettingsView(store: store, preferences: preferences)
         )
         let window = NSWindow(contentViewController: hosting)
-        window.title = ""
+        let zh = preferences.language.isChinese
+        window.title = zh ? "Antigravity 用量设置" : "Antigravity Usage Settings"
+        window.titleVisibility = .hidden
         window.styleMask = [.titled, .closable, .fullSizeContentView]
         window.titlebarAppearsTransparent = true
         window.isOpaque = false
         window.backgroundColor = .clear
         window.appearance = NSAppearance(named: .darkAqua)
         window.isReleasedWhenClosed = false
+        window.delegate = self
         window.center()
         settingsWindow = window
         window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if let closing = notification.object as? NSWindow, closing === settingsWindow {
+            closing.delegate = nil
+            settingsWindow = nil
+        }
     }
 
     private func setMenuBarSpinning(_ spinning: Bool) {
@@ -418,7 +467,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menuBarSpinAngle = 0
         }
         syncMenuBarAnimationTimer()
-        updateStatusButton()
+        renderMenuBarImage()
     }
 
     private func activeMenuBarAgentCount() -> Int {
@@ -431,7 +480,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if needsTimer {
             guard menuBarAnimTimer == nil else { return }
-            menuBarAnimTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            let timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
                 Task { @MainActor in
                     guard let self else { return }
                     if self.menuBarSpinning {
@@ -448,9 +497,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     } else {
                         self.menuBarBreathPhase = .pi
                     }
-                    self.updateStatusButton()
+                    self.renderMenuBarImage()
                 }
             }
+            timer.tolerance = 0.01
+            menuBarAnimTimer = timer
         } else {
             menuBarAnimTimer?.invalidate()
             menuBarAnimTimer = nil
@@ -462,6 +513,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         menuBarAnimTimer?.invalidate()
         menuBarAnimTimer = nil
+        liveRefreshTimer?.invalidate()
+        liveRefreshTimer = nil
+        disclosureDisplayLink?.invalidate()
+        disclosureDisplayLink = nil
+        removeDismissMonitors()
+        buttonAppearanceObservation?.invalidate()
+        buttonAppearanceObservation = nil
+        if let observer = interfaceThemeObserver {
+            DistributedNotificationCenter.default().removeObserver(observer)
+            interfaceThemeObserver = nil
+        }
+        for source in signalSources {
+            source.cancel()
+        }
+        signalSources.removeAll()
+        settingsWindow?.delegate = nil
+        settingsWindow?.close()
+        settingsWindow = nil
         store.flushPendingState()
         ActiveSyncProcessRegistry.shared.terminateAllImmediately()
     }
@@ -480,9 +549,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func updateStatusButton() {
+    /// Recomputes cached menu bar columns & VoiceOver label when data or preferences change.
+    private func refreshMenuBarData() {
+        cachedMenuBarColumns = store.menuBarColumns()
         syncMenuBarAnimationTimer()
-        guard let button = statusItem.button else { return }
+        renderMenuBarImage()
+        updateMenuBarAccessibilityLabel()
+    }
+
+    /// Lightweight render path used both on data changes and 20fps animation frames (reuses cached columns).
+    private func renderMenuBarImage() {
+        guard let button = statusItem?.button else { return }
         let agentCount = activeMenuBarAgentCount()
         let phase: CGFloat = (agentCount > 0 && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
             ? menuBarBreathPhase
@@ -491,11 +568,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         button.attributedTitle = NSAttributedString(string: "")
         button.imagePosition = .imageOnly
         button.image = MenuBarRenderer.render(
-            columns: store.menuBarColumns(),
+            columns: cachedMenuBarColumns,
             spinAngleRadians: menuBarSpinAngle,
             runningAgentCount: agentCount,
-            breathingPhase: phase
+            breathingPhase: phase,
+            isDarkMenuBar: isDarkMenuBar
         )
+    }
+
+    private func updateMenuBarAccessibilityLabel() {
+        guard let button = statusItem?.button else { return }
+        let zh = preferences.language.isChinese
+        var parts: [String] = [preferences.l10n.appTitle]
+        let agentCount = activeMenuBarAgentCount()
+        if agentCount > 0 {
+            parts.append(zh ? "\(agentCount) 个运行中 Agent" : "\(agentCount) running agents")
+        }
+        for col in cachedMenuBarColumns {
+            parts.append("\(col.topLabel) \(col.value)")
+        }
+        button.setAccessibilityLabel(parts.joined(separator: ", "))
     }
 }
 
@@ -516,7 +608,9 @@ struct AntigravityUsageMonitorApp {
             let app = NSApplication.shared
             let delegate = AppDelegate()
             app.delegate = delegate
-            app.run()
+            withExtendedLifetime(delegate) {
+                app.run()
+            }
         }
     }
 }

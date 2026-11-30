@@ -66,6 +66,26 @@ enum MarkdownBlocks {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    @MainActor
+    private static var parseCache: [String: [MarkdownBlock]] = [:]
+    @MainActor
+    private static var parseCacheOrder: [String] = []
+
+    @MainActor
+    static func cachedParse(_ markdown: String) -> [MarkdownBlock] {
+        if let hit = parseCache[markdown] {
+            return hit
+        }
+        let parsed = parse(markdown)
+        parseCache[markdown] = parsed
+        parseCacheOrder.append(markdown)
+        if parseCacheOrder.count > 16 {
+            let oldest = parseCacheOrder.removeFirst()
+            parseCache.removeValue(forKey: oldest)
+        }
+        return parsed
+    }
+
     static func parse(_ markdown: String) -> [MarkdownBlock] {
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .full,
@@ -130,9 +150,9 @@ enum MarkdownBlocks {
 /// Rendered Markdown release notes (headings, nested lists, inline bold/code/links).
 struct MarkdownNotesView: View {
     let markdown: String
+    @LocalState private var blocks: [MarkdownBlock] = []
 
     var body: some View {
-        let blocks = MarkdownBlocks.parse(markdown)
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
                 blockView(block, isFirst: index == 0)
@@ -141,6 +161,9 @@ struct MarkdownNotesView: View {
         .tint(Palette.accent)
         .textSelection(.enabled)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .onChange(of: markdown, initial: true) { _, newValue in
+            blocks = MarkdownBlocks.cachedParse(newValue)
+        }
     }
 
     @ViewBuilder

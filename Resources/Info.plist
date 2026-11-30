@@ -26,6 +26,8 @@
     <string>15.0</string>
     <key>LSUIElement</key>
     <true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Antigravity Usage Monitor uses Terminal automation to start interactive agy CLI sign-in and automatically close the login window once authentication succeeds.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>

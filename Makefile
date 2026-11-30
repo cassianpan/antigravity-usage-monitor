@@ -12,11 +12,9 @@ build:
 	swift build
 
 app:
-	chmod +x Scripts/build-app.sh
 	./Scripts/build-app.sh
 
 dmg: app
-	chmod +x Scripts/build-dmg.sh
 	./Scripts/build-dmg.sh
 
 run: app

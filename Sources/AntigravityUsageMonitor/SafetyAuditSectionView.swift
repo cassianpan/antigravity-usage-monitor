@@ -9,6 +9,9 @@ struct SafetyAuditSectionView: View {
     @Bindable var preferences: AppPreferences
     @Bindable var tipCenter: TipCenter
 
+    @LocalState private var isCollapsedOverride: Bool = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
         let l10n = preferences.l10n
         let zh = l10n.zh
@@ -16,7 +19,7 @@ struct SafetyAuditSectionView: View {
         let audit = activeAuditSummary(for: tab)
         let visible = activeVisibleSummary(for: tab)
         let isSimpleDensity = preferences.safetyAuditSectionDensity == .simple
-        let isCollapsed = preferences.safetyAuditCollapsed || isSimpleDensity
+        let isCollapsed = isCollapsedOverride || isSimpleDensity
         let sevColor = severityColor(audit: audit, visibleCostUSD: visible.estimatedCostUSD)
 
         VStack(alignment: .leading, spacing: 8) {
@@ -76,9 +79,9 @@ struct SafetyAuditSectionView: View {
             Button {
                 if isSimpleDensity {
                     preferences.safetyAuditSectionDensity = .detailed
-                    preferences.safetyAuditCollapsed = false
+                    isCollapsedOverride = false
                 } else {
-                    preferences.safetyAuditCollapsed.toggle()
+                    isCollapsedOverride.toggle()
                 }
             } label: {
                 HStack(spacing: 5) {
@@ -93,6 +96,8 @@ struct SafetyAuditSectionView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(l10n.safetyAudit)
+            .accessibilityValue(isCollapsed ? (zh ? "已收起" : "Collapsed") : (zh ? "已展开" : "Expanded"))
 
             Spacer(minLength: 4)
 
@@ -180,8 +185,12 @@ struct SafetyAuditSectionView: View {
                 let selected = preferences.selectedSafetyAuditTab == item
                 Button {
                     guard preferences.selectedSafetyAuditTab != item else { return }
-                    withAnimation(.easeOut(duration: 0.16)) {
+                    if reduceMotion {
                         preferences.selectedSafetyAuditTab = item
+                    } else {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            preferences.selectedSafetyAuditTab = item
+                        }
                     }
                 } label: {
                     Text(item.label(zh: zh))
@@ -196,6 +205,7 @@ struct SafetyAuditSectionView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? [.isSelected] : [])
             }
         }
         .padding(1.5)
@@ -212,7 +222,7 @@ struct SafetyAuditSectionView: View {
         zh: Bool
     ) -> some View {
         let share = audit.overheadShare(visibleCostUSD: visible.estimatedCostUSD)
-        let sharePctInt = Int((share * 100.0).rounded())
+        let sharePctInt = safePercentageInt(share)
         let multValue = audit.burnMultiplier(visibleCostUSD: visible.estimatedCostUSD) ?? 1.0
         let multText = formatMultiplier(audit: audit, visibleCostUSD: visible.estimatedCostUSD)
         let costText = "+\(preferences.formatMoney(audit.estimatedCostUSD))"
@@ -220,7 +230,7 @@ struct SafetyAuditSectionView: View {
 
         let leftFoot: String = {
             if audit.stage3Calls > 0 {
-                let fpInt = Int((audit.stage3FalsePositiveRate * 100.0).rounded())
+                let fpInt = safePercentageInt(audit.stage3FalsePositiveRate)
                 let avgStr = compactChars(audit.stage3AverageChars)
                 return zh
                     ? "S3 \(audit.stage3Calls)次 · 误报 \(fpInt)% · 均 \(avgStr)"
@@ -240,30 +250,38 @@ struct SafetyAuditSectionView: View {
                     .font(.system(size: 12.5, weight: .regular))
                     .foregroundStyle(Palette.text)
 
-                Text(zh ? "\(costText) · 占 \(sharePctInt)%" : "\(costText) · \(sharePctInt)%")
-                    .font(.system(size: 11, design: .monospaced))
-                    .monospacedDigit()
-                    .contentTransition(.numericText(value: convertedCost))
-                    .foregroundStyle(Palette.tertiary)
-                    .lineLimit(1)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
+                Button {
+                    if reduceMotion {
+                        preferences.cycleCurrency()
+                    } else {
                         withAnimation(.easeOut(duration: 0.22)) {
                             preferences.cycleCurrency()
                         }
-                        store.onMenuBarUpdate?()
                     }
+                    store.onMenuBarUpdate?()
+                } label: {
+                    Text(zh ? "\(costText) · 占 \(sharePctInt)%" : "\(costText) · \(sharePctInt)%")
+                        .font(.system(size: 11, design: .monospaced))
+                        .monospacedDigit()
+                        .contentTransition(.numericText(value: convertedCost))
+                        .foregroundStyle(Palette.tertiary)
+                        .lineLimit(1)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(zh ? "额外消耗 \(costText)，占比 \(sharePctInt)%" : "Extra burn \(costText), \(sharePctInt)%")
+                .accessibilityHint(zh ? "点击切换货币单位" : "Activate to switch display currency")
 
                 Spacer(minLength: 4)
 
                 Text(multText)
                     .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
                     .monospacedDigit()
-                    .contentTransition(.numericText(value: multValue))
+                    .contentTransition(.numericText(value: multValue.isFinite ? multValue : 1.0))
                     .foregroundStyle(sevColor)
             }
 
-            dualShareBar(hiddenFraction: share, hiddenColor: sevColor)
+            dualShareBar(hiddenFraction: share, hiddenColor: sevColor, zh: zh, sharePctInt: sharePctInt)
 
             HStack(spacing: 6) {
                 Text(leftFoot)
@@ -304,10 +322,10 @@ struct SafetyAuditSectionView: View {
         }
     }
 
-    private func dualShareBar(hiddenFraction: Double, hiddenColor: Color) -> some View {
-        GeometryReader { geo in
+    private func dualShareBar(hiddenFraction: Double, hiddenColor: Color, zh: Bool, sharePctInt: Int) -> some View {
+        let clampedHidden = hiddenFraction.isFinite ? max(0, min(1, hiddenFraction)) : 0
+        return GeometryReader { geo in
             let w = geo.size.width
-            let clampedHidden = max(0, min(1, hiddenFraction))
             let gap: CGFloat = (clampedHidden > 0.01 && clampedHidden < 0.99) ? 1.5 : 0
             let usable = max(0, w - gap)
             let hiddenW = clampedHidden > 0 ? max(4, usable * clampedHidden) : 0
@@ -341,6 +359,9 @@ struct SafetyAuditSectionView: View {
             }
         }
         .frame(height: 4)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(zh ? "后台审查消耗占比" : "Safety audit overhead share")
+        .accessibilityValue("\(sharePctInt)%")
     }
 
     // MARK: - Detail Hover Tip
@@ -366,7 +387,7 @@ struct SafetyAuditSectionView: View {
         var rows: [Tip.Row] = [
             Tip.Row(
                 zh ? "额外 API 等效费用" : "Extra API-equiv. cost",
-                audit.hasCloudOverhead ? "\(costStr) (\(multText))" : "$0.00 (1.00×)",
+                audit.hasCloudOverhead ? "\(costStr) (\(multText))" : "\(preferences.formatMoney(0)) (1.00×)",
                 color: audit.hasCloudOverhead ? severityColor(audit: audit, visibleCostUSD: visible.estimatedCostUSD) : Palette.safeGreen
             ),
         ]
@@ -375,7 +396,7 @@ struct SafetyAuditSectionView: View {
             rows.append(Tip.Row(zh ? "估算多消耗配额" : "Est. quota drain", quotaEst))
         }
 
-        let fpPct = audit.stage3Calls > 0 ? "\(Int((audit.stage3FalsePositiveRate * 100.0).rounded()))%" : "--"
+        let fpPct = audit.stage3Calls > 0 ? "\(safePercentageInt(audit.stage3FalsePositiveRate))%" : "--"
         rows.append(Tip.Row(
             zh ? "S3 深度复审" : "Stage 3 deep audit",
             zh ? "\(audit.stage3Calls) 次 · 误报 \(fpPct)" : "\(audit.stage3Calls) · \(fpPct) FP",
@@ -399,7 +420,7 @@ struct SafetyAuditSectionView: View {
 
         let hiddenTokStr = "~\(UsageFormatter.compactTokens(audit.estimatedInputTokens))"
         let ratioSuffix: String = {
-            guard let r = audit.uncachedInputRatio(visibleUncachedInputTokens: visible.uncachedInputTokens), r >= 0.05 else {
+            guard let r = audit.uncachedInputRatio(visibleUncachedInputTokens: visible.uncachedInputTokens), r.isFinite, r >= 0.05 else {
                 return ""
             }
             return zh
@@ -438,7 +459,7 @@ struct SafetyAuditSectionView: View {
 
         let note = zh
             ? "只读解析本地 Antigravity 日志，按 ~3.8 字/token 估算；独立展示，不计入主统计。点击金额切换货币。"
-            : "Parsed read-only from local Antigravity logs (~3.8 chars/token). Shown separately from primary usage."
+            : "Parsed read-only from local Antigravity logs (~3.8 chars/token). Shown separately from primary usage. Click the amount to switch currency."
 
         return Tip(
             title: zh ? "后台审查明细（\(windowTitle)）" : "Safety audit details (\(windowTitle))",
@@ -479,7 +500,7 @@ struct SafetyAuditSectionView: View {
 
     private func formatMultiplier(audit: SafetyAuditWindowSummary, visibleCostUSD: Double) -> String {
         guard audit.hasCloudOverhead else { return "1.00×" }
-        if let mult = audit.burnMultiplier(visibleCostUSD: visibleCostUSD) {
+        if let mult = audit.burnMultiplier(visibleCostUSD: visibleCostUSD), mult.isFinite {
             if mult >= 10 {
                 return String(format: "%.1f×", mult)
             }
@@ -489,7 +510,7 @@ struct SafetyAuditSectionView: View {
     }
 
     private func estimatedQuotaDrainText(tab: SafetyAuditWindowTab, share: Double, zh: Bool) -> String? {
-        guard share > 0.005 else { return nil }
+        guard share.isFinite, share > 0.005 else { return nil }
         switch tab {
         case .fiveHour:
             guard let b = store.officialReport.primaryFiveHour, !b.isResetElapsed, b.usedFraction > 0 else { return nil }
@@ -531,8 +552,15 @@ struct SafetyAuditSectionView: View {
         return "\(count)"
     }
 
+    private func safePercentageInt(_ fraction: Double) -> Int {
+        guard fraction.isFinite else { return 0 }
+        let clamped = max(0, min(1, fraction))
+        return Int((clamped * 100.0).rounded())
+    }
+
     private func formatBlockedDuration(_ seconds: Double) -> String {
-        let total = max(0, Int(seconds.rounded()))
+        guard seconds.isFinite else { return "0s" }
+        let total = max(0, Int(min(seconds.rounded(), Double(Int.max / 2))))
         if total < 60 {
             return "\(total)s"
         }
