@@ -7,6 +7,14 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-01
+
+### 新增
+
+- **跨平台 Antigravity 插件与 MCP App（`plugin/`，支持 macOS / Windows / Linux）**：新增基于 TypeScript / Node.js 单文件打包的零运行时依赖插件（`dist/server.mjs` + 自包含单文件 `dist/app.html`），在 Antigravity 内同时提供**左侧栏全屏双栏看板（`global`）**、**右侧辅助面板（`aux_pane`）**与**对话内联卡片 + `usage-monitor` Skill**（支持 `open_usage_dashboard`、`get_usage_summary`、`get_session_usage`、`get_quota_and_audit`）。界面采用延续 macOS 面板的极简分隔流风格并自动跟随宿主明暗主题，支持单会话估算开销排行与实时搜索、周期花费与 14 天趋势、模型拆解，并在检测到本地数据时自动展示官方 `statusLine` 配额安全线、后台审查损耗与运行中 Agent（100% 纯本地只读，绝不改写 `settings.json`、绝不回传对话正文）。
+- **macOS 客户端离线一键安装与第三方客户端对接规范**：将零依赖插件包内置于 `.app/Contents/Resources/AntigravityPlugin/`，在「**设置 › 通用 › Antigravity 插件**」新增状态检测、`node` 环境提示与离线一键安装 / 更新 / 卸载（防符号链接 + 同目录原子替换写入 `~/.gemini/config/plugins/antigravity-usage-monitor/`，安装即热加载）；GitHub Release 同步产出独立 `AntigravityUsageMonitor-Plugin-<version>.zip` 与校验和，并在 `plugin/README.md` 提供社区 Windows 客户端一键安装对接规范。
+- **共享模型价目表与双端一致性门禁**：新增 `shared/pricing-catalog.json` 作为唯一价目源，CI 自动逐条核验 Swift `PricingCatalog` 与插件 TS 引擎的费率、日期生效节点与长上下文阶梯价完全一致。
+
 ## [0.1.14] - 2026-11-30
 
 ### 安全与稳定性

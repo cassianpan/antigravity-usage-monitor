@@ -86,9 +86,19 @@ Built with pure Swift 6 + SwiftUI + AppKit for macOS 15+ (Apple Silicon). Zero t
 
 ## Install
 
-> **Using Windows?** This project is macOS-only (native Swift 6). For a Windows version, check out [**cc-usage-monitor**](https://github.com/imhu/cc-usage-monitor) by [@imhu](https://github.com/imhu) — a separate project providing Antigravity and Claude usage monitoring for Windows.
+> **Using Windows or Linux?** Install the cross-platform **Antigravity Plugin (MCP App)** below to open the full usage dashboard and chat tools directly inside Antigravity. If you want a standalone native Windows system-tray utility, check out [**cc-usage-monitor**](https://github.com/imhu/cc-usage-monitor) by [@imhu](https://github.com/imhu).
 
-### Option 1: Homebrew Cask (Recommended — No Gatekeeper Prompt)
+### Antigravity Plugin — MCP App (macOS / Windows / Linux)
+
+Run the usage dashboard right inside Antigravity (left sidebar full-page view, right auxiliary pane `+` menu, and inline chat cards) using the exact same read-only local data contract (requires **Node.js 20+**):
+
+- **macOS (One-Click):** Launch **Antigravity Usage Monitor**, open **Settings › General › Antigravity Plugin**, and click **Install** — Antigravity hot-loads the plugin automatically with no restart.
+- **Windows / Linux / Manual:** Download `AntigravityUsageMonitor-Plugin-<version>.zip` from [GitHub Releases](https://github.com/cassianpan/antigravity-usage-monitor/releases/latest) and extract its contents into:
+  - macOS / Linux: `~/.gemini/config/plugins/antigravity-usage-monitor/`
+  - Windows: `%USERPROFILE%\.gemini\config\plugins\antigravity-usage-monitor\`
+- **Third-Party Client Integration:** See [`plugin/README.md`](plugin/README.md) for the standardized directory layout, `plugin.json` version check, and SHA-256 verification spec.
+
+### Option 1: Homebrew Cask (macOS Menu Bar App — Recommended)
 
 ```bash
 brew tap cassianpan/antigravity-usage-monitor https://github.com/cassianpan/antigravity-usage-monitor

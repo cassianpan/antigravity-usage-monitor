@@ -86,9 +86,19 @@
 
 ## 安装方式
 
-> **Windows 用户？** 本项目为 macOS 原生版本（Swift 6）。如果你在寻找 Windows 版本，请前往另一位开发者 [@imhu](https://github.com/imhu) 维护的独立项目 [**cc-usage-monitor**](https://github.com/imhu/cc-usage-monitor)（支持 Windows 下的 Antigravity 与 Claude 用量监控）。
+> **Windows / Linux 用户？** 可直接安装下方的跨平台 **Antigravity 插件（MCP App）**，在 Antigravity 内部使用侧边栏面板、全屏看板与对话查询功能。如果你需要独立的 Windows 原生系统托盘客户端，可前往 [@imhu](https://github.com/imhu) 维护的独立项目 [**cc-usage-monitor**](https://github.com/imhu/cc-usage-monitor)。
 
-### 方式一：Homebrew Cask（推荐，装完直接打开免弹窗）
+### Antigravity 插件 · MCP App（macOS / Windows / Linux）
+
+无需脱离 IDE，直接在 Antigravity 左侧栏全屏页、右侧辅助面板 `+` 菜单和对话内联卡片中查看配额、周期花费、缓存命中率、单会话估算开销与后台审查损耗（需本机具备 **Node.js 20+**）：
+
+- **macOS（客户端离线一键安装）**：打开菜单栏客户端「**设置 › 通用 › Antigravity 插件**」，点击「**安装插件**」即可秒装，Antigravity 自动热加载无需重启。
+- **Windows / Linux / 手动安装**：前往 [GitHub Releases](https://github.com/cassianpan/antigravity-usage-monitor/releases/latest) 下载 `AntigravityUsageMonitor-Plugin-<version>.zip`，解压至：
+  - macOS / Linux：`~/.gemini/config/plugins/antigravity-usage-monitor/`
+  - Windows：`%USERPROFILE%\.gemini\config\plugins\antigravity-usage-monitor\`
+- **第三方客户端集成规范**：标准目录结构、`plugin.json` 版本检测与 `SHA256SUMS.txt` 校验约定详见 [`plugin/README.md`](plugin/README.md)。
+
+### 方式一：Homebrew Cask（macOS 菜单栏客户端 · 推荐，免弹窗）
 
 ```bash
 brew tap cassianpan/antigravity-usage-monitor https://github.com/cassianpan/antigravity-usage-monitor

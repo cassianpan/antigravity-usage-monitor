@@ -178,7 +178,7 @@ public struct UpdateChecker: Sendable {
 
         let assets = release.assets ?? []
         let zipAsset = assets.first(where: { $0.name.lowercased().hasSuffix(".zip") && $0.name.lowercased().contains("macos") })
-            ?? assets.first(where: { $0.name.lowercased().hasSuffix(".zip") })
+            ?? assets.first(where: { $0.name.lowercased().hasSuffix(".zip") && !$0.name.lowercased().contains("plugin") })
         let checksumAsset = assets.first(where: { $0.name == "SHA256SUMS.txt" })
             ?? zipAsset.flatMap { z in assets.first(where: { $0.name == z.name + ".sha256" }) }
 

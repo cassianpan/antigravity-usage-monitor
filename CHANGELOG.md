@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-01
+
+### Added
+
+- **Cross-platform Antigravity Plugin & MCP App (`plugin/`)**: Ships a self-contained TypeScript / Node.js MCP App plugin for **macOS, Windows, and Linux** (`dist/server.mjs` + single-file CSP-clean `dist/app.html` with zero runtime `node_modules`). Registers three native surfaces inside Antigravity — a **left-sidebar full-page dashboard (`global`)**, a **right side-pane card (`aux_pane`)**, and **inline conversation widgets + `usage-monitor` skill** (`open_usage_dashboard`, `get_usage_summary`, `get_session_usage`, `get_quota_and_audit`). Automatically adapts to Antigravity light/dark host theme variables, surfaces per-session estimated API-equivalent spend with search/filtering, and gracefully displays official `statusLine` quotas, safety-audit overhead, and running agents whenever available locally (100% read-only; never modifies `settings.json` or transmits conversation text).
+- **One-click offline plugin installer in macOS Settings & standardized client spec**: Embeds the compiled plugin bundle inside `Antigravity Usage Monitor.app/Contents/Resources/AntigravityPlugin/` and adds an **Antigravity Plugin** control in **Settings › General** for one-click symlink-safe atomic install, update, and uninstall to `~/.gemini/config/plugins/antigravity-usage-monitor/` (with `node` runtime detection). Publishes standalone `AntigravityUsageMonitor-Plugin-<version>.zip` + SHA-256 checksums on GitHub Releases alongside integration docs in `plugin/README.md` for community Windows clients.
+- **Single-source pricing catalog with cross-runtime parity guard**: Introduces `shared/pricing-catalog.json` verified in CI against both Swift `PricingCatalog` and the TypeScript plugin engine so model rates, date-effective cutoffs, and long-context tiers stay strictly identical.
+
 ## [0.1.14] - 2026-11-30
 
 ### Security & Stability
