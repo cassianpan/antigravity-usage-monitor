@@ -667,3 +667,60 @@ test('collapsible sections hide body and render compact inline summaries when co
   assert.doesNotMatch(wideCollapsed, /class="model-list"/);
   assert.doesNotMatch(wideCollapsed, /class="session-table"/);
 });
+
+test('aligns macOS app palette levels, PlanTagView capsules, +30deg brand mark, dual share bar, and token dots', () => {
+  const base = makePayload();
+  const b0 = base.officialQuota.buckets[0]!;
+  const b1 = base.officialQuota.buckets[1]!;
+  const ultraPayload = makePayload({
+    officialQuota: {
+      ...base.officialQuota,
+      planTier: 'Google AI Ultra',
+      buckets: [
+        { ...b0, bucketId: 'gemini-5h', usedFraction: 0.2, usedPercentageInt: 20, isOverPace: false, safeLineFraction: 0.3, safeLinePercentageInt: 30 },
+        { ...b1, bucketId: 'gemini-weekly', usedFraction: 0.45, usedPercentageInt: 45, isOverPace: false, safeLineFraction: 0.5, safeLinePercentageInt: 50 },
+        { ...b1, bucketId: 'claude-5h', usedFraction: 0.62, usedPercentageInt: 62, isOverPace: false, safeLineFraction: 0.7, safeLinePercentageInt: 70 },
+        { ...b1, bucketId: 'gpt-5h', usedFraction: 0.8, usedPercentageInt: 80, isOverPace: false, safeLineFraction: 0.85, safeLinePercentageInt: 85 },
+        { ...b0, bucketId: 'other-5h', usedFraction: 0.5, usedPercentageInt: 50, isOverPace: true, safeLineFraction: 0.35, safeLinePercentageInt: 35 },
+      ],
+    },
+  });
+
+  const html = renderDashboard(ultraPayload, { ...createInitialUIState(420), isLoading: false });
+  // +30° rotated gradient 4-point star BrandMarkView
+  assert.match(html, /transform="rotate\(30 12 12\)"/);
+  assert.match(html, /#7AB8FF/);
+  assert.match(html, /#4F8CFF/);
+  assert.match(html, /#7361FA/);
+  // PlanTagView capsules
+  assert.match(html, /class="plan-tag plan-ultra">Ultra<\/span>/);
+  assert.match(
+    renderDashboard(
+      makePayload({ officialQuota: { ...base.officialQuota, planTier: 'Max' } }),
+      { ...createInitialUIState(420), isLoading: false },
+    ),
+    /class="plan-tag plan-max">Max<\/span>/,
+  );
+  assert.match(
+    renderDashboard(base, { ...createInitialUIState(420), isLoading: false }),
+    /class="plan-tag plan-pro">Pro<\/span>/,
+  );
+  // 5-step quota level classes + ThinBar crimson exceed gradient
+  assert.match(html, /lvl-safe/);
+  assert.match(html, /lvl-lime/);
+  assert.match(html, /lvl-warn/);
+  assert.match(html, /lvl-orange/);
+  assert.match(html, /lvl-crit/);
+  assert.match(html, /linear-gradient\(to right,var\(--aum-lime\)/);
+  // Safety audit dualShareBar + 429 escalation alert row
+  assert.match(html, /class="dual-bar-track"/);
+  assert.match(html, /class="dual-bar-visible"/);
+  assert.match(html, /class="dual-bar-hidden bar-lvl-crit"/);
+  assert.match(html, /触发 3 次 429 强制升级 S3/);
+  // Spend hero 14-day mini bars (today highlighted) + 3-dot token breakdown + cache hit bar
+  assert.match(html, /class="mini-bar today"/);
+  assert.match(html, /class="token-dot input"/);
+  assert.match(html, /class="token-dot output"/);
+  assert.match(html, /class="token-dot cache"/);
+  assert.match(html, /class="cache-bar-fill"/);
+});
