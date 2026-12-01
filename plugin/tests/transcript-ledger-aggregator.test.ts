@@ -1,0 +1,258 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { aggregateUsage } from '../src/core/aggregator.ts';
+import { ensurePrivateDir, savePrivateFileAtomic } from '../src/core/fsSafe.ts';
+import { UsageLedger } from '../src/core/ledger.ts';
+import { resolvePaths } from '../src/core/paths.ts';
+import { TranscriptIndex } from '../src/core/transcript.ts';
+
+function makeTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+test('resolvePaths resolves darwin, win32, and linux candidates accurately', () => {
+  const mac = resolvePaths({ platform: 'darwin', homeDir: '/Users/alice', env: {} });
+  assert.equal(mac.brainDir, '/Users/alice/.gemini/antigravity/brain');
+  assert.equal(mac.snapshotPath, '/Users/alice/.gemini/antigravity-cli/usage-monitor-snapshot.json');
+  assert.ok(mac.desktopDbCandidates[0].includes('Library/Application Support/Antigravity/conversation_summaries.db'));
+  assert.ok(mac.legacyMacLedgerPath?.includes('AntigravityUsageMonitor/usage-monitor-ledger-v1.json'));
+
+  const win = resolvePaths({
+    platform: 'win32',
+    homeDir: 'C:\\Users\\alice',
+    env: { APPDATA: 'C:\\Users\\alice\\AppData\\Roaming', LOCALAPPDATA: 'C:\\Users\\alice\\AppData\\Local' },
+  });
+  assert.ok(win.brainDir.includes('.gemini'));
+  assert.ok(win.desktopDbCandidates[0].includes('Antigravity'));
+  assert.equal(win.legacyMacLedgerPath, null);
+
+  const linux = resolvePaths({
+    platform: 'linux',
+    homeDir: '/home/alice',
+    env: { XDG_CONFIG_HOME: '/home/alice/.config' },
+  });
+  assert.ok(linux.desktopDbCandidates[0].includes('.config/Antigravity/conversation_summaries.db'));
+  assert.equal(linux.legacyMacLedgerPath, null);
+});
+
+test('TranscriptIndex parses incrementally, backfills leading unknown model, refuses symlinks, and strips prompts', () => {
+  const root = makeTempDir('aum-transcript-');
+  try {
+    const brainDir = path.join(root, 'brain');
+    const dataDir = path.join(root, 'data');
+    const convA = path.join(brainDir, 'conv-alpha-1234', '.system_generated', 'logs');
+    fs.mkdirSync(convA, { recursive: true });
+    const transcriptA = path.join(convA, 'transcript.jsonl');
+
+    // Line 1 has unknown model + prompt secret; line 2 has real model; line 3 is incomplete (no newline)
+    const line1 = JSON.stringify({
+      created_at: '2026-11-30T10:00:00Z',
+      model: 'unknown',
+      input_tokens: 1000,
+      cache_read_tokens: 500,
+      output_tokens: 200,
+      prompt: 'TOP_SECRET_PROMPT_DO_NOT_STORE',
+    });
+    const line2 = JSON.stringify({
+      created_at: '2026-11-30T10:05:00Z',
+      model: 'gemini-4-neon-high',
+      input_tokens: 2000,
+      cache_read_tokens: 8000,
+      output_tokens: 500,
+      text: 'ANOTHER_SECRET_REPLY',
+    });
+    fs.writeFileSync(transcriptA, `${line1}\n${line2}\n{"created_at":"2026-11-30T10:10:00Z","input_tokens":`, 'utf8');
+
+    // Symlink conversation transcript must be ignored
+    const convSym = path.join(brainDir, 'conv-symlink', '.system_generated', 'logs');
+    fs.mkdirSync(convSym, { recursive: true });
+    fs.symlinkSync(transcriptA, path.join(convSym, 'transcript.jsonl'));
+
+    const ledgerPath = path.join(dataDir, 'usage-monitor-ledger-v1.json');
+    const ledger = new UsageLedger(ledgerPath);
+    const index = new TranscriptIndex(brainDir, ledger);
+
+    const r1 = index.refresh({ now: new Date('2026-11-30T10:15:00Z') });
+    assert.equal(r1.conversationCount, 1);
+    assert.equal(r1.records.length, 2);
+    // Leading unknown was backfilled to gemini-4-neon-high
+    assert.equal(r1.records[0].model, 'gemini-4-neon-high');
+    assert.equal(r1.records[1].model, 'gemini-4-neon-high');
+
+    // Verify persisted ledger contains NO prompt/reply text and has 0o600 permissions on POSIX
+    const persistedRaw = fs.readFileSync(ledgerPath, 'utf8');
+    assert.equal(persistedRaw.includes('TOP_SECRET_PROMPT'), false);
+    assert.equal(persistedRaw.includes('ANOTHER_SECRET_REPLY'), false);
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(ledgerPath).mode & 0o777, 0o600);
+      assert.equal(fs.statSync(dataDir).mode & 0o777, 0o700);
+    }
+
+    // Complete line 3 and append newline -> incremental pick up
+    fs.appendFileSync(
+      transcriptA,
+      `500,"cache_read_tokens":500,"output_tokens":100,"model":"gemini-4-neon-high"}\n`,
+      'utf8',
+    );
+    const r2 = index.refresh({ now: new Date('2026-11-30T10:20:00Z') });
+    assert.equal(r2.records.length, 3);
+    assert.equal(r2.records[2].inputTokens, 500);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('UsageLedger merges macOS legacy ledger strictly read-only and backs up corrupt plugin ledger', () => {
+  const root = makeTempDir('aum-ledger-');
+  try {
+    const legacyDir = path.join(root, 'legacy');
+    const pluginDir = path.join(root, 'plugin-data');
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.mkdirSync(pluginDir, { recursive: true });
+
+    const legacyPath = path.join(legacyDir, 'usage-monitor-ledger-v1.json');
+    const legacyPayload = JSON.stringify({
+      version: 1,
+      updatedAt: '2026-11-29T00:00:00Z',
+      conversations: {
+        'archived-conv-1': [
+          { t: 1764374400, m: 'gemini-4-neon-high', i: 50000, c: 150000, o: 5000 },
+        ],
+      },
+    });
+    fs.writeFileSync(legacyPath, legacyPayload, 'utf8');
+    const legacyBeforeStat = fs.statSync(legacyPath);
+
+    // Put corrupt JSON in plugin ledger to test .corrupt-<ts>.bak backup
+    const pluginLedgerPath = path.join(pluginDir, 'usage-monitor-ledger-v1.json');
+    fs.writeFileSync(pluginLedgerPath, '{not-valid-json', 'utf8');
+
+    const ledger = new UsageLedger(pluginLedgerPath, legacyPath);
+    const res = ledger.mergeAndPersist(
+      {
+        'live-conv-2': [
+          {
+            timestampMs: Date.parse('2026-11-30T08:00:00Z'),
+            model: 'claude-sonnet-4-5',
+            inputTokens: 10000,
+            cacheReadTokens: 40000,
+            outputTokens: 2000,
+            conversationId: 'live-conv-2',
+          },
+        ],
+      },
+      { now: new Date('2026-11-30T09:00:00Z'), forceFlush: true },
+    );
+
+    assert.equal(res.conversationCount, 2);
+    assert.equal(res.records.length, 2);
+
+    // Corrupt backup created in pluginDir
+    const pluginFiles = fs.readdirSync(pluginDir);
+    assert.ok(pluginFiles.some((f) => f.includes('.corrupt-') && f.endsWith('.bak')));
+
+    // Legacy file was NEVER modified
+    assert.equal(fs.readFileSync(legacyPath, 'utf8'), legacyPayload);
+    assert.equal(fs.statSync(legacyPath).mtimeMs, legacyBeforeStat.mtimeMs);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('aggregateUsage computes 5h/today/week/month/all, 14-day trend, models, and sessions', () => {
+  const now = new Date('2026-11-30T15:00:00Z');
+  const records = [
+    {
+      timestampMs: Date.parse('2026-11-30T14:00:00Z'),
+      model: 'gemini-4-neon-high',
+      inputTokens: 100_000,
+      cacheReadTokens: 900_000,
+      outputTokens: 20_000,
+      conversationId: 'conv-recent-aaaa',
+    },
+    {
+      timestampMs: Date.parse('2026-11-28T10:00:00Z'),
+      model: 'claude-sonnet-4-5',
+      inputTokens: 50_000,
+      cacheReadTokens: 50_000,
+      outputTokens: 10_000,
+      conversationId: 'conv-older-bbbb',
+    },
+    {
+      timestampMs: Date.parse('2026-11-01T10:00:00Z'),
+      model: 'experimental-mystery-9b',
+      inputTokens: 10_000,
+      cacheReadTokens: 0,
+      outputTokens: 2_000,
+      conversationId: 'conv-oldest-cccc',
+    },
+  ];
+
+  const agg = aggregateUsage({
+    records,
+    now,
+    billingDay: 15,
+    conversationsById: new Map([
+      [
+        'conv-recent-aaaa',
+        {
+          conversationId: 'conv-recent-aaaa',
+          title: 'Build MCP Plugin',
+          isRunning: true,
+          subagentCount: 2,
+          lastModifiedMs: Date.parse('2026-11-30T14:00:00Z'),
+        },
+      ],
+    ]),
+  });
+
+  assert.equal(agg.periods['5h'].requestCount, 1);
+  assert.equal(agg.periods.today.requestCount, 1);
+  assert.equal(agg.periods.week.requestCount, 2);
+  assert.equal(agg.periods.month.requestCount, 2); // billingDay 15 -> Nov 15..Dec 14
+  assert.equal(agg.periods.all.requestCount, 3);
+  assert.equal(agg.periods.all.hasUnpricedModels, true);
+  assert.deepEqual(agg.periods.all.unpricedModels, ['experimental-mystery-9b']);
+
+  assert.equal(agg.dailyTrend.length, 14);
+  assert.equal(agg.sessions.length, 3);
+  assert.equal(agg.activeSession?.conversationId, 'conv-recent-aaaa');
+  assert.equal(agg.activeSession?.title, 'Build MCP Plugin');
+  assert.equal(agg.activeSession?.isRunning, true);
+  assert.equal(agg.activeSession?.subagentCount, 2);
+  assert.equal(agg.sessions[1].title, 'conv-old'); // fallback to shortId when not in DB
+  assert.ok(agg.modelsByPeriod.week.length === 2);
+});
+
+test('ensurePrivateDir and savePrivateFileAtomic reject dangling symlinks in target and parent chain', () => {
+  const root = makeTempDir('aum-dangling-');
+  try {
+    const missingTarget = path.join(root, 'does-not-exist');
+    const danglingDir = path.join(root, 'dangling-dir');
+    fs.symlinkSync(missingTarget, danglingDir);
+
+    // Direct dangling symlink directory
+    assert.equal(ensurePrivateDir(danglingDir), false);
+    assert.equal(fs.existsSync(missingTarget), false);
+
+    // Child directory under a dangling symlink parent
+    assert.equal(ensurePrivateDir(path.join(danglingDir, 'nested')), false);
+    assert.equal(fs.existsSync(missingTarget), false);
+
+    // Atomic file write inside a dangling symlink directory
+    assert.equal(savePrivateFileAtomic(path.join(danglingDir, 'prefs.json'), '{}'), false);
+
+    // Atomic file write targeting a dangling symlink file
+    const realDir = path.join(root, 'real-dir');
+    fs.mkdirSync(realDir);
+    const danglingFile = path.join(realDir, 'target.json');
+    fs.symlinkSync(path.join(root, 'never-create.json'), danglingFile);
+    assert.equal(savePrivateFileAtomic(danglingFile, '{"ok":true}'), false);
+    assert.equal(fs.existsSync(path.join(root, 'never-create.json')), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

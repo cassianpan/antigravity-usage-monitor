@@ -1,0 +1,235 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import {
+  createUsageMonitorServer,
+  DASHBOARD_RESOURCE_URI,
+  MCP_APP_MIME_TYPE,
+} from '../src/server.ts';
+import type { DashboardPayload } from '../src/shared/types.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const pluginRoot = path.resolve(__dirname, '..');
+
+const ALLOWED_PLUGIN_MANIFEST_KEYS = new Set([
+  'name',
+  'displayName',
+  'version',
+  'description',
+  'logo',
+  'homepage',
+  'repository',
+  'author',
+  'suggestedPrompts',
+  'disabled',
+]);
+
+test('plugin.json and mcp_config.json strictly follow Antigravity plugin schema', () => {
+  const manifest = JSON.parse(
+    fs.readFileSync(path.join(pluginRoot, 'plugin.json'), 'utf8'),
+  ) as Record<string, unknown>;
+
+  for (const key of Object.keys(manifest)) {
+    assert.ok(ALLOWED_PLUGIN_MANIFEST_KEYS.has(key), `Unexpected plugin.json top-level key: ${key}`);
+  }
+  assert.equal(manifest.name, 'antigravity-usage-monitor');
+  assert.equal(manifest.displayName, 'Antigravity Usage Monitor');
+  assert.equal(manifest.version, '0.2.0');
+  assert.equal(manifest.logo, 'assets/logo.svg');
+  assert.ok(Array.isArray(manifest.suggestedPrompts) && manifest.suggestedPrompts.length === 3);
+  assert.ok(fs.existsSync(path.join(pluginRoot, 'assets', 'logo.svg')));
+
+  const mcpConfig = JSON.parse(
+    fs.readFileSync(path.join(pluginRoot, 'mcp_config.json'), 'utf8'),
+  ) as { mcpServers: Record<string, { command: string; args: string[] }> };
+  assert.equal(mcpConfig.mcpServers.usage.command, 'node');
+  assert.deepEqual(mcpConfig.mcpServers.usage.args, [
+    '${PLUGIN_ROOT}/dist/server.mjs',
+    '--data-dir',
+    '${PLUGIN_DATA}',
+  ]);
+});
+
+test('MCP server exposes required tools, _meta entrypoints/visibility, resource, and full DashboardPayload', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aum-mcp-'));
+  try {
+    const brainDir = path.join(root, 'brain');
+    const dataDir = path.join(root, 'data');
+    const convLogs = path.join(brainDir, 'session-12345678', '.system_generated', 'logs');
+    fs.mkdirSync(convLogs, { recursive: true });
+    fs.writeFileSync(
+      path.join(convLogs, 'transcript.jsonl'),
+      JSON.stringify({
+        created_at: new Date().toISOString(),
+        model: 'gemini-4-neon-high',
+        input_tokens: 20_000,
+        cache_read_tokens: 80_000,
+        output_tokens: 5_000,
+      }) + '\n',
+      'utf8',
+    );
+
+    const olderConvLogs = path.join(brainDir, 'session-older999', '.system_generated', 'logs');
+    fs.mkdirSync(olderConvLogs, { recursive: true });
+    fs.writeFileSync(
+      path.join(olderConvLogs, 'transcript.jsonl'),
+      JSON.stringify({
+        created_at: new Date(Date.now() - 60_000).toISOString(),
+        model: 'claude-sonnet-4-5',
+        input_tokens: 5_000,
+        cache_read_tokens: 15_000,
+        output_tokens: 1_000,
+      }) + '\n',
+      'utf8',
+    );
+
+    const { server } = createUsageMonitorServer({
+      pathOptions: {
+        dataDir,
+        env: {
+          AUM_BRAIN_DIR: brainDir,
+          AUM_SNAPSHOT_PATH: path.join(root, 'no-snapshot.json'),
+          AUM_DESKTOP_DB_PATH: path.join(root, 'no-desktop.db'),
+          AUM_CLI_DB_PATH: path.join(root, 'no-cli.db'),
+          AUM_DESKTOP_LOG_PATH: path.join(root, 'no-desktop.log'),
+          AUM_CLI_LOG_DIR: path.join(root, 'no-cli-logs'),
+          AUM_LEGACY_MAC_DIR: path.join(root, 'no-legacy'),
+        },
+      },
+      serverDir: path.join(root, 'dist-empty'),
+    });
+
+    const client = new Client({ name: 'test-client', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    // 1. Resources
+    const resources = await client.listResources();
+    assert.equal(resources.resources.length, 1);
+    assert.equal(resources.resources[0].uri, DASHBOARD_RESOURCE_URI);
+    assert.equal(resources.resources[0].mimeType, MCP_APP_MIME_TYPE);
+
+    const readRes = await client.readResource({ uri: DASHBOARD_RESOURCE_URI });
+    assert.equal(readRes.contents.length, 1);
+    assert.equal(readRes.contents[0].mimeType, MCP_APP_MIME_TYPE);
+    assert.ok('text' in readRes.contents[0] && readRes.contents[0].text.includes('<!doctype html>'));
+
+    // 2. Tools & _meta
+    const toolList = await client.listTools();
+    const byName = new Map(toolList.tools.map((t) => [t.name, t]));
+    assert.equal(toolList.tools.length, 6);
+
+    const openDash = byName.get('open_usage_dashboard');
+    assert.ok(openDash);
+    assert.deepEqual(openDash._meta, {
+      ui: { resourceUri: DASHBOARD_RESOURCE_URI },
+      'com.google.antigravity/ui': {
+        entrypoints: [
+          { type: 'aux_pane', title: 'Usage Monitor' },
+          { type: 'global', title: 'Usage Monitor' },
+        ],
+      },
+    });
+
+    assert.deepEqual(byName.get('get_usage_summary')?._meta, {
+      ui: { resourceUri: DASHBOARD_RESOURCE_URI },
+    });
+    assert.deepEqual(byName.get('get_session_usage')?._meta, {
+      ui: { resourceUri: DASHBOARD_RESOURCE_URI },
+    });
+    assert.deepEqual(byName.get('get_quota_and_audit')?._meta, {
+      ui: { resourceUri: DASHBOARD_RESOURCE_URI },
+    });
+    assert.deepEqual(byName.get('app_refresh_data')?._meta, {
+      ui: { visibility: ['app'] },
+    });
+    assert.deepEqual(byName.get('app_set_preferences')?._meta, {
+      ui: { visibility: ['app'] },
+    });
+
+    // 3. Call open_usage_dashboard with {} (entrypoint invocation contract)
+    const dashCall = await client.callTool({ name: 'open_usage_dashboard', arguments: {} });
+    const payload = dashCall.structuredContent as unknown as DashboardPayload;
+    assert.equal(payload.schemaVersion, 1);
+    assert.equal(payload.pluginVersion, '0.2.0');
+    assert.equal(payload.viewMode, 'dashboard');
+    assert.equal(payload.periods.today.requestCount, 2);
+    assert.equal(payload.sessions.length, 2);
+    assert.equal(payload.activeSession?.conversationId, 'session-12345678');
+
+    // 4. Call inline tools
+    const summaryCall = await client.callTool({
+      name: 'get_usage_summary',
+      arguments: { period: 'week' },
+    });
+    assert.equal((summaryCall.structuredContent as unknown as DashboardPayload).viewMode, 'inline_summary');
+    assert.equal((summaryCall.structuredContent as unknown as DashboardPayload).selectedPeriod, 'week');
+
+    const sessionCall = await client.callTool({
+      name: 'get_session_usage',
+      arguments: { conversationId: 'session-older999' },
+    });
+    const sessionPayload = sessionCall.structuredContent as unknown as DashboardPayload;
+    assert.equal(sessionPayload.viewMode, 'inline_session');
+    assert.equal(sessionPayload.activeSession?.conversationId, 'session-older999');
+
+    const quotaCall = await client.callTool({
+      name: 'get_quota_and_audit',
+      arguments: { auditWindow: '5h' },
+    });
+    const quotaPayload = quotaCall.structuredContent as unknown as DashboardPayload;
+    assert.equal(quotaPayload.viewMode, 'inline_quota');
+    assert.equal(quotaPayload.safetyAudit.selectedWindow, '5h');
+
+    // 5. Call app_set_preferences and app_refresh_data preserving inline_session + conversationId
+    const prefCall = await client.callTool({
+      name: 'app_set_preferences',
+      arguments: {
+        language: 'en',
+        currency: 'CNY',
+        billingDay: 12,
+        cnyRate: 7.3,
+        viewMode: 'inline_session',
+        conversationId: 'session-older999',
+      },
+    });
+    const prefPayload = prefCall.structuredContent as unknown as DashboardPayload;
+    assert.deepEqual(prefPayload.preferences, {
+      language: 'en',
+      currency: 'CNY',
+      billingDay: 12,
+      cnyRate: 7.3,
+    });
+    assert.equal(prefPayload.viewMode, 'inline_session');
+    assert.equal(prefPayload.activeSession?.conversationId, 'session-older999');
+
+    const refreshCall = await client.callTool({
+      name: 'app_refresh_data',
+      arguments: {
+        forceRescan: true,
+        viewMode: 'inline_session',
+        conversationId: 'session-older999',
+      },
+    });
+    const refreshPayload = refreshCall.structuredContent as unknown as DashboardPayload;
+    assert.deepEqual(refreshPayload.preferences, {
+      language: 'en',
+      currency: 'CNY',
+      billingDay: 12,
+      cnyRate: 7.3,
+    });
+    assert.equal(refreshPayload.viewMode, 'inline_session');
+    assert.equal(refreshPayload.activeSession?.conversationId, 'session-older999');
+
+    await client.close();
+    await server.close();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

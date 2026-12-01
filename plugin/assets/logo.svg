@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="aum-star" x1="20" y1="16" x2="108" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5B8BFF" />
+      <stop offset="55%" stop-color="#3F6BFF" />
+      <stop offset="100%" stop-color="#2548D8" />
+    </linearGradient>
+    <linearGradient id="aum-core" x1="48" y1="48" x2="80" y2="80" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.96" />
+      <stop offset="100%" stop-color="#D7E5FF" stop-opacity="0.88" />
+    </linearGradient>
+  </defs>
+  <g transform="rotate(-12 64 64)">
+    <path
+      d="M64 14C67.4 40.5 72.5 52.8 114 64C72.5 75.2 67.4 87.5 64 114C60.6 87.5 55.5 75.2 14 64C55.5 52.8 60.6 40.5 64 14Z"
+      fill="url(#aum-star)"
+      stroke="#1D369E"
+      stroke-opacity="0.35"
+      stroke-width="2"
+      stroke-linejoin="round"
+    />
+    <path
+      d="M64 44C65.7 54.4 68.1 59.3 84 64C68.1 68.7 65.7 73.6 64 84C62.3 73.6 59.9 68.7 44 64C59.9 59.3 62.3 54.4 64 44Z"
+      fill="url(#aum-core)"
+    />
+  </g>
+</svg>

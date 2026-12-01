@@ -1,0 +1,495 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import {
+  CallToolRequestSchema,
+  ListResourcesRequestSchema,
+  ListToolsRequestSchema,
+  ReadResourceRequestSchema,
+  type Tool,
+} from '@modelcontextprotocol/sdk/types.js';
+import { z } from 'zod';
+import type { AuditWindowKey, PeriodKey, ViewMode } from './shared/types.ts';
+import {
+  formatQuotaAndAuditText,
+  formatSessionText,
+  formatSummaryText,
+  PLUGIN_VERSION,
+  UsageMonitorEngine,
+} from './core/engine.ts';
+import type { PathResolverOptions } from './core/paths.ts';
+
+export const DASHBOARD_RESOURCE_URI = 'ui://antigravity-usage-monitor/dashboard.html';
+export const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
+
+const PeriodEnum = z.enum(['5h', 'today', 'week', 'month', 'all']);
+const AuditWindowEnum = z.enum(['5h', 'today', 'week']);
+const ViewModeEnum = z.enum(['dashboard', 'inline_summary', 'inline_session', 'inline_quota']);
+const LanguageEnum = z.enum(['zh', 'en']);
+const CurrencyEnum = z.enum(['USD', 'CNY']);
+
+const OpenDashboardArgs = z.object({
+  period: PeriodEnum.optional(),
+  auditWindow: AuditWindowEnum.optional(),
+});
+
+const UsageSummaryArgs = z.object({
+  period: PeriodEnum.optional(),
+  forceRescan: z.boolean().optional(),
+});
+
+const SessionUsageArgs = z.object({
+  conversationId: z.string().max(200).optional(),
+  limit: z.number().int().min(1).max(100).optional(),
+});
+
+const QuotaAndAuditArgs = z.object({
+  auditWindow: AuditWindowEnum.optional(),
+});
+
+const RefreshDataArgs = z.object({
+  period: PeriodEnum.optional(),
+  auditWindow: AuditWindowEnum.optional(),
+  forceRescan: z.boolean().optional(),
+  viewMode: ViewModeEnum.optional(),
+  conversationId: z.string().max(200).optional(),
+});
+
+const SetPreferencesArgs = z.object({
+  language: LanguageEnum.optional(),
+  currency: CurrencyEnum.optional(),
+  billingDay: z.number().int().min(0).max(31).optional(),
+  cnyRate: z.number().finite().positive().max(1000).optional(),
+  period: PeriodEnum.optional(),
+  auditWindow: AuditWindowEnum.optional(),
+  viewMode: ViewModeEnum.optional(),
+  conversationId: z.string().max(200).optional(),
+});
+
+const FALLBACK_APP_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Antigravity Usage Monitor</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 16px;
+      font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+      background: var(--color-background-primary, #ffffff);
+      color: var(--color-text-primary, #1f1f1f);
+      font-size: 13px;
+      line-height: 1.5;
+    }
+    .muted { color: var(--color-text-secondary, #666666); }
+  </style>
+</head>
+<body>
+  <strong>Antigravity Usage Monitor</strong>
+  <p class="muted">UI bundle (dist/app.html) has not been built yet. Run <code>npm run build</code> inside <code>plugin/ui/</code>.</p>
+</body>
+</html>`;
+
+export function resolveAppHtmlPath(serverDir: string, env: NodeJS.ProcessEnv = process.env): string {
+  const override = env.AUM_PLUGIN_APP_HTML?.trim();
+  if (override) return override;
+  return path.join(serverDir, 'app.html');
+}
+
+export function loadAppHtml(serverDir: string, env: NodeJS.ProcessEnv = process.env): string {
+  const target = resolveAppHtmlPath(serverDir, env);
+  try {
+    const st = fs.lstatSync(target);
+    if (!st.isSymbolicLink() && st.isFile() && st.size > 0 && st.size <= 10 * 1024 * 1024) {
+      return fs.readFileSync(target, 'utf8');
+    }
+  } catch {
+    // Fall back to minimal self-contained HTML when app.html has not been built yet.
+  }
+  return FALLBACK_APP_HTML;
+}
+
+export function getToolDefinitions(): Tool[] {
+  return [
+    {
+      name: 'open_usage_dashboard',
+      title: 'Usage Monitor',
+      description:
+        'Open the interactive Antigravity Usage Monitor dashboard (read-only local quota pace lines, estimated API-equivalent spend, cache savings, per-session costs, and background safety audit overhead).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          period: {
+            type: 'string',
+            enum: ['5h', 'today', 'week', 'month', 'all'],
+            description: 'Initial spend period tab to display.',
+          },
+          auditWindow: {
+            type: 'string',
+            enum: ['5h', 'today', 'week'],
+            description: 'Initial background safety audit window.',
+          },
+        },
+        additionalProperties: false,
+      },
+      _meta: {
+        ui: {
+          resourceUri: DASHBOARD_RESOURCE_URI,
+        },
+        'com.google.antigravity/ui': {
+          entrypoints: [
+            { type: 'aux_pane', title: 'Usage Monitor' },
+            { type: 'global', title: 'Usage Monitor' },
+          ],
+        },
+      },
+    },
+    {
+      name: 'get_usage_summary',
+      title: 'Get Usage Summary',
+      description:
+        'Read-only summary of local Antigravity token usage, estimated API-equivalent spend, cache hit rate, model breakdown, and official quota status.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          period: {
+            type: 'string',
+            enum: ['5h', 'today', 'week', 'month', 'all'],
+            description: 'Time window to summarize (default: today).',
+          },
+          forceRescan: {
+            type: 'boolean',
+            description: 'Re-scan local transcript files from scratch.',
+          },
+        },
+        additionalProperties: false,
+      },
+      _meta: {
+        ui: {
+          resourceUri: DASHBOARD_RESOURCE_URI,
+        },
+      },
+    },
+    {
+      name: 'get_session_usage',
+      title: 'Get Session Usage',
+      description:
+        'Read-only breakdown of estimated API-equivalent cost, tokens, and cache hit rate for the current or specified Antigravity conversation session.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          conversationId: {
+            type: 'string',
+            description: 'Optional conversation ID, short ID prefix, or title keyword.',
+          },
+          limit: {
+            type: 'integer',
+            minimum: 1,
+            maximum: 100,
+            description: 'Maximum number of recent sessions to return (default: 20).',
+          },
+        },
+        additionalProperties: false,
+      },
+      _meta: {
+        ui: {
+          resourceUri: DASHBOARD_RESOURCE_URI,
+        },
+      },
+    },
+    {
+      name: 'get_quota_and_audit',
+      title: 'Get Quota & Safety Audit',
+      description:
+        'Read-only inspection of official 5h/weekly quota safe-pace lines (from local statusLine snapshot) and background 3-stage safety audit overhead.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          auditWindow: {
+            type: 'string',
+            enum: ['5h', 'today', 'week'],
+            description: 'Safety audit aggregation window (default: today).',
+          },
+        },
+        additionalProperties: false,
+      },
+      _meta: {
+        ui: {
+          resourceUri: DASHBOARD_RESOURCE_URI,
+        },
+      },
+    },
+    {
+      name: 'app_refresh_data',
+      title: 'Refresh Usage Data',
+      description: 'App-only tool to refresh local usage, quota, session, and safety audit data.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          period: { type: 'string', enum: ['5h', 'today', 'week', 'month', 'all'] },
+          auditWindow: { type: 'string', enum: ['5h', 'today', 'week'] },
+          forceRescan: { type: 'boolean' },
+          viewMode: {
+            type: 'string',
+            enum: ['dashboard', 'inline_summary', 'inline_session', 'inline_quota'],
+          },
+          conversationId: {
+            type: 'string',
+            description: 'Optional conversation ID to preserve focus in inline_session view.',
+          },
+        },
+        additionalProperties: false,
+      },
+      _meta: {
+        ui: {
+          visibility: ['app'],
+        },
+      },
+    },
+    {
+      name: 'app_set_preferences',
+      title: 'Set Preferences',
+      description:
+        'App-only tool to persist display preferences (language, currency, billingDay, cnyRate) in plugin data directory.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          language: { type: 'string', enum: ['zh', 'en'] },
+          currency: { type: 'string', enum: ['USD', 'CNY'] },
+          billingDay: { type: 'integer', minimum: 0, maximum: 31 },
+          cnyRate: { type: 'number', exclusiveMinimum: 0, maximum: 1000 },
+          period: { type: 'string', enum: ['5h', 'today', 'week', 'month', 'all'] },
+          auditWindow: { type: 'string', enum: ['5h', 'today', 'week'] },
+          viewMode: {
+            type: 'string',
+            enum: ['dashboard', 'inline_summary', 'inline_session', 'inline_quota'],
+          },
+          conversationId: {
+            type: 'string',
+            description: 'Optional conversation ID to preserve focus in inline_session view.',
+          },
+        },
+        additionalProperties: false,
+      },
+      _meta: {
+        ui: {
+          visibility: ['app'],
+        },
+      },
+    },
+  ];
+}
+
+export function createUsageMonitorServer(options?: {
+  engine?: UsageMonitorEngine;
+  pathOptions?: PathResolverOptions;
+  serverDir?: string;
+  env?: NodeJS.ProcessEnv;
+}): { server: Server; engine: UsageMonitorEngine } {
+  const engine = options?.engine ?? new UsageMonitorEngine(options?.pathOptions);
+  const serverDir = options?.serverDir ?? path.dirname(fileURLToPath(import.meta.url));
+  const env = options?.env ?? process.env;
+
+  const server = new Server(
+    {
+      name: 'antigravity-usage-monitor',
+      version: PLUGIN_VERSION,
+    },
+    {
+      capabilities: {
+        tools: {},
+        resources: {},
+      },
+    },
+  );
+
+  server.setRequestHandler(ListResourcesRequestSchema, async () => ({
+    resources: [
+      {
+        uri: DASHBOARD_RESOURCE_URI,
+        name: 'Antigravity Usage Monitor Dashboard',
+        description: 'Self-contained interactive MCP App dashboard for Antigravity Usage Monitor.',
+        mimeType: MCP_APP_MIME_TYPE,
+        _meta: {
+          ui: {
+            prefersBorder: false,
+          },
+        },
+      },
+    ],
+  }));
+
+  server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+    if (request.params.uri !== DASHBOARD_RESOURCE_URI) {
+      throw new Error(`Unknown resource URI: ${request.params.uri}`);
+    }
+    const html = loadAppHtml(serverDir, env);
+    return {
+      contents: [
+        {
+          uri: DASHBOARD_RESOURCE_URI,
+          mimeType: MCP_APP_MIME_TYPE,
+          text: html,
+          _meta: {
+            ui: {
+              prefersBorder: false,
+            },
+          },
+        },
+      ],
+    };
+  });
+
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({
+    tools: getToolDefinitions(),
+  }));
+
+  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    const toolName = request.params.name;
+    const rawArgs = request.params.arguments ?? {};
+
+    if (toolName === 'open_usage_dashboard') {
+      const args = OpenDashboardArgs.parse(rawArgs);
+      const payload = await engine.buildPayload({
+        viewMode: 'dashboard',
+        selectedPeriod: (args.period as PeriodKey | undefined) ?? 'today',
+        auditWindow: (args.auditWindow as AuditWindowKey | undefined) ?? 'today',
+      });
+      return {
+        content: [{ type: 'text', text: formatSummaryText(payload) }],
+        structuredContent: payload as unknown as Record<string, unknown>,
+      };
+    }
+
+    if (toolName === 'get_usage_summary') {
+      const args = UsageSummaryArgs.parse(rawArgs);
+      const payload = await engine.buildPayload({
+        viewMode: 'inline_summary',
+        selectedPeriod: (args.period as PeriodKey | undefined) ?? 'today',
+        forceRescan: args.forceRescan,
+      });
+      return {
+        content: [{ type: 'text', text: formatSummaryText(payload) }],
+        structuredContent: payload as unknown as Record<string, unknown>,
+      };
+    }
+
+    if (toolName === 'get_session_usage') {
+      const args = SessionUsageArgs.parse(rawArgs);
+      const payload = await engine.buildPayload({
+        viewMode: 'inline_session',
+        selectedPeriod: 'today',
+        conversationId: args.conversationId,
+        sessionLimit: args.limit ?? 20,
+      });
+      return {
+        content: [{ type: 'text', text: formatSessionText(payload) }],
+        structuredContent: payload as unknown as Record<string, unknown>,
+      };
+    }
+
+    if (toolName === 'get_quota_and_audit') {
+      const args = QuotaAndAuditArgs.parse(rawArgs);
+      const payload = await engine.buildPayload({
+        viewMode: 'inline_quota',
+        selectedPeriod: 'today',
+        auditWindow: (args.auditWindow as AuditWindowKey | undefined) ?? 'today',
+      });
+      return {
+        content: [{ type: 'text', text: formatQuotaAndAuditText(payload) }],
+        structuredContent: payload as unknown as Record<string, unknown>,
+      };
+    }
+
+    if (toolName === 'app_refresh_data') {
+      const args = RefreshDataArgs.parse(rawArgs);
+      const payload = await engine.buildPayload({
+        viewMode: (args.viewMode as ViewMode | undefined) ?? 'dashboard',
+        selectedPeriod: (args.period as PeriodKey | undefined) ?? 'today',
+        auditWindow: (args.auditWindow as AuditWindowKey | undefined) ?? 'today',
+        forceRescan: args.forceRescan,
+        conversationId: args.conversationId,
+      });
+      return {
+        content: [{ type: 'text', text: formatSummaryText(payload) }],
+        structuredContent: payload as unknown as Record<string, unknown>,
+      };
+    }
+
+    if (toolName === 'app_set_preferences') {
+      const args = SetPreferencesArgs.parse(rawArgs);
+      engine.updatePreferences({
+        language: args.language,
+        currency: args.currency,
+        billingDay: args.billingDay,
+        cnyRate: args.cnyRate,
+      });
+      const payload = await engine.buildPayload({
+        viewMode: (args.viewMode as ViewMode | undefined) ?? 'dashboard',
+        selectedPeriod: (args.period as PeriodKey | undefined) ?? 'today',
+        auditWindow: (args.auditWindow as AuditWindowKey | undefined) ?? 'today',
+        conversationId: args.conversationId,
+      });
+      return {
+        content: [{ type: 'text', text: formatSummaryText(payload) }],
+        structuredContent: payload as unknown as Record<string, unknown>,
+      };
+    }
+
+    throw new Error(`Unknown tool: ${toolName}`);
+  });
+
+  return { server, engine };
+}
+
+export function parseDataDirArg(argv: string[]): string | undefined {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--data-dir' && i + 1 < argv.length) {
+      return argv[i + 1];
+    }
+    if (arg.startsWith('--data-dir=')) {
+      return arg.slice('--data-dir='.length);
+    }
+    if (arg.startsWith('--data_dir=')) {
+      return arg.slice('--data_dir='.length);
+    }
+  }
+  return undefined;
+}
+
+async function main(): Promise<void> {
+  const dataDir = parseDataDirArg(process.argv.slice(2));
+  const { server } = createUsageMonitorServer({
+    pathOptions: { dataDir },
+  });
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}
+
+const isEntrypoint = (() => {
+  try {
+    const entry = process.argv[1];
+    if (!entry) return false;
+    const selfPath = fileURLToPath(import.meta.url);
+    try {
+      return fs.realpathSync(entry) === fs.realpathSync(selfPath);
+    } catch {
+      return path.resolve(entry) === path.resolve(selfPath);
+    }
+  } catch {
+    return false;
+  }
+})();
+
+if (isEntrypoint) {
+  main().catch((err) => {
+    process.stderr.write(
+      `[antigravity-usage-monitor] fatal error: ${err instanceof Error ? err.stack ?? err.message : String(err)}\n`,
+    );
+    process.exit(1);
+  });
+}
