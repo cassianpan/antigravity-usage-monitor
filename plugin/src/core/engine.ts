@@ -96,8 +96,12 @@ export class UsageMonitorEngine {
   public async buildPayload(options: BuildDashboardOptions): Promise<DashboardPayload> {
     const now = options.now ?? new Date();
     const prefs = this.preferencesStore.load(now);
-    const selectedPeriod: PeriodKey = options.selectedPeriod ?? 'today';
-    const auditWindow: AuditWindowKey = options.auditWindow ?? 'today';
+    const macDefaults = this.preferencesStore.getMacAppDefaults();
+    const defaultPeriod: PeriodKey =
+      options.viewMode === 'dashboard' ? (macDefaults?.spendTab ?? 'month') : 'today';
+    const selectedPeriod: PeriodKey = options.selectedPeriod ?? defaultPeriod;
+    const auditWindow: AuditWindowKey =
+      options.auditWindow ?? macDefaults?.safetyAuditTab ?? 'today';
 
     const quotaCtx = this.quotaEvaluator.loadAndEvaluate(this.paths.snapshotPath, now);
     const scanResult = this.transcriptIndex.refresh({
@@ -110,7 +114,6 @@ export class UsageMonitorEngine {
       now,
     });
 
-    const macDefaults = this.preferencesStore.getMacAppDefaults();
     const savedFullWeekCostUSD =
       macDefaults?.savedFullWeekCostUSD ??
       readLegacyCalibrationPriorCostUSD(

@@ -1,6 +1,9 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type {
+  AuditWindowKey,
   CollapsibleSectionId,
   Currency,
   Language,
@@ -18,6 +21,9 @@ const VALID_COLLAPSIBLE_SECTIONS = new Set<CollapsibleSectionId>([
 
 const MAX_PLIST_BYTES = 4 * 1024 * 1024;
 const MAC_DEFAULTS_CACHE_CAP = 16;
+const MAC_APP_DOMAIN = 'com.cassian.antigravity-usage-monitor';
+const LIVE_DOMAIN_TTL_MS = 1500;
+const SYSTEM_LANG_TTL_MS = 60_000;
 
 export const DEFAULT_PREFERENCES: Preferences = {
   language: 'zh',
@@ -34,6 +40,8 @@ export interface PreferencesOverrides {
   cnyRate?: boolean;
 }
 
+export type MacSpendTab = 'month' | 'week' | 'today';
+
 export interface MacAppDefaults {
   billingDay: number | null;
   currency: Currency | null;
@@ -41,6 +49,8 @@ export interface MacAppDefaults {
   cnyRate: number | null;
   savedFullWeekCostUSD: number | null;
   savedFullWeekTokens: number | null;
+  spendTab?: MacSpendTab | null;
+  safetyAuditTab?: AuditWindowKey | null;
 }
 
 interface PreferencesFile {
@@ -71,16 +81,57 @@ export interface PreferencesStoreOptions {
 
 interface CachedMacDefaults {
   signature: string;
+  fetchedAtMs: number;
   value: MacAppDefaults | null;
 }
 
 const macDefaultsCache = new Map<string, CachedMacDefaults>();
+let cachedSystemLanguage: { value: Language; expiresAtMs: number } | null = null;
 
 export function clearMacAppDefaultsCache(): void {
   macDefaultsCache.clear();
+  cachedSystemLanguage = null;
 }
 
-export function parseMacAppDefaultsObject(raw: unknown): MacAppDefaults | null {
+export function resolveMacSystemLanguage(
+  options?: { platform?: NodeJS.Platform; defaultsBin?: string },
+): Language {
+  const platform = options?.platform ?? process.platform;
+  if (platform !== 'darwin') {
+    const envLang = (process.env.LC_ALL || process.env.LANG || '').toLowerCase();
+    return envLang.startsWith('en') ? 'en' : 'zh';
+  }
+  const nowMs = Date.now();
+  if (cachedSystemLanguage && nowMs < cachedSystemLanguage.expiresAtMs) {
+    return cachedSystemLanguage.value;
+  }
+
+  let resolved: Language = 'zh';
+  try {
+    const defaultsBin = options?.defaultsBin ?? '/usr/bin/defaults';
+    const out = execFileSync(defaultsBin, ['read', '-g', 'AppleLanguages'], {
+      encoding: 'utf8',
+      timeout: 1500,
+      maxBuffer: 64 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const match = out.match(/"?([A-Za-z]{2,3}(?:-[A-Za-z0-9]+)*)"?/);
+    if (match?.[1]) {
+      resolved = match[1].toLowerCase().startsWith('zh') ? 'zh' : 'en';
+    }
+  } catch {
+    const envLang = (process.env.LC_ALL || process.env.LANG || '').toLowerCase();
+    resolved = envLang.startsWith('en') && envLang !== 'en_us.utf-8' ? 'en' : 'zh';
+  }
+
+  cachedSystemLanguage = { value: resolved, expiresAtMs: nowMs + SYSTEM_LANG_TTL_MS };
+  return resolved;
+}
+
+export function parseMacAppDefaultsObject(
+  raw: unknown,
+  options?: { systemLanguage?: Language | null; applyClientFallbacks?: boolean },
+): MacAppDefaults | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
 
@@ -94,12 +145,18 @@ export function parseMacAppDefaultsObject(raw: unknown): MacAppDefaults | null {
   const rawCurrency = obj['general.displayCurrency'];
   if (rawCurrency === 'USD' || rawCurrency === 'CNY') {
     currency = rawCurrency;
+  } else if (options?.applyClientFallbacks) {
+    currency = 'USD';
   }
 
   let language: Language | null = null;
   const rawLang = obj['general.language'];
   if (rawLang === 'zh' || rawLang === 'en') {
     language = rawLang;
+  } else if (rawLang === 'system') {
+    language = options?.systemLanguage ?? null;
+  } else if (options?.applyClientFallbacks && options.systemLanguage) {
+    language = options.systemLanguage;
   }
 
   let cnyRate: number | null = null;
@@ -123,18 +180,34 @@ export function parseMacAppDefaultsObject(raw: unknown): MacAppDefaults | null {
     savedFullWeekTokens = Math.trunc(rawFullTokens);
   }
 
+  let spendTab: MacSpendTab | null = null;
+  const rawSpendTab = obj['panel.spendTab'];
+  if (rawSpendTab === 'month' || rawSpendTab === 'week' || rawSpendTab === 'today') {
+    spendTab = rawSpendTab;
+  }
+
+  let safetyAuditTab: AuditWindowKey | null = null;
+  const rawAuditTab = obj['panel.safetyAuditTab'];
+  if (rawAuditTab === 'fiveHour') {
+    safetyAuditTab = '5h';
+  } else if (rawAuditTab === 'today' || rawAuditTab === 'week') {
+    safetyAuditTab = rawAuditTab;
+  }
+
   if (
     billingDay === null &&
     currency === null &&
     language === null &&
     cnyRate === null &&
     savedFullWeekCostUSD === null &&
-    savedFullWeekTokens === null
+    savedFullWeekTokens === null &&
+    spendTab === null &&
+    safetyAuditTab === null
   ) {
     return null;
   }
 
-  return {
+  const out: MacAppDefaults = {
     billingDay,
     currency,
     language,
@@ -142,16 +215,24 @@ export function parseMacAppDefaultsObject(raw: unknown): MacAppDefaults | null {
     savedFullWeekCostUSD,
     savedFullWeekTokens,
   };
+  if (spendTab !== null) {
+    out.spendTab = spendTab;
+  }
+  if (safetyAuditTab !== null) {
+    out.safetyAuditTab = safetyAuditTab;
+  }
+  return out;
 }
 
 /**
- * Strictly read-only reader for the macOS menu-bar app's UserDefaults plist.
- * Rejects symlinks via `lstatSync` before invoking `/usr/bin/plutil -convert json -o -`,
- * caches by `(ino, size, mtimeMs)`, and silently degrades to `null` on any error.
+ * Strictly read-only reader for the macOS menu-bar app's UserDefaults.
+ * Rejects symlinks via `lstatSync` before invoking `/usr/bin/plutil`, reads live `cfprefsd`
+ * when pointing at the real client preferences file so UI switches sync immediately,
+ * and silently degrades to `null` on any error.
  */
 export function readMacAppDefaults(
   plistPath: string | null | undefined,
-  options?: { platform?: NodeJS.Platform; plutilPath?: string },
+  options?: { platform?: NodeJS.Platform; plutilPath?: string; defaultsBin?: string },
 ): MacAppDefaults | null {
   if (!plistPath) return null;
   const platform = options?.platform ?? process.platform;
@@ -170,31 +251,75 @@ export function readMacAppDefaults(
     return null;
   }
 
+  const realDefaultPlist = path.join(
+    os.homedir(),
+    'Library',
+    'Preferences',
+    `${MAC_APP_DOMAIN}.plist`,
+  );
+  const isLiveClientDomain = path.resolve(plistPath) === path.resolve(realDefaultPlist);
+  const nowMs = Date.now();
   const signature = `${st.ino}:${st.size}:${st.mtimeMs}`;
   const cached = macDefaultsCache.get(plistPath);
   if (cached && cached.signature === signature) {
-    return cached.value ? { ...cached.value } : null;
+    if (!isLiveClientDomain || nowMs - cached.fetchedAtMs < LIVE_DOMAIN_TTL_MS) {
+      return cached.value ? { ...cached.value } : null;
+    }
   }
 
+  const plutilBin = options?.plutilPath ?? '/usr/bin/plutil';
+  const defaultsBin = options?.defaultsBin ?? '/usr/bin/defaults';
+  const systemLanguage = isLiveClientDomain
+    ? resolveMacSystemLanguage({ platform, defaultsBin })
+    : null;
+
   let parsedValue: MacAppDefaults | null = null;
-  try {
-    const plutilBin = options?.plutilPath ?? '/usr/bin/plutil';
-    const jsonText = execFileSync(plutilBin, ['-convert', 'json', '-o', '-', plistPath], {
-      encoding: 'utf8',
-      timeout: 3000,
-      maxBuffer: MAX_PLIST_BYTES,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    const raw: unknown = JSON.parse(jsonText);
-    parsedValue = parseMacAppDefaultsObject(raw);
-  } catch {
-    parsedValue = null;
+  if (isLiveClientDomain) {
+    try {
+      const xmlBuf = execFileSync(defaultsBin, ['export', MAC_APP_DOMAIN, '-'], {
+        timeout: 2000,
+        maxBuffer: MAX_PLIST_BYTES,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      const jsonText = execFileSync(plutilBin, ['-convert', 'json', '-o', '-', '-'], {
+        input: xmlBuf,
+        encoding: 'utf8',
+        timeout: 2000,
+        maxBuffer: MAX_PLIST_BYTES,
+        stdio: ['pipe', 'pipe', 'ignore'],
+      });
+      const raw: unknown = JSON.parse(jsonText);
+      parsedValue = parseMacAppDefaultsObject(raw, {
+        systemLanguage,
+        applyClientFallbacks: true,
+      });
+    } catch {
+      parsedValue = null;
+    }
+  }
+
+  if (parsedValue === null) {
+    try {
+      const jsonText = execFileSync(plutilBin, ['-convert', 'json', '-o', '-', plistPath], {
+        encoding: 'utf8',
+        timeout: 3000,
+        maxBuffer: MAX_PLIST_BYTES,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      const raw: unknown = JSON.parse(jsonText);
+      parsedValue = parseMacAppDefaultsObject(raw, {
+        systemLanguage,
+        applyClientFallbacks: isLiveClientDomain,
+      });
+    } catch {
+      parsedValue = null;
+    }
   }
 
   if (macDefaultsCache.size >= MAC_DEFAULTS_CACHE_CAP) {
     macDefaultsCache.clear();
   }
-  macDefaultsCache.set(plistPath, { signature, value: parsedValue });
+  macDefaultsCache.set(plistPath, { signature, fetchedAtMs: nowMs, value: parsedValue });
   return parsedValue ? { ...parsedValue } : null;
 }
 
@@ -377,14 +502,11 @@ export class PreferencesStore {
     const base = this.stored ?? { ...DEFAULT_PREFERENCES, collapsedSections: [] };
     const mac = this.getMacAppDefaults();
 
-    const language: Language =
-      !this.overrides.language && mac?.language ? mac.language : base.language;
-    const currency: Currency =
-      !this.overrides.currency && mac?.currency ? mac.currency : base.currency;
+    // Language, display currency, and live FX rate unify directly from the macOS client when present.
+    const language: Language = mac?.language ? mac.language : base.language;
+    const currency: Currency = mac?.currency ? mac.currency : base.currency;
     const cnyRate: number =
-      !this.overrides.cnyRate && mac?.cnyRate !== null && mac?.cnyRate !== undefined
-        ? mac.cnyRate
-        : base.cnyRate;
+      mac?.cnyRate !== null && mac?.cnyRate !== undefined ? mac.cnyRate : base.cnyRate;
     const followsMacBillingDay =
       !this.overrides.billingDay && mac !== null && mac.billingDay !== null;
     const billingDay: number = followsMacBillingDay ? (mac.billingDay as number) : base.billingDay;

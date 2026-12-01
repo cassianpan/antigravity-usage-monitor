@@ -68,21 +68,28 @@ ${entries.join('\n')}
 }
 
 test('parseMacAppDefaultsObject and readMacAppDefaults parse plist safely, refuse symlinks, and degrade silently', () => {
-  const parsed = parseMacAppDefaultsObject({
-    'subscription.billingDay': 23,
-    'general.displayCurrency': 'CNY',
-    'general.language': 'system',
-    fxPerUSD: { CNY: 6.6544123, USD: 1 },
-    'quota.savedFullWeekCostUSD': 1588.474709,
-    'quota.savedFullWeekTokens': 4465685775,
-  });
+  const parsed = parseMacAppDefaultsObject(
+    {
+      'subscription.billingDay': 23,
+      'general.displayCurrency': 'CNY',
+      'general.language': 'system',
+      'panel.spendTab': 'month',
+      'panel.safetyAuditTab': 'fiveHour',
+      fxPerUSD: { CNY: 6.6544123, USD: 1 },
+      'quota.savedFullWeekCostUSD': 1588.474709,
+      'quota.savedFullWeekTokens': 4465685775,
+    },
+    { systemLanguage: 'zh' },
+  );
   assert.deepEqual(parsed, {
     billingDay: 23,
     currency: 'CNY',
-    language: null,
+    language: 'zh',
     cnyRate: 6.6544,
     savedFullWeekCostUSD: 1588.474709,
     savedFullWeekTokens: 4465685775,
+    spendTab: 'month',
+    safetyAuditTab: '5h',
   });
 
   // Non-darwin always returns null
@@ -210,7 +217,7 @@ test('PreferencesStore inherits macOS defaults, tracks explicit overrides, suppo
     );
     const legacyStore = new PreferencesStore(legacyPath, {
       platform: 'darwin',
-      macDefaultsReader: () => ({ ...liveMac }),
+      macDefaultsReader: () => ({ ...liveMac, language: 'en' }),
     });
     const legacyLoaded = legacyStore.load();
     assert.equal(legacyLoaded.billingDay, 25);
@@ -218,6 +225,32 @@ test('PreferencesStore inherits macOS defaults, tracks explicit overrides, suppo
     assert.equal(legacyLoaded.macAppBillingDay, 18);
     assert.equal(legacyLoaded.cnyRate, 6.7123);
     assert.equal(legacyLoaded.currency, 'CNY');
+    assert.equal(legacyLoaded.language, 'en');
+
+    // Even if legacy/plugin previously saved explicit currency/language overrides, macOS client wins
+    const staleOverridePath = path.join(root, 'stale-override-prefs.json');
+    fs.writeFileSync(
+      staleOverridePath,
+      JSON.stringify({
+        version: 1,
+        updatedAt: '2026-12-01T06:30:14.910Z',
+        language: 'en',
+        currency: 'USD',
+        billingDay: 0,
+        cnyRate: 7.2,
+        collapsedSections: [],
+        overrides: { language: true, currency: true, cnyRate: true },
+      }),
+      'utf8',
+    );
+    const unifiedStore = new PreferencesStore(staleOverridePath, {
+      platform: 'darwin',
+      macDefaultsReader: () => ({ ...liveMac, language: 'zh', currency: 'CNY', cnyRate: 6.65 }),
+    });
+    const unified = unifiedStore.load();
+    assert.equal(unified.language, 'zh');
+    assert.equal(unified.currency, 'CNY');
+    assert.equal(unified.cnyRate, 6.65);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

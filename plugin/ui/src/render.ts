@@ -141,12 +141,12 @@ function isSectionCollapsed(state: UIState, id: CollapsibleSectionId): boolean {
   return state.collapsedSections.has(id);
 }
 
-const PERIOD_ORDER: PeriodKey[] = ['5h', 'today', 'week', 'month', 'all'];
+const PERIOD_ORDER: PeriodKey[] = ['month', 'week', 'today'];
 const AUDIT_WINDOW_ORDER: AuditWindowKey[] = ['5h', 'today', 'week'];
 
 export function createInitialUIState(viewportWidth = 400): UIState {
   return {
-    period: 'today',
+    period: 'month',
     auditWindow: 'today',
     sessionQuery: '',
     narrowSessionQuery: '',
@@ -197,16 +197,16 @@ export function renderErrorState(message: string, language: Language = 'zh'): st
   </div>`;
 }
 
-function periodShortLabel(key: PeriodKey, zh: boolean, billingDay: number): string {
+function periodShortLabel(key: PeriodKey, zh: boolean): string {
   switch (key) {
+    case 'month':
+      return zh ? '本月周期' : 'This month';
+    case 'week':
+      return zh ? '本周期' : 'This week';
+    case 'today':
+      return zh ? '每日' : 'Today';
     case '5h':
       return '5h';
-    case 'today':
-      return zh ? '今日' : 'Today';
-    case 'week':
-      return zh ? '本周' : 'Week';
-    case 'month':
-      return zh ? (billingDay > 0 ? '本月周期' : '本月') : billingDay > 0 ? 'Cycle' : 'Month';
     case 'all':
       return zh ? '全部' : 'All';
   }
@@ -844,11 +844,9 @@ function renderSafetyAuditSection(
     : `<div class="audit-hero">
       <div class="audit-left">
         <span>${escapeHtml(zh ? '额外消耗' : 'Extra burn')}</span>
-        <button type="button" class="audit-cost-btn mono" data-action="toggle-currency" title="${escapeHtml(
-          zh ? '点击切换货币单位' : 'Click to toggle currency',
-        )}"><strong>${escapeHtml(costStr)}</strong> · ${escapeHtml(
+        <span class="audit-cost-text mono"><strong>${escapeHtml(costStr)}</strong> · ${escapeHtml(
           zh ? `占 ${sharePctInt}%` : `${sharePctInt}%`,
-        )}</button>
+        )}</span>
       </div>
       <span class="${multClass} mono" style="font-size:13px;font-weight:660">${escapeHtml(
         formatMultiplier(win.burnMultiplier),
@@ -940,7 +938,7 @@ function renderMiniBars(
   )}">${barsHtml}</div>`;
 }
 
-/** Pure 3-column text Model Breakdown (matches SpendSectionView.swift, zero progress bars) */
+/** Pure 3-column text Model Breakdown (matches SpendSectionView.swift: Top 2 + Other when > 3) */
 function renderModelBreakdownList(
   models: ModelBreakdownPayload[],
   currency: Currency,
@@ -952,26 +950,59 @@ function renderModelBreakdownList(
   if (!models || models.length === 0) {
     return `<div class="empty-note">${escapeHtml(zh ? '当前周期暂无模型消耗记录' : 'No model usage in this period')}</div>`;
   }
-  const visible = showAll ? models : models.slice(0, 4);
-  return `<div class="model-list">${visible
-    .map((m) => {
-      const share = clamp01(m.share);
-      const costText = m.isUnpriced
-        ? zh
-          ? '未定价'
-          : 'Unpriced'
-        : formatMoney(m.costUSD, currency, cnyRate);
-      return `<div class="model-row">
-        <span class="model-name truncate" title="${escapeHtml(m.modelId)}">${escapeHtml(
-          m.displayName || m.modelId,
-        )}</span>
-        <span class="model-nums mono">
-          <span class="model-pct">${escapeHtml(formatPercent(share, 1))}</span>
-          <span class="model-cost">${escapeHtml(costText)}</span>
-        </span>
-      </div>`;
-    })
-    .join('')}</div>`;
+
+  const renderSingleModelRow = (m: ModelBreakdownPayload): string => {
+    const share = clamp01(m.share);
+    const costText = m.isUnpriced
+      ? zh
+        ? '未定价'
+        : 'Unpriced'
+      : formatMoney(m.costUSD, currency, cnyRate);
+    return `<div class="model-row">
+      <span class="model-name truncate" title="${escapeHtml(m.modelId)}">${escapeHtml(
+        m.displayName || m.modelId,
+      )}</span>
+      <span class="model-nums mono">
+        <span class="model-pct">${escapeHtml(formatPercent(share, 1))}</span>
+        <span class="model-cost">${escapeHtml(costText)}</span>
+      </span>
+    </div>`;
+  };
+
+  if (models.length <= 3 || showAll) {
+    return `<div class="model-list">${models.map(renderSingleModelRow).join('')}</div>`;
+  }
+
+  const topTwo = models.slice(0, 2);
+  const remainder = models.slice(2);
+  const topShareSum = topTwo.reduce((acc, m) => acc + clamp01(m.share), 0);
+  const otherShare = clamp01(Math.max(0, 1 - topShareSum));
+  const allUnpriced = remainder.every((m) => m.isUnpriced);
+  const otherCostUSD = remainder.reduce(
+    (acc, m) => acc + (m.isUnpriced ? 0 : Math.max(0, safeFinite(m.costUSD))),
+    0,
+  );
+  const otherCostText = allUnpriced
+    ? zh
+      ? '未定价'
+      : 'Unpriced'
+    : formatMoney(otherCostUSD, currency, cnyRate);
+  const otherTip = remainder
+    .map((m) => m.displayName || m.modelId)
+    .join(', ');
+  const otherLabel = zh ? '其他' : 'Other';
+
+  const otherRowHtml = `<button type="button" class="model-row model-row-other" data-action="toggle-all-models" title="${escapeHtml(
+    otherTip,
+  )}">
+    <span class="model-name truncate">${escapeHtml(otherLabel)}</span>
+    <span class="model-nums mono">
+      <span class="model-pct">${escapeHtml(formatPercent(otherShare, 1))}</span>
+      <span class="model-cost">${escapeHtml(otherCostText)}</span>
+    </span>
+  </button>`;
+
+  return `<div class="model-list">${topTwo.map(renderSingleModelRow).join('')}${otherRowHtml}</div>`;
 }
 
 function renderSpendSection(
@@ -983,18 +1014,18 @@ function renderSpendSection(
   const zh = lang === 'zh';
   const currency = payload.preferences.currency;
   const cnyRate = payload.preferences.cnyRate;
-  const billingDay = payload.preferences.billingDay;
-  const period = getPeriodSummary(payload, state.period);
+  const activeKey: PeriodKey = PERIOD_ORDER.includes(state.period) ? state.period : 'month';
+  const period = getPeriodSummary(payload, activeKey);
   const todaySummary = getPeriodSummary(payload, 'today');
-  const models = payload.modelsByPeriod[state.period] ?? [];
+  const models = payload.modelsByPeriod[activeKey] ?? [];
 
   const rangeText = zh ? period.periodRangeZh : period.periodRangeEn;
   const switcherHtml = `<div class="seg seg-full" role="tablist" aria-label="${escapeHtml(
     zh ? '统计周期' : 'Spend period',
   )}">${PERIOD_ORDER.map(
     (k) =>
-      `<button type="button" class="seg-btn${k === state.period ? ' active' : ''}" data-action="set-period" data-period="${k}" aria-pressed="${k === state.period}">${escapeHtml(
-        periodShortLabel(k, zh, billingDay),
+      `<button type="button" class="seg-btn${k === activeKey ? ' active' : ''}" data-action="set-period" data-period="${k}" aria-pressed="${k === activeKey}">${escapeHtml(
+        periodShortLabel(k, zh),
       )}</button>`,
   ).join('')}</div>`;
 
@@ -1003,24 +1034,22 @@ function renderSpendSection(
     Number.isFinite(period.projectedCostUSD) &&
     period.projectedCostUSD > 0;
   const projectedHtml = hasProjected
-    ? `<button type="button" class="hero-proj-btn mono" data-action="toggle-currency">${escapeHtml(
+    ? `<span class="hero-proj mono">${escapeHtml(
         zh
           ? `预计 ${formatMoneyCompact(period.projectedCostUSD as number, currency, cnyRate)}`
-          : `Est. ${formatMoneyCompact(period.projectedCostUSD as number, currency, cnyRate)}`,
-      )}</button>`
+          : `→ ${formatMoneyCompact(period.projectedCostUSD as number, currency, cnyRate)}`,
+      )}</span>`
     : '';
 
   const elapsedDays = Math.max(0, Math.round(safeFinite(period.elapsedDays)));
   const totalDays = Math.max(0, Math.round(safeFinite(period.totalDays)));
   let subLineText = '';
-  if (state.period === 'today') {
+  if (activeKey === 'today') {
     subLineText = zh ? '当天' : 'Today';
-  } else if (state.period === '5h') {
-    subLineText = zh ? '近 5 小时窗口' : 'Rolling 5-hour window';
   } else if (
     elapsedDays >= 1 &&
     totalDays >= elapsedDays &&
-    (state.period === 'week' || state.period === 'month')
+    (activeKey === 'week' || activeKey === 'month')
   ) {
     const dayStr = zh ? `第 ${elapsedDays} / ${totalDays} 天` : `Day ${elapsedDays} of ${totalDays}`;
     if (hasProjected) {
@@ -1048,7 +1077,7 @@ function renderSpendSection(
 
   const spendCollapsed = isSectionCollapsed(state, 'spend');
   const modelsCollapsed = isSectionCollapsed(state, 'models');
-  const periodLabel = periodShortLabel(state.period, zh, billingDay);
+  const periodLabel = periodShortLabel(activeKey, zh);
   const spendRightMetaHtml = spendCollapsed
     ? `<span class="collapsed-summary mono">
         <span class="subtle">${escapeHtml(periodLabel)}</span>
@@ -1060,15 +1089,9 @@ function renderSpendSection(
     : `<span class="section-meta mono">${escapeHtml(rangeText)}</span>`;
 
   const moreModelsBtn =
-    !modelsCollapsed && models.length > 4
+    !modelsCollapsed && models.length > 3 && state.showAllModels
       ? `<button type="button" class="inline-link" data-action="toggle-all-models">${escapeHtml(
-          state.showAllModels
-            ? zh
-              ? '收起'
-              : 'Less'
-            : zh
-              ? `全部 ${models.length}`
-              : `All ${models.length}`,
+          zh ? '收起' : 'Less',
         )}</button>`
       : `<span class="section-meta mono">${models.length}</span>`;
 
@@ -1107,11 +1130,9 @@ function renderSpendSection(
     <div class="spend-hero-row">
       <div class="hero-left">
         <div class="hero-amount-line">
-          <button type="button" class="hero-amount-btn mono" data-action="toggle-currency" title="${escapeHtml(
-            zh ? '点击切换货币单位' : 'Click to toggle currency',
-          )}">${escapeHtml(
+          <span class="hero-amount mono">${escapeHtml(
             formatMoney(period.estimatedCostUSD, currency, cnyRate),
-          )}</button>
+          )}</span>
           ${projectedHtml}
         </div>
         ${unpricedHtml || `<div class="hero-sub mono">${escapeHtml(subLineText)}</div>`}
@@ -1363,9 +1384,9 @@ function renderNarrowCurrentSessionSection(
       </button>
       ${pickerHtml}
       <div class="aux-sess-amount-row">
-        <button type="button" class="aux-amount mono" data-action="toggle-currency" title="${escapeHtml(
-          zh ? '点击切换货币单位' : 'Click to toggle currency',
-        )}">${escapeHtml(formatMoney(s.estimatedCostUSD, currency, cnyRate))}</button>
+        <span class="aux-amount mono">${escapeHtml(
+          formatMoney(s.estimatedCostUSD, currency, cnyRate),
+        )}</span>
         <div class="aux-amount-meta">
           <span class="aux-model-text truncate" title="${escapeHtml(s.primaryModel)}">${escapeHtml(
             s.displayModel || s.primaryModel,
@@ -1507,9 +1528,9 @@ export function renderWideFocusSession(
     </div>
     <div class="focus-numbers-row">
       <div class="focus-cost-cluster">
-        <button type="button" class="focus-amount mono" data-action="toggle-currency" title="${escapeHtml(
-          zh ? '点击切换货币单位' : 'Click to toggle currency',
-        )}">${escapeHtml(formatMoney(sel.estimatedCostUSD, currency, cnyRate))}</button>
+        <span class="focus-amount mono">${escapeHtml(
+          formatMoney(sel.estimatedCostUSD, currency, cnyRate),
+        )}</span>
         ${savingsHtml}
       </div>
       <div class="focus-kpis">
@@ -1755,7 +1776,6 @@ function renderWideSessionsSection(
 function renderTopBar(payload: DashboardPayload, state: UIState, isWide: boolean): string {
   const lang = payload.preferences.language;
   const zh = lang === 'zh';
-  const currency = payload.preferences.currency;
   const quota = payload.officialQuota;
   const agents = payload.runningAgents;
 
@@ -1804,12 +1824,6 @@ function renderTopBar(payload: DashboardPayload, state: UIState, isWide: boolean
       <span class="sync-age tabular${quota.hasSnapshot && quota.isStale ? ' stale' : ''}">${escapeHtml(
         syncedAge,
       )}</span>
-      <button type="button" class="tool-btn mono" data-action="toggle-currency" ${
-        state.isSavingPref ? 'disabled' : ''
-      } title="${escapeHtml(zh ? '切换币种' : 'Switch currency')}">${currency === 'USD' ? '$' : '¥'}</button>
-      <button type="button" class="tool-btn" data-action="toggle-language" ${
-        state.isSavingPref ? 'disabled' : ''
-      } title="${escapeHtml(zh ? '切换语言' : 'Switch language')}">${lang === 'zh' ? 'EN' : '中'}</button>
       <button type="button" class="tool-btn${state.isRefreshing ? ' spinning' : ''}" data-action="refresh" ${
         state.isRefreshing ? 'disabled' : ''
       } title="${escapeHtml(zh ? '立即刷新' : 'Refresh')}" aria-label="${escapeHtml(
@@ -2086,7 +2100,7 @@ export function renderDashboard(
   return `<div class="shell shell-narrow" data-view="dashboard-narrow">
     ${renderTopBar(payload, state, false)}
     ${errorHtml}
-    <main class="aux-stream">
+    <main class="aux-stream scroll-y">
       ${renderNarrowCurrentSessionSection(payload, state)}
       ${renderQuotaSection(payload, state)}
       ${renderSafetyAuditSection(payload, state)}

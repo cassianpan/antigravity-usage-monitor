@@ -146,7 +146,48 @@ function makePayload(overrides: Partial<DashboardPayload> = {}): DashboardPayloa
         },
       ],
       week: [],
-      month: [],
+      month: [
+        {
+          modelId: 'gemini-3-pro',
+          displayName: 'Gemini 3 Pro',
+          costUSD: 47.1,
+          share: 0.69,
+          totalTokens: 9_650_000,
+          cacheHitRate: 0.68,
+          requestCount: 25,
+          isUnpriced: false,
+        },
+        {
+          modelId: 'claude-sonnet-4-5',
+          displayName: 'Claude Sonnet 4.5',
+          costUSD: 14.3,
+          share: 0.21,
+          totalTokens: 3_330_000,
+          cacheHitRate: 0.52,
+          requestCount: 17,
+          isUnpriced: false,
+        },
+        {
+          modelId: 'gemini-3-flash',
+          displayName: 'Gemini 3 Flash',
+          costUSD: 4.1,
+          share: 0.06,
+          totalTokens: 1_020_000,
+          cacheHitRate: 0.72,
+          requestCount: 12,
+          isUnpriced: false,
+        },
+        {
+          modelId: 'gpt-oss-120b',
+          displayName: 'GPT-OSS 120B',
+          costUSD: 2.75,
+          share: 0.04,
+          totalTokens: 500_000,
+          cacheHitRate: 0.45,
+          requestCount: 6,
+          isUnpriced: false,
+        },
+      ],
       all: [],
     },
     dailyTrend: [
@@ -485,9 +526,19 @@ test('renders all three responsive states cleanly (inline, narrow side pane, wid
   assert.match(narrowHtml, /\$0\.55/);
   assert.match(narrowHtml, /\$0\.40/);
   assert.match(narrowHtml, /data-action="copy-session-id"/);
-  // Pure 3-column model breakdown without blue progress bars and with 1-decimal share
+  // Pure 3-column model breakdown without blue progress bars, Top 2 + 其他 when > 3 models
   assert.match(narrowHtml, /69\.0%/);
+  assert.match(narrowHtml, />其他<\/span>/);
+  assert.match(narrowHtml, /10\.0%/);
   assert.doesNotMatch(narrowHtml, /model-bar-fill/);
+  // Client-aligned 3 spend tabs (本月周期 / 本周期 / 每日), no 全部 tab and no currency/language toggle buttons
+  assert.match(narrowHtml, /data-period="month"[^>]*>本月周期<\/button>/);
+  assert.match(narrowHtml, /data-period="week"[^>]*>本周期<\/button>/);
+  assert.match(narrowHtml, /data-period="today"[^>]*>每日<\/button>/);
+  assert.doesNotMatch(narrowHtml, /data-period="all"/);
+  assert.doesNotMatch(narrowHtml, />全部/);
+  assert.doesNotMatch(narrowHtml, /data-action="toggle-currency"/);
+  assert.doesNotMatch(narrowHtml, /data-action="toggle-language"/);
   // Safety audit single-line muted reasons (no chip pills)
   assert.match(narrowHtml, /class="audit-reasons-line"/);
   assert.match(narrowHtml, /高频触发：shell_pipe \(11\) · network_fetch \(4\)/);
@@ -563,7 +614,11 @@ test('graceful degradation: hides safety audit when shouldDisplay=false and show
     },
   });
 
-  const html = renderDashboard(payload, { ...createInitialUIState(420), isLoading: false });
+  const html = renderDashboard(payload, {
+    ...createInitialUIState(420),
+    period: 'today',
+    isLoading: false,
+  });
   assert.doesNotMatch(html, /data-section="safety-audit"/);
   assert.match(html, /strictly read-only/i);
   assert.match(html, /data-action="copy-hint"/);

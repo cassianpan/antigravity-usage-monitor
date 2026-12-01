@@ -20,7 +20,6 @@ import {
 import type {
   AuditWindowKey,
   CollapsibleSectionId,
-  Currency,
   DashboardPayload,
   Language,
   PeriodKey,
@@ -91,14 +90,12 @@ function extractTextFromResult(result: { content?: unknown }): string {
   return '';
 }
 
-function isPeriodKey(v: unknown): v is PeriodKey {
-  return (
-    v === '5h' ||
-    v === 'today' ||
-    v === 'week' ||
-    v === 'month' ||
-    v === 'all'
-  );
+function isDashboardPeriodKey(v: unknown): v is 'month' | 'week' | 'today' {
+  return v === 'month' || v === 'week' || v === 'today';
+}
+
+function normalizeDashboardPeriod(v: unknown): PeriodKey {
+  return isDashboardPeriodKey(v) ? v : 'month';
 }
 
 function isAuditWindowKey(v: unknown): v is AuditWindowKey {
@@ -187,6 +184,7 @@ function mount(): void {
 
   function render(): void {
     // Preserve scroll positions and active search input focus across re-renders (e.g. 30s auto-refresh)
+    const auxScrollTop = root.querySelector<HTMLElement>('.aux-stream')?.scrollTop ?? 0;
     const railScrollTop = root.querySelector<HTMLElement>('.rail-scroll')?.scrollTop ?? 0;
     const tableScrollTop = root.querySelector<HTMLElement>('.table-scroll')?.scrollTop ?? 0;
     const activeEl = document.activeElement as HTMLInputElement | null;
@@ -213,6 +211,10 @@ function mount(): void {
       root.innerHTML = renderLoading(currentLanguage());
     }
 
+    const nextAux = root.querySelector<HTMLElement>('.aux-stream');
+    if (nextAux && auxScrollTop > 0) {
+      nextAux.scrollTop = auxScrollTop;
+    }
     const nextRail = root.querySelector<HTMLElement>('.rail-scroll');
     if (nextRail && railScrollTop > 0) {
       nextRail.scrollTop = railScrollTop;
@@ -246,9 +248,7 @@ function mount(): void {
     state.isLoading = false;
     state.errorMessage = null;
     if (!preserveLocalTabs) {
-      if (isPeriodKey(next.selectedPeriod)) {
-        state.period = next.selectedPeriod;
-      }
+      state.period = normalizeDashboardPeriod(next.selectedPeriod);
       if (isAuditWindowKey(next.safetyAudit.selectedWindow)) {
         state.auditWindow = next.safetyAudit.selectedWindow;
       }
@@ -387,8 +387,6 @@ function mount(): void {
   }
 
   async function savePreferences(patch: {
-    language?: Language;
-    currency?: Currency;
     billingDay?: number;
   }): Promise<void> {
     if (state.isSavingPref) {
@@ -420,7 +418,7 @@ function mount(): void {
     const args = params?.arguments;
     if (args && typeof args === 'object') {
       const rec = args as Record<string, unknown>;
-      if (isPeriodKey(rec.period)) {
+      if (isDashboardPeriodKey(rec.period)) {
         state.period = rec.period;
       }
       if (isAuditWindowKey(rec.auditWindow)) {
@@ -476,7 +474,7 @@ function mount(): void {
       }
       case 'set-period': {
         const nextPeriod = actionEl.dataset.period;
-        if (isPeriodKey(nextPeriod) && nextPeriod !== state.period) {
+        if (isDashboardPeriodKey(nextPeriod) && nextPeriod !== state.period) {
           state.period = nextPeriod;
           render();
         }
@@ -487,22 +485,6 @@ function mount(): void {
         if (isAuditWindowKey(nextWin) && nextWin !== state.auditWindow) {
           state.auditWindow = nextWin;
           render();
-        }
-        break;
-      }
-      case 'toggle-language': {
-        if (payload) {
-          const nextLang: Language =
-            payload.preferences.language === 'zh' ? 'en' : 'zh';
-          void savePreferences({ language: nextLang });
-        }
-        break;
-      }
-      case 'toggle-currency': {
-        if (payload) {
-          const nextCurrency: Currency =
-            payload.preferences.currency === 'USD' ? 'CNY' : 'USD';
-          void savePreferences({ currency: nextCurrency });
         }
         break;
       }

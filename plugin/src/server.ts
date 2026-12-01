@@ -21,21 +21,23 @@ import {
 } from './core/engine.ts';
 import type { PathResolverOptions } from './core/paths.ts';
 
-export const DASHBOARD_RESOURCE_URI = 'ui://antigravity-usage-monitor/dashboard-v3.html';
+export const DASHBOARD_RESOURCE_URI = 'ui://antigravity-usage-monitor/dashboard-v4.html';
 const LEGACY_DASHBOARD_RESOURCE_URIS = new Set([
+  'ui://antigravity-usage-monitor/dashboard-v3.html',
   'ui://antigravity-usage-monitor/dashboard-v2.html',
   'ui://antigravity-usage-monitor/dashboard.html',
 ]);
 export const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
 
-const PeriodEnum = z.enum(['5h', 'today', 'week', 'month', 'all']);
+const DashboardPeriodEnum = z.enum(['month', 'week', 'today']);
+const PeriodEnum = z.enum(['5h', 'today', 'week', 'month']);
 const AuditWindowEnum = z.enum(['5h', 'today', 'week']);
 const ViewModeEnum = z.enum(['dashboard', 'inline_summary', 'inline_session', 'inline_quota']);
 const LanguageEnum = z.enum(['zh', 'en']);
 const CurrencyEnum = z.enum(['USD', 'CNY']);
 
 const OpenDashboardArgs = z.object({
-  period: PeriodEnum.optional(),
+  period: DashboardPeriodEnum.optional(),
   auditWindow: AuditWindowEnum.optional(),
 });
 
@@ -129,7 +131,7 @@ export function getToolDefinitions(): Tool[] {
         properties: {
           period: {
             type: 'string',
-            enum: ['5h', 'today', 'week', 'month', 'all'],
+            enum: ['month', 'week', 'today'],
             description: 'Initial spend period tab to display.',
           },
           auditWindow: {
@@ -162,7 +164,7 @@ export function getToolDefinitions(): Tool[] {
         properties: {
           period: {
             type: 'string',
-            enum: ['5h', 'today', 'week', 'month', 'all'],
+            enum: ['5h', 'today', 'week', 'month'],
             description: 'Time window to summarize (default: today).',
           },
           forceRescan: {
@@ -234,7 +236,7 @@ export function getToolDefinitions(): Tool[] {
       inputSchema: {
         type: 'object',
         properties: {
-          period: { type: 'string', enum: ['5h', 'today', 'week', 'month', 'all'] },
+          period: { type: 'string', enum: ['5h', 'today', 'week', 'month'] },
           auditWindow: { type: 'string', enum: ['5h', 'today', 'week'] },
           forceRescan: { type: 'boolean' },
           viewMode: {
@@ -278,7 +280,7 @@ export function getToolDefinitions(): Tool[] {
               enum: ['quota', 'safety-audit', 'spend', 'models', 'sessions'],
             },
           },
-          period: { type: 'string', enum: ['5h', 'today', 'week', 'month', 'all'] },
+          period: { type: 'string', enum: ['5h', 'today', 'week', 'month'] },
           auditWindow: { type: 'string', enum: ['5h', 'today', 'week'] },
           viewMode: {
             type: 'string',
