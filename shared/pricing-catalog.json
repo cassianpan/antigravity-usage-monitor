@@ -47,6 +47,16 @@
       "price": { "inputPerMillion": 0.3, "cacheReadPerMillion": 0.03, "outputPerMillion": 2.5 }
     },
     {
+      "id": "model-tier-flash-lite",
+      "match": { "anyPrefix": ["model tier flash lite"] },
+      "price": { "inputPerMillion": 0.3, "cacheReadPerMillion": 0.03, "outputPerMillion": 2.5 }
+    },
+    {
+      "id": "model-tier-flash",
+      "match": { "exactOrSpacePrefix": "model tier flash" },
+      "price": { "inputPerMillion": 0.5, "cacheReadPerMillion": 0.05, "outputPerMillion": 3.0 }
+    },
+    {
       "id": "gemini-3.1-flash-lite",
       "match": { "anyPrefix": ["gemini 3.1 flash lite"] },
       "price": { "inputPerMillion": 0.25, "cacheReadPerMillion": 0.025, "outputPerMillion": 1.5 }
@@ -266,6 +276,8 @@
     { "model": "gemini-4-argon-trial", "at": "2026-12-01T00:00:00Z", "input": 4.0, "cacheRead": 0.2, "output": 20.0 },
     { "model": "gemini-3.6-flash", "at": "2026-12-31T23:59:59Z", "input": 0.75, "cacheRead": 0.075, "output": 3.75 },
     { "model": "gemini-3.8-flash", "at": "2027-01-01T00:00:00Z", "input": 1.5, "cacheRead": 0.15, "output": 7.5 },
+    { "model": "MODEL_TIER_FLASH_LITE", "at": "2026-12-01T00:00:00Z", "input": 0.3, "cacheRead": 0.03, "output": 2.5 },
+    { "model": "MODEL_TIER_FLASH", "at": "2026-12-01T00:00:00Z", "input": 0.5, "cacheRead": 0.05, "output": 3.0 },
     { "model": "gemini-2.5-pro", "at": "2026-11-30T00:00:00Z", "input": 1.25, "cacheRead": 0.125, "output": 10.0, "longContextThreshold": 200000, "longInput": 2.5, "longCacheRead": 0.25, "longOutput": 15.0 },
     { "model": "gemini-3-pro", "at": "2026-11-30T00:00:00Z", "input": 2.0, "cacheRead": 0.2, "output": 12.0, "longContextThreshold": 200000, "longInput": 4.0, "longCacheRead": 0.4, "longOutput": 18.0 },
     { "model": "claude-opus-5-5-high", "at": "2026-11-30T00:00:00Z", "input": 4.0, "cacheRead": 0.2, "output": 20.0 },

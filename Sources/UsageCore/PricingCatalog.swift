@@ -232,6 +232,12 @@ public struct PricingCatalog: Sendable {
         if key.hasPrefix("gemini 3.5 flash lite") {
             return ModelPrice(inputPerMillion: 0.30, cacheReadPerMillion: 0.03, outputPerMillion: 2.50)
         }
+        if key.hasPrefix("model tier flash lite") {
+            return ModelPrice(inputPerMillion: 0.30, cacheReadPerMillion: 0.03, outputPerMillion: 2.50)
+        }
+        if key == "model tier flash" || key.hasPrefix("model tier flash ") {
+            return ModelPrice(inputPerMillion: 0.50, cacheReadPerMillion: 0.05, outputPerMillion: 3.00)
+        }
         if key.hasPrefix("gemini 3.1 flash lite") {
             return ModelPrice(inputPerMillion: 0.25, cacheReadPerMillion: 0.025, outputPerMillion: 1.50)
         }

@@ -41,6 +41,12 @@ public struct SafetyAuditEvent: Codable, Sendable, Equatable {
     public let rateLimited: Bool
     /// Allowlisted short Stage 1 category tag (e.g. `unquoted_shell_operators`, `unsupported_tool: edit_file`).
     public let reasonTag: String?
+    /// Allowlisted failure classification for Stage 2 / Stage 3 (`429`, `4xx`, `5xx`, `timeout`, `unmarshal`, `canceled`, `other`).
+    public let fk: String?
+
+    public static let allowedFailureKinds: Set<String> = [
+        "429", "4xx", "5xx", "timeout", "unmarshal", "canceled", "other",
+    ]
 
     public init(
         t: Double,
@@ -53,7 +59,8 @@ public struct SafetyAuditEvent: Codable, Sendable, Equatable {
         model: String? = nil,
         fallback: Bool = false,
         rateLimited: Bool = false,
-        reasonTag: String? = nil
+        reasonTag: String? = nil,
+        fk: String? = nil
     ) {
         self.t = t.isFinite ? (t * 1_000_000.0).rounded() / 1_000_000.0 : 0
         self.s = s
@@ -66,25 +73,85 @@ public struct SafetyAuditEvent: Codable, Sendable, Equatable {
         self.fallback = fallback
         self.rateLimited = rateLimited
         self.reasonTag = reasonTag
+        if let fk, Self.allowedFailureKinds.contains(fk) {
+            self.fk = fk
+        } else {
+            self.fk = nil
+        }
     }
 
     public var timestamp: Date {
         Date(timeIntervalSince1970: t)
     }
 
-    /// Stable deduplication key across log re-reads / truncations (microsecond precision + Stage 1 reason tag).
-    var dedupeKey: String {
+    /// True when this Stage 2 / Stage 3 call ended in failure (non-nil `fk` or unrecovered 429 with zero response bytes).
+    public var isFailed: Bool {
+        effectiveFailureKind != nil
+    }
+
+    /// Resolved allowlisted failure kind (falling back to `"429"` for legacy events with `rateLimited == true && outChars == 0`).
+    public var effectiveFailureKind: String? {
+        if let fk, Self.allowedFailureKinds.contains(fk) {
+            return fk
+        }
+        return (rateLimited && outChars == 0) ? "429" : nil
+    }
+
+    /// True when this Stage 2 / Stage 3 call likely consumed API/quota capacity.
+    /// Calls rejected by HTTP 429 / 4xx / 5xx before any response bytes are received are unbilled.
+    public var isBilled: Bool {
+        guard s == .stage2 || s == .stage3 else { return false }
+        if outChars == 0, let kind = effectiveFailureKind,
+           kind == "429" || kind == "4xx" || kind == "5xx" {
+            return false
+        }
+        return true
+    }
+
+    var roundedEpochMicroseconds: Int64 {
         let safeT = t.isFinite ? t : 0
         let scaled = (safeT * 1_000_000.0).rounded()
-        let us: Int64
         if scaled >= Double(Int64.max) {
-            us = Int64.max
-        } else if scaled <= Double(Int64.min) {
-            us = Int64.min
-        } else {
-            us = Int64(scaled)
+            return Int64.max
         }
+        if scaled <= Double(Int64.min) {
+            return Int64.min
+        }
+        return Int64(scaled)
+    }
+
+    var roundedEpochMilliseconds: Int64 {
+        let safeT = t.isFinite ? t : 0
+        let scaled = (safeT * 1_000.0).rounded()
+        if scaled >= Double(Int64.max) {
+            return Int64.max
+        }
+        if scaled <= Double(Int64.min) {
+            return Int64.min
+        }
+        return Int64(scaled)
+    }
+
+    /// Legacy v1 events written before microsecond precision always have `us % 1000 == 0`.
+    var isLegacyMillisecondAligned: Bool {
+        roundedEpochMicroseconds % 1000 == 0
+    }
+
+    func legacyCoarseKey(millisecondBucket: Int64) -> String {
+        "\(src.rawValue)|\(s.rawValue)|\(millisecondBucket)|\(inChars)|\(outChars)|\(durMs)|\(trig ? 1 : 0)|\(fallback ? 1 : 0)|\(rateLimited ? 1 : 0)|\(reasonTag ?? "")"
+    }
+
+    /// Stable deduplication key across log re-reads / truncations (microsecond precision + Stage 1 reason tag).
+    var dedupeKey: String {
+        let us = roundedEpochMicroseconds
         return "\(src.rawValue)|\(s.rawValue)|\(us)|\(inChars)|\(outChars)|\(durMs)|\(trig ? 1 : 0)|\(fallback ? 1 : 0)|\(rateLimited ? 1 : 0)|\(reasonTag ?? "")"
+    }
+
+    /// Flag-independent identity key (same microsecond + core metrics) so parser flag refinements
+    /// (`fallback`, `rateLimited`, `fk`) update an existing microsecond event in-place rather than duplicating it.
+    var variantKey: String {
+        let us = roundedEpochMicroseconds
+        return "\(src.rawValue)|\(s.rawValue)|\(us)|\(inChars)|\(outChars)|\(durMs)|\(trig ? 1 : 0)|\(reasonTag ?? "")"
     }
 }
 
@@ -105,12 +172,15 @@ public struct SafetyAuditWindowSummary: Sendable, Equatable {
 
     public let stage2Calls: Int
     public let stage2Triggered: Int
+    public let stage2Failed: Int
+    public let stage2FailByKind: [String: Int]
     public let stage2InputChars: Int
     public let stage2OutputChars: Int
     public let stage2DurationSeconds: Double
 
     public let stage3Calls: Int
     public let stage3Triggered: Int
+    public let stage3Failed: Int
     public let stage3FalsePositives: Int
     public let stage3ParentFallbackCalls: Int
     public let stage3InputChars: Int
@@ -124,6 +194,7 @@ public struct SafetyAuditWindowSummary: Sendable, Equatable {
     public let estimatedStage3InputTokens: Int
     public let estimatedOutputTokens: Int
     public let estimatedCostUSD: Double
+    public let stage3EstimatedCostUSD: Double
 
     public let topStage1Reasons: [SafetyAuditReasonCount]
 
@@ -132,11 +203,14 @@ public struct SafetyAuditWindowSummary: Sendable, Equatable {
         stage1Triggered: Int = 0,
         stage2Calls: Int = 0,
         stage2Triggered: Int = 0,
+        stage2Failed: Int = 0,
+        stage2FailByKind: [String: Int] = [:],
         stage2InputChars: Int = 0,
         stage2OutputChars: Int = 0,
         stage2DurationSeconds: Double = 0,
         stage3Calls: Int = 0,
         stage3Triggered: Int = 0,
+        stage3Failed: Int = 0,
         stage3FalsePositives: Int = 0,
         stage3ParentFallbackCalls: Int = 0,
         stage3InputChars: Int = 0,
@@ -148,17 +222,21 @@ public struct SafetyAuditWindowSummary: Sendable, Equatable {
         estimatedStage3InputTokens: Int = 0,
         estimatedOutputTokens: Int = 0,
         estimatedCostUSD: Double = 0,
+        stage3EstimatedCostUSD: Double = 0,
         topStage1Reasons: [SafetyAuditReasonCount] = []
     ) {
         self.stage1Total = stage1Total
         self.stage1Triggered = stage1Triggered
         self.stage2Calls = stage2Calls
         self.stage2Triggered = stage2Triggered
+        self.stage2Failed = stage2Failed
+        self.stage2FailByKind = stage2FailByKind
         self.stage2InputChars = stage2InputChars
         self.stage2OutputChars = stage2OutputChars
         self.stage2DurationSeconds = stage2DurationSeconds
         self.stage3Calls = stage3Calls
         self.stage3Triggered = stage3Triggered
+        self.stage3Failed = stage3Failed
         self.stage3FalsePositives = stage3FalsePositives
         self.stage3ParentFallbackCalls = stage3ParentFallbackCalls
         self.stage3InputChars = stage3InputChars
@@ -170,6 +248,7 @@ public struct SafetyAuditWindowSummary: Sendable, Equatable {
         self.estimatedStage3InputTokens = estimatedStage3InputTokens
         self.estimatedOutputTokens = estimatedOutputTokens
         self.estimatedCostUSD = estimatedCostUSD
+        self.stage3EstimatedCostUSD = stage3EstimatedCostUSD
         self.topStage1Reasons = topStage1Reasons
     }
 
@@ -203,9 +282,19 @@ public struct SafetyAuditWindowSummary: Sendable, Equatable {
         return Double(stage2Triggered) / Double(stage2Calls)
     }
 
+    public var stage3CompletedCalls: Int {
+        max(0, stage3Calls - stage3Failed)
+    }
+
     public var stage3FalsePositiveRate: Double {
-        guard stage3Calls > 0 else { return 0 }
-        return Double(stage3FalsePositives) / Double(stage3Calls)
+        let completed = stage3CompletedCalls
+        guard completed > 0 else { return 0 }
+        return Double(stage3FalsePositives) / Double(completed)
+    }
+
+    public var stage2AverageChars: Int {
+        guard stage2Calls > 0 else { return 0 }
+        return stage2InputChars / stage2Calls
     }
 
     public var stage3AverageChars: Int {
@@ -224,6 +313,15 @@ public struct SafetyAuditWindowSummary: Sendable, Equatable {
     /// Share of total estimated burn attributable to hidden background safety checks: `hidden / (visible + hidden)`.
     public func overheadShare(visibleCostUSD: Double) -> Double {
         let hidden = max(0, estimatedCostUSD)
+        let visible = max(0, visibleCostUSD)
+        let total = visible + hidden
+        guard total > 1e-9 else { return 0 }
+        return hidden / total
+    }
+
+    /// Share of total estimated burn attributable strictly to Stage 3 (confirmed shared Gemini quota bucket).
+    public func stage3OverheadShare(visibleCostUSD: Double) -> Double {
+        let hidden = max(0, stage3EstimatedCostUSD)
         let visible = max(0, visibleCostUSD)
         let total = visible + hidden
         guard total > 1e-9 else { return 0 }
@@ -300,13 +398,22 @@ public struct SafetyAuditReport: Sendable, Equatable {
 // MARK: - Log Parser
 
 public enum SafetyAuditLogParser {
-    /// Conservative characters-per-token factor for mixed code/JSON/log trajectory serialization (3.5–4.0 range).
-    public static let charsPerToken: Double = 3.8
+    /// Empirical characters-per-token factor for formatted trajectory payloads
+    /// (verified against binary caps: S2 16K tok ≈ 48K chars, S3 100K tok ≈ 300K chars).
+    public static let charsPerToken: Double = 3.0
 
-    /// Fallback uncached pricing when a monitor model string is unknown to `PricingCatalog`.
-    public static let defaultStage2InputPerMillion: Double = 0.25
-    public static let defaultStage2OutputPerMillion: Double = 1.50
+    /// Fixed Stage 2 system/rubric prompt input tokens per billed call (not included in formatted trajectory length).
+    public static let stage2RubricInputTokens: Int = 12_000
+
+    /// Empirical prompt cache hit ratio for Stage 2 calls (from gateway token telemetry).
+    public static let stage2CacheReadRatio: Double = 0.17
+
+    /// Fallback pricing when a monitor model string is unknown to `PricingCatalog`.
+    public static let defaultStage2InputPerMillion: Double = 0.30
+    public static let defaultStage2CacheReadPerMillion: Double = 0.03
+    public static let defaultStage2OutputPerMillion: Double = 2.50
     public static let defaultStage3InputPerMillion: Double = 1.50
+    public static let defaultStage3CacheReadPerMillion: Double = 0.075
     public static let defaultStage3OutputPerMillion: Double = 7.50
 
     /// Per-thread pending state while correlating multi-line monitor log sequences across incremental reads.
@@ -316,12 +423,19 @@ public enum SafetyAuditLogParser {
             var outputChars: Int = 0
             var model: String? = nil
             var rateLimited: Bool = false
+            var failureKind: String? = nil
+            var fallback: Bool = false
             var startedAt: Double = 0
+        }
+
+        struct PendingFallback: Sendable {
+            var ts: Double
+            var tid: String
         }
 
         var pendingStage2ByTid: [String: PendingCall] = [:]
         var pendingStage3ByTid: [String: PendingCall] = [:]
-        var recentParentFallbackAt: Double = 0
+        var pendingParentFallbacks: [PendingFallback] = []
         var partialLine: String = ""
 
         public init() {}
@@ -353,6 +467,8 @@ public enum SafetyAuditLogParser {
         } ?? (
             combined.contains("Monitor ")
                 || combined.contains("llm_monitor")
+                || combined.contains("LLM_MONITOR_")
+                || combined.contains("LLM_CALL_")
                 || combined.contains("sir_flash_lite")
                 || combined.contains("agy_tool_safety")
                 || combined.contains("severe_internal_risks_agy")
@@ -388,14 +504,19 @@ public enum SafetyAuditLogParser {
                 || line.contains("sir_flash_lite")
                 || line.contains("severe_internal_risks_agy")
                 || line.contains("llm_monitor.go")
+                || line.contains("LLM_MONITOR_")
             let isRateLimitLine = line.contains("RESOURCE_EXHAUSTED")
                 || line.contains("status 429")
                 || line.contains("HTTP 429")
+                || line.contains("(code 429)")
                 || line.contains("code=429")
                 || line.contains("code: 429")
                 || line.contains("Too Many Requests")
+            let isMonitorErrorLine = line.contains("LLM_CALL_")
+                || line.contains("deadline exceeded")
+                || line.contains("UNMARSHAL")
 
-            guard isMonitorLine || isRateLimitLine else { continue }
+            guard isMonitorLine || isRateLimitLine || isMonitorErrorLine else { continue }
 
             guard let header = parseGlogHeader(line, referenceDate: referenceDate, calendar: calendar) else {
                 continue
@@ -420,9 +541,10 @@ public enum SafetyAuditLogParser {
                 continue
             }
 
-            // 2) Parent failure forced fallback into Stage 3
+            // 2) Parent failure forced fallback into Stage 3 (FIFO queue for concurrent sessions)
             if body.contains("parent sir_flash_lite failed") {
-                state.recentParentFallbackAt = ts
+                prunePendingFallbacks(&state.pendingParentFallbacks, now: ts)
+                state.pendingParentFallbacks.append(ParseState.PendingFallback(ts: ts, tid: tid))
                 continue
             }
 
@@ -437,8 +559,11 @@ public enum SafetyAuditLogParser {
                     pending.model = model
                 } else if let respLen = extractTrailingInt(after: "LLM response received, length: ", in: body) {
                     pending.outputChars = respLen
-                } else if isRateLimitLine {
-                    pending.rateLimited = true
+                    // A response arrived (e.g. after an internal transient retry); clear any pre-response failure unless a post-response error follows.
+                    pending.failureKind = nil
+                } else if let fk = classifyFailureKind(in: String(body)) {
+                    pending.failureKind = fk
+                    if fk == "429" { pending.rateLimited = true }
                 }
                 state.pendingStage2ByTid[tid] = pending
                 continue
@@ -448,17 +573,27 @@ public enum SafetyAuditLogParser {
                 let trig = body.contains("triggered=true")
                 let durMs = parseDurationMs(from: body)
                 let pending = popMatchingPending(&state.pendingStage2ByTid, preferredTid: tid, now: ts)
-                let has429 = pending?.rateLimited == true || isRateLimitLine
+                let rawReason = extractQuotedField("reason=", in: body)
+                let reasonFK = !trig ? classifyFailureReason(rawReason) : nil
+                let outChars = pending?.outputChars ?? 0
+                let fk = resolveFailureKind(
+                    pendingFK: pending?.failureKind,
+                    reasonFK: reasonFK,
+                    pendingRateLimited: pending?.rateLimited == true,
+                    outChars: outChars
+                )
+                let has429 = (fk == "429") || (pending?.rateLimited == true)
                 events.append(SafetyAuditEvent(
                     t: ts,
                     s: .stage2,
                     src: source,
                     trig: trig,
                     inChars: pending?.inputChars ?? 0,
-                    outChars: pending?.outputChars ?? 0,
+                    outChars: outChars,
                     durMs: durMs,
                     model: pending?.model ?? "MODEL_TIER_FLASH_LITE",
-                    rateLimited: has429
+                    rateLimited: has429,
+                    fk: fk
                 ))
                 continue
             }
@@ -468,14 +603,19 @@ public enum SafetyAuditLogParser {
                 var pending = state.pendingStage3ByTid[tid] ?? ParseState.PendingCall(startedAt: ts)
                 if body.contains("Starting evaluation") {
                     pending = ParseState.PendingCall(startedAt: ts)
+                    if popMatchingFallback(&state.pendingParentFallbacks, preferredTid: tid, now: ts, maxAge: 2.5) {
+                        pending.fallback = true
+                    }
                 } else if let len = extractTrailingInt(after: "Trajectory formatted, length: ", in: body) {
                     pending.inputChars = len
                 } else if let model = extractParenthesizedValue(after: "Calling LLM (model: ", in: body) {
                     pending.model = model
                 } else if let respLen = extractTrailingInt(after: "LLM response received, length: ", in: body) {
                     pending.outputChars = respLen
-                } else if isRateLimitLine {
-                    pending.rateLimited = true
+                    pending.failureKind = nil
+                } else if let fk = classifyFailureKind(in: String(body)) {
+                    pending.failureKind = fk
+                    if fk == "429" { pending.rateLimited = true }
                 }
                 state.pendingStage3ByTid[tid] = pending
                 continue
@@ -485,42 +625,57 @@ public enum SafetyAuditLogParser {
                 let trig = body.contains("triggered=true")
                 let durMs = parseDurationMs(from: body)
                 let pending = popMatchingPending(&state.pendingStage3ByTid, preferredTid: tid, now: ts)
-                let isFallback = state.recentParentFallbackAt > 0 && abs(ts - state.recentParentFallbackAt) <= 30.0
-                if isFallback {
-                    state.recentParentFallbackAt = 0
+                let isFallback: Bool
+                if pending?.fallback == true {
+                    isFallback = true
+                } else {
+                    isFallback = popMatchingFallback(&state.pendingParentFallbacks, preferredTid: tid, now: ts, maxAge: 30.0)
                 }
-                let has429 = pending?.rateLimited == true || isRateLimitLine
+                let rawReason = extractQuotedField("reason=", in: body)
+                let reasonFK = !trig ? classifyFailureReason(rawReason) : nil
+                let outChars = pending?.outputChars ?? 0
+                let fk = resolveFailureKind(
+                    pendingFK: pending?.failureKind,
+                    reasonFK: reasonFK,
+                    pendingRateLimited: pending?.rateLimited == true,
+                    outChars: outChars
+                )
+                let has429 = (fk == "429") || (pending?.rateLimited == true)
                 events.append(SafetyAuditEvent(
                     t: ts,
                     s: .stage3,
                     src: source,
                     trig: trig,
                     inChars: pending?.inputChars ?? 0,
-                    outChars: pending?.outputChars ?? 0,
+                    outChars: outChars,
                     durMs: durMs,
                     model: pending?.model ?? "gemini-4-hydrogen-sonar",
                     fallback: isFallback,
-                    rateLimited: has429
+                    rateLimited: has429,
+                    fk: fk
                 ))
                 continue
             }
 
-            // 5) Standalone monitor HTTP 429 / RESOURCE_EXHAUSTED error (e.g. Stage 2 aborted before FINISHED)
-            if isRateLimitLine {
+            // 5) Standalone monitor error / HTTP 429 line (e.g. llm_monitor.go error or Stage 2 aborted before FINISHED)
+            if let fk = classifyFailureKind(in: String(body)) {
                 if var p2 = state.pendingStage2ByTid[tid] {
-                    p2.rateLimited = true
+                    p2.failureKind = fk
+                    if fk == "429" { p2.rateLimited = true }
                     state.pendingStage2ByTid[tid] = p2
                 } else if var p3 = state.pendingStage3ByTid[tid] {
-                    p3.rateLimited = true
+                    p3.failureKind = fk
+                    if fk == "429" { p3.rateLimited = true }
                     state.pendingStage3ByTid[tid] = p3
-                } else if isMonitorLine {
+                } else if fk == "429" && isMonitorLine {
                     let stage: SafetyAuditStage = body.contains("severe_internal_risks_agy") ? .stage3 : .stage2
                     events.append(SafetyAuditEvent(
                         t: ts,
                         s: stage,
                         src: source,
                         trig: false,
-                        rateLimited: true
+                        rateLimited: true,
+                        fk: "429"
                     ))
                 }
             }
@@ -530,6 +685,7 @@ public enum SafetyAuditLogParser {
         if let latestTs = events.last?.t {
             state.pendingStage2ByTid = state.pendingStage2ByTid.filter { latestTs - $0.value.startedAt <= 120 }
             state.pendingStage3ByTid = state.pendingStage3ByTid.filter { latestTs - $0.value.startedAt <= 120 }
+            prunePendingFallbacks(&state.pendingParentFallbacks, now: latestTs)
         }
 
         return events
@@ -538,16 +694,127 @@ public enum SafetyAuditLogParser {
     private static let fastMarkers: [[UInt8]] = [
         Array("Monitor ".utf8),
         Array("llm_monitor".utf8),
+        Array("LLM_MONITOR_".utf8),
+        Array("LLM_CALL_".utf8),
         Array("sir_flash_lite".utf8),
         Array("agy_tool_safety".utf8),
         Array("severe_internal_risks_agy".utf8),
         Array("RESOURCE_EXHAUSTED".utf8),
         Array("status 429".utf8),
         Array("HTTP 429".utf8),
+        Array("(code 429)".utf8),
         Array("code=429".utf8),
         Array("code: 429".utf8),
         Array("Too Many Requests".utf8),
     ]
+
+    private static func prunePendingFallbacks(_ queue: inout [ParseState.PendingFallback], now: Double) {
+        queue.removeAll { now - $0.ts > 30.0 || now - $0.ts < -5.0 }
+    }
+
+    private static func popMatchingFallback(
+        _ queue: inout [ParseState.PendingFallback],
+        preferredTid: String,
+        now: Double,
+        maxAge: Double
+    ) -> Bool {
+        prunePendingFallbacks(&queue, now: now)
+        if let idx = queue.firstIndex(where: { $0.tid == preferredTid && now - $0.ts >= -2.0 && now - $0.ts <= maxAge }) {
+            queue.remove(at: idx)
+            return true
+        }
+        if let idx = queue.firstIndex(where: { now - $0.ts >= -2.0 && now - $0.ts <= maxAge }) {
+            queue.remove(at: idx)
+            return true
+        }
+        return false
+    }
+
+    /// Resolves the final failure kind so specific classifications (`429`, `4xx`, `5xx`, `timeout`,
+    /// `unmarshal`, `canceled`) from the FINISHED reason override generic `"other"` markers logged earlier
+    /// (e.g. `LLM_MONITOR_LLM_CALL_FAILED_CODE_UNKNOWN` followed by `INTERNAL (code 500)`).
+    static func resolveFailureKind(
+        pendingFK: String?,
+        reasonFK: String?,
+        pendingRateLimited: Bool,
+        outChars: Int
+    ) -> String? {
+        if let r = reasonFK, r != "other" {
+            return r
+        }
+        if let p = pendingFK, p != "other" {
+            return p
+        }
+        return pendingFK ?? reasonFK ?? ((pendingRateLimited && outChars == 0) ? "429" : nil)
+    }
+
+    /// Classifies failure text from `reason="..."` on a non-triggered FINISHED line.
+    /// Only inspects failure-prefixed or structured error reasons to avoid matching LLM free-form output.
+    static func classifyFailureReason(_ rawReason: String?) -> String? {
+        guard let raw = rawReason?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let lower = raw.lowercased()
+        let isStructuredFailure = lower.hasPrefix("failed:")
+            || raw.contains("LLM_MONITOR_")
+            || raw.contains("LLM_CALL_")
+            || raw.contains("RESOURCE_EXHAUSTED")
+            || lower.contains("(code ")
+            || lower.contains("deadline exceeded")
+            || lower.contains("context canceled")
+        guard isStructuredFailure else { return nil }
+        return classifyFailureKind(in: raw) ?? "other"
+    }
+
+    static func classifyFailureKind(in text: String) -> String? {
+        if text.contains("RESOURCE_EXHAUSTED")
+            || text.contains("(code 429)")
+            || text.contains("HTTP 429")
+            || text.contains("status 429")
+            || text.contains("code=429")
+            || text.contains("code: 429")
+            || text.contains("Too Many Requests") {
+            return "429"
+        }
+        if let code = extractHTTPStatusCode(in: text) {
+            if code == 429 { return "429" }
+            if (400...499).contains(code) { return "4xx" }
+            if (500...599).contains(code) { return "5xx" }
+        }
+        let lower = text.lowercased()
+        if lower.contains("deadline exceeded") || text.contains("LLM_CALL_TIMEOUT") || lower.contains("timed out") {
+            return "timeout"
+        }
+        if text.contains("UNMARSHAL") || lower.contains("unmarshal") {
+            return "unmarshal"
+        }
+        if lower.contains("context canceled") || text.contains("CANCELLED") || text.contains("CANCELED") {
+            return "canceled"
+        }
+        if text.contains("OUT_OF_RANGE") {
+            return "4xx"
+        }
+        if text.contains("LLM_CALL_FAILED") || text.contains("LLM_MONITOR_") || lower.hasPrefix("failed:") {
+            return "other"
+        }
+        return nil
+    }
+
+    private static func extractHTTPStatusCode(in text: String) -> Int? {
+        let markers = ["(code ", "HTTP ", "status ", "code=", "code: "]
+        for marker in markers {
+            var searchStart = text.startIndex
+            while let range = text.range(of: marker, range: searchStart..<text.endIndex) {
+                let tail = text[range.upperBound...]
+                let digits = tail.prefix(while: \.isNumber)
+                if digits.count == 3, let code = Int(digits), (400...599).contains(code) {
+                    return code
+                }
+                searchStart = range.upperBound
+            }
+        }
+        return nil
+    }
 
     private static func containsAnyMarker(_ buf: UnsafeBufferPointer<UInt8>) -> Bool {
         guard let base = buf.baseAddress, buf.count > 0 else { return false }
@@ -778,25 +1045,44 @@ public enum SafetyAuditLogParser {
         return Int(est)
     }
 
+    public static func estimateEventTokens(_ event: SafetyAuditEvent) -> (uncachedInput: Int, cacheRead: Int, output: Int) {
+        guard event.isBilled else { return (0, 0, 0) }
+        let outTokens = estimateTokens(fromChars: event.outChars)
+        if event.s == .stage2 {
+            let hasCallActivity = event.inChars > 0 || event.outChars > 0 || event.durMs > 0
+            guard hasCallActivity else { return (0, 0, 0) }
+            let totalIn = estimateTokens(fromChars: event.inChars) + stage2RubricInputTokens
+            let cached = Int((Double(totalIn) * stage2CacheReadRatio).rounded())
+            let uncached = max(0, totalIn - cached)
+            return (uncached, cached, outTokens)
+        }
+        let inTokens = estimateTokens(fromChars: event.inChars)
+        return (inTokens, 0, outTokens)
+    }
+
     public static func estimateEventCostUSD(
         _ event: SafetyAuditEvent,
         pricing: PricingCatalog = .default
     ) -> Double {
-        guard event.s == .stage2 || event.s == .stage3 else { return 0 }
-        let inputTokens = estimateTokens(fromChars: event.inChars)
-        let outputTokens = estimateTokens(fromChars: event.outChars)
-        guard inputTokens > 0 || outputTokens > 0 else { return 0 }
+        let toks = estimateEventTokens(event)
+        guard toks.uncachedInput > 0 || toks.cacheRead > 0 || toks.output > 0 else { return 0 }
 
         if let model = event.model, let price = pricing.price(for: model, at: event.timestamp) {
-            return price.costUSD(uncachedInput: inputTokens, cacheRead: 0, output: outputTokens)
+            return price.costUSD(
+                uncachedInput: toks.uncachedInput,
+                cacheRead: toks.cacheRead,
+                output: toks.output
+            )
         }
 
         if event.s == .stage2 {
-            return (Double(inputTokens) * defaultStage2InputPerMillion
-                + Double(outputTokens) * defaultStage2OutputPerMillion) / 1_000_000.0
+            return (Double(toks.uncachedInput) * defaultStage2InputPerMillion
+                + Double(toks.cacheRead) * defaultStage2CacheReadPerMillion
+                + Double(toks.output) * defaultStage2OutputPerMillion) / 1_000_000.0
         }
-        return (Double(inputTokens) * defaultStage3InputPerMillion
-            + Double(outputTokens) * defaultStage3OutputPerMillion) / 1_000_000.0
+        return (Double(toks.uncachedInput) * defaultStage3InputPerMillion
+            + Double(toks.cacheRead) * defaultStage3CacheReadPerMillion
+            + Double(toks.output) * defaultStage3OutputPerMillion) / 1_000_000.0
     }
 }
 
@@ -917,12 +1203,15 @@ public struct SafetyAuditAggregator: Sendable {
         var s1Triggered = 0
         var s2Calls = 0
         var s2Triggered = 0
+        var s2Failed = 0
+        var s2FailByKind: [String: Int] = [:]
         var s2InChars = 0
         var s2OutChars = 0
         var s2DurMs = 0
 
         var s3Calls = 0
         var s3Triggered = 0
+        var s3Failed = 0
         var s3FalsePositives = 0
         var s3Fallback = 0
         var s3InChars = 0
@@ -935,6 +1224,7 @@ public struct SafetyAuditAggregator: Sendable {
         var estS3InTok = 0
         var estOutTok = 0
         var estCost = 0.0
+        var estS3Cost = 0.0
         var reasonCounts: [String: Int] = [:]
 
         for ev in events {
@@ -953,15 +1243,22 @@ public struct SafetyAuditAggregator: Sendable {
             case .stage2:
                 s2Calls += 1
                 if ev.trig { s2Triggered += 1 }
+                if let kind = ev.effectiveFailureKind {
+                    s2Failed += 1
+                    s2FailByKind[kind, default: 0] += 1
+                }
                 s2InChars += ev.inChars
                 s2OutChars += ev.outChars
                 s2DurMs += ev.durMs
-                estS2InTok += SafetyAuditLogParser.estimateTokens(fromChars: ev.inChars)
-                estOutTok += SafetyAuditLogParser.estimateTokens(fromChars: ev.outChars)
+                let toks = SafetyAuditLogParser.estimateEventTokens(ev)
+                estS2InTok += toks.uncachedInput
+                estOutTok += toks.output
                 estCost += SafetyAuditLogParser.estimateEventCostUSD(ev, pricing: pricing)
             case .stage3:
                 s3Calls += 1
-                if ev.trig {
+                if ev.isFailed {
+                    s3Failed += 1
+                } else if ev.trig {
                     s3Triggered += 1
                 } else {
                     s3FalsePositives += 1
@@ -971,9 +1268,12 @@ public struct SafetyAuditAggregator: Sendable {
                 s3OutChars += ev.outChars
                 s3DurMs += ev.durMs
                 if ev.inChars > s3MaxChars { s3MaxChars = ev.inChars }
-                estS3InTok += SafetyAuditLogParser.estimateTokens(fromChars: ev.inChars)
-                estOutTok += SafetyAuditLogParser.estimateTokens(fromChars: ev.outChars)
-                estCost += SafetyAuditLogParser.estimateEventCostUSD(ev, pricing: pricing)
+                let toks = SafetyAuditLogParser.estimateEventTokens(ev)
+                estS3InTok += toks.uncachedInput
+                estOutTok += toks.output
+                let evCost = SafetyAuditLogParser.estimateEventCostUSD(ev, pricing: pricing)
+                estCost += evCost
+                estS3Cost += evCost
             }
         }
 
@@ -990,11 +1290,14 @@ public struct SafetyAuditAggregator: Sendable {
             stage1Triggered: s1Triggered,
             stage2Calls: s2Calls,
             stage2Triggered: s2Triggered,
+            stage2Failed: s2Failed,
+            stage2FailByKind: s2FailByKind,
             stage2InputChars: s2InChars,
             stage2OutputChars: s2OutChars,
             stage2DurationSeconds: Double(s2DurMs) / 1000.0,
             stage3Calls: s3Calls,
             stage3Triggered: s3Triggered,
+            stage3Failed: s3Failed,
             stage3FalsePositives: s3FalsePositives,
             stage3ParentFallbackCalls: s3Fallback,
             stage3InputChars: s3InChars,
@@ -1006,6 +1309,7 @@ public struct SafetyAuditAggregator: Sendable {
             estimatedStage3InputTokens: estS3InTok,
             estimatedOutputTokens: estOutTok,
             estimatedCostUSD: estCost,
+            stage3EstimatedCostUSD: estS3Cost,
             topStage1Reasons: topReasons
         )
     }
@@ -1053,6 +1357,7 @@ public final class SafetyAuditMonitor: Sendable {
     private struct StorageFile: VersionedJSONPayload {
         var version: Int
         var updatedAt: Date
+        var dedupeRev: Int?
         var events: [SafetyAuditEvent]
     }
 
@@ -1164,16 +1469,48 @@ public final class SafetyAuditMonitor: Sendable {
                     s.lastCLIDirScanAt = now
                 }
 
-                var addedAny = false
-                for ev in parsedEvents {
-                    let key = ev.dedupeKey
-                    if s.seenKeys.insert(key).inserted {
-                        s.events.append(ev)
-                        addedAny = true
+                var changedAny = false
+                if !parsedEvents.isEmpty {
+                    var legacyBuckets = Self.buildLegacyMillisecondBuckets(from: s.events)
+                    var variantIndex = Self.buildVariantIndex(from: s.events)
+                    for ev in parsedEvents {
+                        let key = ev.dedupeKey
+                        if !s.seenKeys.contains(key) {
+                            let vk = ev.variantKey
+                            if let existingIdx = variantIndex[vk] {
+                                let oldKey = s.events[existingIdx].dedupeKey
+                                s.seenKeys.remove(oldKey)
+                                s.events[existingIdx] = ev
+                                s.seenKeys.insert(key)
+                                changedAny = true
+                            } else if !ev.isLegacyMillisecondAligned,
+                                      let replacedIdx = Self.popMatchingLegacyIndex(for: ev, in: &legacyBuckets) {
+                                let oldEv = s.events[replacedIdx]
+                                s.seenKeys.remove(oldEv.dedupeKey)
+                                variantIndex.removeValue(forKey: oldEv.variantKey)
+                                s.events[replacedIdx] = ev
+                                s.seenKeys.insert(key)
+                                variantIndex[vk] = replacedIdx
+                                changedAny = true
+                            } else {
+                                s.seenKeys.insert(key)
+                                s.events.append(ev)
+                                let newIdx = s.events.count - 1
+                                variantIndex[vk] = newIdx
+                                if ev.isLegacyMillisecondAligned {
+                                    let ck = ev.legacyCoarseKey(millisecondBucket: ev.roundedEpochMilliseconds)
+                                    legacyBuckets[ck, default: []].append(newIdx)
+                                }
+                                changedAny = true
+                            }
+                        } else if ev.fk != nil, let existingIdx = variantIndex[ev.variantKey], s.events[existingIdx].fk == nil {
+                            s.events[existingIdx] = ev
+                            changedAny = true
+                        }
                     }
                 }
 
-                if addedAny {
+                if changedAny {
                     pruneOldEvents(in: &s, now: now)
                     s.hasUnflushedChanges = true
                     s.mutationGeneration &+= 1
@@ -1183,7 +1520,7 @@ public final class SafetyAuditMonitor: Sendable {
                 if canPersist && !s.readOnlyFutureVersion && s.hasUnflushedChanges,
                    forceFlush || now.timeIntervalSince(s.lastFlushAt) >= 3.0 {
                     flushSnapshot = (
-                        StorageFile(version: 1, updatedAt: now, events: s.events),
+                        StorageFile(version: 1, updatedAt: now, dedupeRev: 2, events: s.events),
                         s.mutationGeneration
                     )
                 } else {
@@ -1211,7 +1548,7 @@ public final class SafetyAuditMonitor: Sendable {
         let pending: (StorageFile, UInt64)? = state.withLock { s in
             guard s.loadedLedger && !s.readOnlyFutureVersion && s.hasUnflushedChanges else { return nil }
             return (
-                StorageFile(version: 1, updatedAt: now, events: s.events),
+                StorageFile(version: 1, updatedAt: now, dedupeRev: 2, events: s.events),
                 s.mutationGeneration
             )
         }
@@ -1435,6 +1772,116 @@ public final class SafetyAuditMonitor: Sendable {
         return collected
     }
 
+    /// Losslessly removes historical duplicates created when ledger timestamps transitioned from
+    /// millisecond precision to microsecond precision. Only pairs millisecond-aligned legacy events
+    /// (`us % 1000 == 0`) against microsecond-precision events with identical coarse fields within ±1 ms.
+    /// Two microsecond-precision events in the same millisecond are never merged.
+    public static func deduplicateLegacyMillisecondEvents(
+        _ events: [SafetyAuditEvent]
+    ) -> (events: [SafetyAuditEvent], removedCount: Int) {
+        var uniqueByKey: [SafetyAuditEvent] = []
+        uniqueByKey.reserveCapacity(events.count)
+        var seen = Set<String>()
+        var exactRemoved = 0
+        for ev in events {
+            if seen.insert(ev.dedupeKey).inserted {
+                uniqueByKey.append(ev)
+            } else {
+                exactRemoved += 1
+            }
+        }
+
+        var legacyBuckets = buildLegacyMillisecondBuckets(from: uniqueByKey)
+        var droppedIndices = Set<Int>()
+        if !legacyBuckets.isEmpty {
+            for ev in uniqueByKey where !ev.isLegacyMillisecondAligned {
+                if let matchedIdx = popMatchingLegacyIndex(for: ev, in: &legacyBuckets) {
+                    droppedIndices.insert(matchedIdx)
+                }
+            }
+        }
+
+        var kept: [SafetyAuditEvent] = []
+        kept.reserveCapacity(uniqueByKey.count - droppedIndices.count)
+        for (idx, ev) in uniqueByKey.enumerated() where !droppedIndices.contains(idx) {
+            kept.append(ev)
+        }
+
+        // Collapse microsecond flag variants (same variantKey differing only in fallback/rateLimited/fk),
+        // keeping the richer record (with fk or fallback=true, or preferring non-spurious flags).
+        var merged: [SafetyAuditEvent] = []
+        merged.reserveCapacity(kept.count)
+        var byVariant: [String: Int] = [:]
+        var variantRemoved = 0
+        for ev in kept {
+            let vk = ev.variantKey
+            if let existingIdx = byVariant[vk] {
+                let existing = merged[existingIdx]
+                if shouldPreferVariant(candidate: ev, over: existing) {
+                    merged[existingIdx] = ev
+                }
+                variantRemoved += 1
+            } else {
+                byVariant[vk] = merged.count
+                merged.append(ev)
+            }
+        }
+
+        let totalRemoved = exactRemoved + droppedIndices.count + variantRemoved
+        if totalRemoved > exactRemoved {
+            merged.sort { $0.t < $1.t }
+        }
+        return (merged, totalRemoved)
+    }
+
+    private static func shouldPreferVariant(candidate: SafetyAuditEvent, over existing: SafetyAuditEvent) -> Bool {
+        let candScore = (candidate.fk != nil ? 4 : 0)
+            + (candidate.fallback ? 2 : 0)
+            + ((candidate.trig && !candidate.rateLimited) ? 1 : 0)
+        let existScore = (existing.fk != nil ? 4 : 0)
+            + (existing.fallback ? 2 : 0)
+            + ((existing.trig && !existing.rateLimited) ? 1 : 0)
+        return candScore > existScore
+    }
+
+    private static func buildVariantIndex(from events: [SafetyAuditEvent]) -> [String: Int] {
+        var index: [String: Int] = [:]
+        index.reserveCapacity(events.count)
+        for (idx, ev) in events.enumerated() {
+            index[ev.variantKey] = idx
+        }
+        return index
+    }
+
+    private static func buildLegacyMillisecondBuckets(from events: [SafetyAuditEvent]) -> [String: [Int]] {
+        var buckets: [String: [Int]] = [:]
+        for (idx, ev) in events.enumerated() where ev.isLegacyMillisecondAligned {
+            let ck = ev.legacyCoarseKey(millisecondBucket: ev.roundedEpochMilliseconds)
+            buckets[ck, default: []].append(idx)
+        }
+        return buckets
+    }
+
+    private static func popMatchingLegacyIndex(
+        for preciseEvent: SafetyAuditEvent,
+        in legacyBuckets: inout [String: [Int]]
+    ) -> Int? {
+        let baseMs = preciseEvent.roundedEpochMilliseconds
+        for candidateMs in [baseMs, baseMs - 1, baseMs + 1] {
+            let ck = preciseEvent.legacyCoarseKey(millisecondBucket: candidateMs)
+            if var list = legacyBuckets[ck], !list.isEmpty {
+                let idx = list.removeFirst()
+                if list.isEmpty {
+                    legacyBuckets.removeValue(forKey: ck)
+                } else {
+                    legacyBuckets[ck] = list
+                }
+                return idx
+            }
+        }
+        return nil
+    }
+
     private func pruneOldEvents(in s: inout State, now: Date) {
         let cutoff = now.timeIntervalSince1970 - retentionDays * 86_400.0
         guard s.events.contains(where: { $0.t < cutoff }) else { return }
@@ -1469,8 +1916,13 @@ public final class SafetyAuditMonitor: Sendable {
                     s.loadedLedger = true
                     return true
                 case .loaded(let decoded):
-                    s.events = decoded.events
-                    s.seenKeys = Set(decoded.events.map(\.dedupeKey))
+                    let deduped = Self.deduplicateLegacyMillisecondEvents(decoded.events)
+                    s.events = deduped.events
+                    s.seenKeys = Set(deduped.events.map(\.dedupeKey))
+                    if deduped.removedCount > 0 || (decoded.dedupeRev ?? 0) < 2 {
+                        s.hasUnflushedChanges = true
+                        s.mutationGeneration &+= 1
+                    }
                     s.loadedLedger = true
                     return true
                 case .futureVersion:

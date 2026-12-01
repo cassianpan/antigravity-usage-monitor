@@ -11,6 +11,7 @@ import { readRegularFileLimited } from './fsSafe.ts';
 import { UsageLedger } from './ledger.ts';
 import { resolvePaths, type PathResolverOptions, type ResolvedPaths } from './paths.ts';
 import { PreferencesStore, type PreferencesPatch } from './preferences.ts';
+import { isGemini4Model } from './pricing.ts';
 import { QuotaEvaluator } from './quota.ts';
 import { inspectRunningAgents } from './runningAgents.ts';
 import { SafetyAuditMonitor } from './safetyAudit.ts';
@@ -136,6 +137,11 @@ export class UsageMonitorEngine {
       focusConversationId: options.conversationId ?? null,
     });
 
+    const hasGemini4Usage =
+      isGemini4Model(quotaCtx.activeModelName) ||
+      agg.modelsByPeriod.today.some((m) => isGemini4Model(m.modelId)) ||
+      agg.modelsByPeriod.week.some((m) => isGemini4Model(m.modelId));
+
     const safetyAudit = this.safetyAuditMonitor.refresh({
       now,
       selectedWindow: auditWindow,
@@ -146,6 +152,7 @@ export class UsageMonitorEngine {
         today: agg.periods.today,
         week: agg.periods.week,
       },
+      hasGemini4Usage,
       forceRescan: options.forceRescan,
     });
 
@@ -211,7 +218,12 @@ export function formatSummaryText(payload: DashboardPayload): string {
   if (payload.safetyAudit.shouldDisplay) {
     const w = payload.safetyAudit.windows[payload.safetyAudit.selectedWindow];
     const extra = formatMoney(w.estimatedExtraCostUSD, cur, rate);
-    const mult = w.burnMultiplier !== null ? `${w.burnMultiplier.toFixed(2)}×` : '-';
+    const mult =
+      w.burnMultiplier !== null
+        ? `${w.burnMultiplier >= 10 ? w.burnMultiplier.toFixed(1) : w.burnMultiplier.toFixed(2)}×`
+        : w.estimatedExtraCostUSD > 0
+          ? `+${extra}`
+          : '-';
     lines.push(
       zh
         ? `后台安全审查（${w.window}）：额外估算 ${extra}，燃烧倍率 ${mult}，S2 ${w.stage2Calls} 次 / S3 ${w.stage3Calls} 次，429 限流 ${w.rateLimit429Count} 次。`
@@ -299,11 +311,23 @@ export function formatQuotaAndAuditText(payload: DashboardPayload): string {
 
   const w = payload.safetyAudit.windows[payload.safetyAudit.selectedWindow];
   if (payload.safetyAudit.shouldDisplay) {
-    const mult = w.burnMultiplier !== null ? `${w.burnMultiplier.toFixed(2)}×` : '-';
+    const extra = formatMoney(w.estimatedExtraCostUSD, cur, rate);
+    const mult =
+      w.burnMultiplier !== null
+        ? `${w.burnMultiplier >= 10 ? w.burnMultiplier.toFixed(1) : w.burnMultiplier.toFixed(2)}×`
+        : w.estimatedExtraCostUSD > 0
+          ? `+${extra}`
+          : '-';
+    const s3FailPart =
+      (w.stage3Failed ?? 0) > 0
+        ? zh
+          ? `，失败 ${w.stage3Failed}`
+          : `, ${w.stage3Failed} failed`
+        : '';
     lines.push(
       zh
-        ? `后台安全审查（${w.window}）：S1 ${w.stage1Triggered}/${w.stage1Total} 触发，S2 ${w.stage2Calls} 次，S3 ${w.stage3Calls} 次（误报 ${w.stage3FalsePositives}，均长 ${w.stage3AvgChars} 字符），额外估算 ${formatMoney(w.estimatedExtraCostUSD, cur, rate)}（燃烧倍率 ${mult}），429 限流 ${w.rateLimit429Count} 次，阻塞 ${w.totalBlockedSeconds.toFixed(1)}s。`
-        : `Safety audit (${w.window}): S1 ${w.stage1Triggered}/${w.stage1Total} triggered, S2 ${w.stage2Calls}, S3 ${w.stage3Calls} (FP ${w.stage3FalsePositives}, avg ${w.stage3AvgChars} chars), est. extra ${formatMoney(w.estimatedExtraCostUSD, cur, rate)} (${mult}), 429s ${w.rateLimit429Count}, blocked ${w.totalBlockedSeconds.toFixed(1)}s.`,
+        ? `后台安全审查（${w.window}）：S1 ${w.stage1Triggered}/${w.stage1Total} 触发，S2 ${w.stage2Calls} 次（失败 ${w.stage2Failed ?? 0}），S3 ${w.stage3Calls} 次（误报 ${w.stage3FalsePositives}${s3FailPart}，均长 ${w.stage3AvgChars} 字符），额外估算 ${extra}（燃烧倍率 ${mult}），429 限流 ${w.rateLimit429Count} 次，阻塞 ${w.totalBlockedSeconds.toFixed(1)}s。`
+        : `Safety audit (${w.window}): S1 ${w.stage1Triggered}/${w.stage1Total} triggered, S2 ${w.stage2Calls} (${w.stage2Failed ?? 0} failed), S3 ${w.stage3Calls} (FP ${w.stage3FalsePositives}${s3FailPart}, avg ${w.stage3AvgChars} chars), est. extra ${extra} (${mult}), 429s ${w.rateLimit429Count}, blocked ${w.totalBlockedSeconds.toFixed(1)}s.`,
     );
   } else {
     lines.push(

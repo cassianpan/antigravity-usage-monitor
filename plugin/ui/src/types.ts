@@ -81,6 +81,8 @@ export interface PeriodSummaryPayload {
   requestCount: number;
   hasUnpricedModels: boolean;
   unpricedModels: string[];
+  geminiCostUSD?: number;
+  geminiUncachedInputTokens?: number;
 }
 
 export interface ModelBreakdownPayload {
@@ -142,13 +144,22 @@ export interface SafetyAuditWindowPayload {
   stage1Total: number;
   stage1Triggered: number;
   stage2Calls: number;
+  stage2Failed?: number;
+  stage2FailByKind?: Record<string, number>;
+  stage2InputChars?: number;
+  stage2AvgChars?: number;
   stage3Calls: number;
+  stage3Failed?: number;
   stage3FalsePositives: number;
+  stage3InputChars?: number;
   stage3AvgChars: number;
   estimatedInputTokens: number;
   estimatedExtraCostUSD: number;
+  stage3ExtraCostUSD?: number;
   hiddenShare: number;
+  hiddenShareS3?: number;
   burnMultiplier: number | null;
+  uncachedInputRatio?: number | null;
   rateLimit429Count: number;
   stage3ParentFallbackCalls: number;
   totalBlockedSeconds: number;
@@ -159,6 +170,8 @@ export interface SafetyAuditPayload {
   available: boolean;
   shouldDisplay: boolean;
   selectedWindow: AuditWindowKey;
+  lastStage3At?: string | null;
+  lastStage3Chars?: number;
   windows: Record<AuditWindowKey, SafetyAuditWindowPayload>;
 }
 

@@ -7,7 +7,7 @@ import type {
   TranscriptRecord,
 } from '../shared/types.ts';
 import { formatDayKey, formatMonthDay, formatPeriodDateTime } from './formatting.ts';
-import { cacheSavingsUSD, costUSD, displayName, effectiveRates, priceFor } from './pricing.ts';
+import { cacheSavingsUSD, costUSD, displayName, effectiveRates, isGeminiQuotaFamily, priceFor } from './pricing.ts';
 import type { ConversationMeta } from './runningAgents.ts';
 
 export interface AggregationInput {
@@ -107,15 +107,25 @@ function summarizeRecords(
   let output = 0;
   let cost = 0;
   let savings = 0;
+  let geminiCost = 0;
+  let geminiUncached = 0;
   const unpriced = new Set<string>();
 
   for (const rec of records) {
     uncached += rec.inputTokens;
     cacheRead += rec.cacheReadTokens;
     output += rec.outputTokens;
+    const isGemini = isGeminiQuotaFamily(rec.model);
+    if (isGemini) {
+      geminiUncached += rec.inputTokens;
+    }
     const price = priceFor(rec.model, rec.timestampMs);
     if (price) {
-      cost += costUSD(price, rec.inputTokens, rec.cacheReadTokens, rec.outputTokens);
+      const recCost = costUSD(price, rec.inputTokens, rec.cacheReadTokens, rec.outputTokens);
+      cost += recCost;
+      if (isGemini) {
+        geminiCost += recCost;
+      }
       savings += cacheSavingsUSD(price, rec.cacheReadTokens, rec.inputTokens);
     } else {
       unpriced.add(rec.model);
@@ -157,6 +167,8 @@ function summarizeRecords(
     requestCount: records.length,
     hasUnpricedModels: unpriced.size > 0,
     unpricedModels: Array.from(unpriced).sort(),
+    geminiCostUSD: geminiCost,
+    geminiUncachedInputTokens: geminiUncached,
   };
   if (projectedCostUSD !== null && proj) {
     summary.projectedTokens = projectedTokens;

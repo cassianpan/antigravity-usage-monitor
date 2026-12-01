@@ -4,6 +4,7 @@ import {
   clamp01,
   escapeHtml,
   extractSessionNeedle,
+  formatCompactChars,
   formatCompactTokens,
   formatCountdown,
   formatDuration,
@@ -705,7 +706,7 @@ test('handles nullable safeLineFraction, inactive/elapsed quota buckets, and nul
   assert.match(zhHtml, /未激活/);
   assert.match(zhHtml, /已到重置时间/);
   assert.match(zhHtml, /等待重置刷新/);
-  assert.match(zhHtml, />—<\/span>/);
+  assert.match(zhHtml, /\+\$2\.34/);
 
   // Narrow dashboard (en)
   const enPayload: DashboardPayload = {
@@ -812,11 +813,11 @@ test('aligns macOS app palette levels, PlanTagView capsules, +30deg brand mark, 
   assert.match(html, /lvl-orange/);
   assert.match(html, /lvl-crit/);
   assert.match(html, /linear-gradient\(to right,var\(--aum-bar-lime\)/);
-  // Safety audit dualShareBar + 429 escalation alert row
+  // Safety audit dualShareBar + S2 failure fallback alert row
   assert.match(html, /class="dual-bar-track"/);
   assert.match(html, /class="dual-bar-visible"/);
   assert.match(html, /class="dual-bar-hidden bar-lvl-crit"/);
-  assert.match(html, /触发 3 次 429 强制升级 S3/);
+  assert.match(html, /S2 失败触发 1 次强制升级 S3/);
   // Spend hero 14-day mini bars (today highlighted) + 3-dot token breakdown + cache hit bar
   assert.match(html, /class="mini-bar today"/);
   assert.match(html, /class="token-dot input"/);
@@ -1001,4 +1002,60 @@ test('resolves and renders the 4 high-value data hover tips safely (mini bars, s
     note: '<b>raw</b>',
   });
   assert.doesNotMatch(xssBubble, /<script>|<img|<b>/);
+});
+
+test('aligns safety audit zero-overhead calm row, quota drain range, multiplier >=10x, and 0-decimal char formatting', () => {
+  assert.equal(formatMultiplier(12.34), '12.3×');
+  assert.equal(formatCompactChars(299_500), '300K');
+  assert.equal(formatCompactChars(1_250_000), '1.25M');
+
+  const base = makePayload();
+  const calmPayload = makePayload({
+    safetyAudit: {
+      ...base.safetyAudit,
+      shouldDisplay: true,
+      windows: {
+        ...base.safetyAudit.windows,
+        today: {
+          ...base.safetyAudit.windows.today,
+          stage2Calls: 0,
+          stage3Calls: 0,
+          rateLimit429Count: 0,
+          stage3ParentFallbackCalls: 0,
+          estimatedExtraCostUSD: 0,
+          hiddenShare: 0,
+          burnMultiplier: 1,
+        },
+      },
+    },
+  });
+  const calmHtml = renderDashboard(calmPayload, { ...createInitialUIState(420), isLoading: false });
+  assert.match(calmHtml, /当前窗口无后台安全审查消耗/);
+  assert.match(calmHtml, /1\.00×/);
+
+  // Quota drain range when S3-only share < S2+S3 total share
+  const rangePayload = makePayload({
+    safetyAudit: {
+      ...base.safetyAudit,
+      windows: {
+        ...base.safetyAudit.windows,
+        '5h': {
+          ...base.safetyAudit.windows['5h'],
+          hiddenShare: 0.25,
+          hiddenShareS3: 0.15,
+          stage2Failed: 2,
+          stage2FailByKind: { '429': 1, timeout: 1 },
+          stage3Failed: 1,
+        },
+      },
+    },
+  });
+  const tip = resolveHoverTip(rangePayload, { ...createInitialUIState(420), auditWindow: '5h' }, 'audit');
+  assert.ok(tip);
+  const bubble = renderTipBubble(tip);
+  assert.match(bubble, /约 6\.3%–10\.5%/);
+  assert.match(bubble, /S2 失败 \/ 强制升级 S3/);
+  assert.match(bubble, /429 1 · 超时 1/);
+  assert.match(bubble, /失败 1/);
+  assert.match(bubble, /~3\.0 字\/token/);
 });

@@ -20,7 +20,7 @@ struct SafetyAuditSectionView: View {
         let visible = activeVisibleSummary(for: tab)
         let isSimpleDensity = preferences.safetyAuditSectionDensity == .simple
         let isCollapsed = isCollapsedOverride || isSimpleDensity
-        let sevColor = severityColor(audit: audit, visibleCostUSD: visible.estimatedCostUSD)
+        let sevColor = severityColor(audit: audit, visibleCostUSD: visible.geminiCostUSD)
 
         VStack(alignment: .leading, spacing: 8) {
             headerRow(
@@ -142,7 +142,7 @@ struct SafetyAuditSectionView: View {
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                     .foregroundStyle(Palette.safeGreen)
             } else {
-                let multText = formatMultiplier(audit: audit, visibleCostUSD: visible.estimatedCostUSD)
+                let multText = formatMultiplier(audit: audit, visibleCostUSD: visible.geminiCostUSD)
                 HStack(spacing: 4.5) {
                     Circle()
                         .fill(sevColor)
@@ -221,22 +221,29 @@ struct SafetyAuditSectionView: View {
         sevColor: Color,
         zh: Bool
     ) -> some View {
-        let share = audit.overheadShare(visibleCostUSD: visible.estimatedCostUSD)
+        let visibleGeminiCost = visible.geminiCostUSD
+        let share = audit.overheadShare(visibleCostUSD: visibleGeminiCost)
         let sharePctInt = safePercentageInt(share)
-        let multValue = audit.burnMultiplier(visibleCostUSD: visible.estimatedCostUSD) ?? 1.0
-        let multText = formatMultiplier(audit: audit, visibleCostUSD: visible.estimatedCostUSD)
+        let multValue = audit.burnMultiplier(visibleCostUSD: visibleGeminiCost) ?? 1.0
+        let multText = formatMultiplier(audit: audit, visibleCostUSD: visibleGeminiCost)
         let costText = "+\(preferences.formatMoney(audit.estimatedCostUSD))"
         let convertedCost = preferences.convertUSD(audit.estimatedCostUSD)
 
         let leftFoot: String = {
             if audit.stage3Calls > 0 {
-                let fpInt = safePercentageInt(audit.stage3FalsePositiveRate)
+                let fpText = audit.stage3CompletedCalls > 0
+                    ? "\(safePercentageInt(audit.stage3FalsePositiveRate))%"
+                    : "--"
+                let failSuffix: String = {
+                    guard audit.stage3Failed > 0 else { return "" }
+                    return zh ? "（失败 \(audit.stage3Failed)）" : " (\(audit.stage3Failed) err)"
+                }()
                 let avgStr = compactChars(audit.stage3AverageChars)
                 return zh
-                    ? "S3 \(audit.stage3Calls)次 · 误报 \(fpInt)% · 均 \(avgStr)"
-                    : "S3 \(audit.stage3Calls) · \(fpInt)% FP · avg \(avgStr)"
+                    ? "S3 \(audit.stage3Calls)次 · 误报 \(fpText)\(failSuffix) · 均 \(avgStr)"
+                    : "S3 \(audit.stage3Calls) · \(fpText) FP\(failSuffix) · avg \(avgStr)"
             }
-            let avgS2 = audit.stage2Calls > 0 ? compactChars(audit.stage2InputChars / audit.stage2Calls) : "0"
+            let avgS2 = compactChars(audit.stage2AverageChars)
             return zh
                 ? "S2 预检 \(audit.stage2Calls)次 · 均 \(avgS2)"
                 : "S2 \(audit.stage2Calls) checks · avg \(avgS2)"
@@ -308,7 +315,7 @@ struct SafetyAuditSectionView: View {
                     }
                     Spacer(minLength: 4)
                     if audit.totalBlockedSeconds >= 1 {
-                        Text(formatBlockedDuration(audit.totalBlockedSeconds))
+                        Text(formatBlockedDuration(audit.totalBlockedSeconds, zh: zh))
                             .font(.system(size: 10.5, design: .monospaced))
                             .foregroundStyle(Palette.critical.opacity(0.85))
                     }
@@ -380,26 +387,32 @@ struct SafetyAuditSectionView: View {
             }
         }()
 
-        let multText = formatMultiplier(audit: audit, visibleCostUSD: visible.estimatedCostUSD)
-        let share = audit.overheadShare(visibleCostUSD: visible.estimatedCostUSD)
+        let visibleGeminiCost = visible.geminiCostUSD
+        let multText = formatMultiplier(audit: audit, visibleCostUSD: visibleGeminiCost)
+        let totalShare = audit.overheadShare(visibleCostUSD: visibleGeminiCost)
+        let s3Share = audit.stage3OverheadShare(visibleCostUSD: visibleGeminiCost)
         let costStr = "+\(preferences.formatMoney(audit.estimatedCostUSD))"
 
         var rows: [Tip.Row] = [
             Tip.Row(
                 zh ? "额外 API 等效费用" : "Extra API-equiv. cost",
                 audit.hasCloudOverhead ? "\(costStr) (\(multText))" : "\(preferences.formatMoney(0)) (1.00×)",
-                color: audit.hasCloudOverhead ? severityColor(audit: audit, visibleCostUSD: visible.estimatedCostUSD) : Palette.safeGreen
+                color: audit.hasCloudOverhead ? severityColor(audit: audit, visibleCostUSD: visibleGeminiCost) : Palette.safeGreen
             ),
         ]
 
-        if audit.hasCloudOverhead, let quotaEst = estimatedQuotaDrainText(tab: tab, share: share, zh: zh) {
+        if audit.hasCloudOverhead,
+           let quotaEst = estimatedQuotaDrainText(tab: tab, s3Share: s3Share, totalShare: totalShare, zh: zh) {
             rows.append(Tip.Row(zh ? "估算多消耗配额" : "Est. quota drain", quotaEst))
         }
 
-        let fpPct = audit.stage3Calls > 0 ? "\(safePercentageInt(audit.stage3FalsePositiveRate))%" : "--"
+        let fpPct = audit.stage3CompletedCalls > 0 ? "\(safePercentageInt(audit.stage3FalsePositiveRate))%" : "--"
+        let s3FailSuffix = audit.stage3Failed > 0
+            ? (zh ? "（失败 \(audit.stage3Failed)）" : " (\(audit.stage3Failed) err)")
+            : ""
         rows.append(Tip.Row(
             zh ? "S3 深度复审" : "Stage 3 deep audit",
-            zh ? "\(audit.stage3Calls) 次 · 误报 \(fpPct)" : "\(audit.stage3Calls) · \(fpPct) FP",
+            zh ? "\(audit.stage3Calls) 次 · 误报 \(fpPct)\(s3FailSuffix)" : "\(audit.stage3Calls) · \(fpPct) FP\(s3FailSuffix)",
             separated: true
         ))
         if audit.stage3Calls > 0 {
@@ -412,15 +425,28 @@ struct SafetyAuditSectionView: View {
             zh ? "S2 云端预检" : "Stage 2 pre-check",
             zh ? "\(audit.stage2Calls) 次 · \(compactChars(audit.stage2InputChars))" : "\(audit.stage2Calls) · \(compactChars(audit.stage2InputChars))"
         ))
+        if audit.stage1Total > 0 || audit.stage1Triggered > 0 {
+            rows.append(Tip.Row(
+                zh ? "S1 规则命中" : "Stage 1 triggered",
+                zh ? "\(audit.stage1Triggered) / \(audit.stage1Total) 次" : "\(audit.stage1Triggered) / \(audit.stage1Total)"
+            ))
+        }
+        let s2FailureBreakdown = formatFailureBreakdown(audit.stage2FailByKind, zh: zh)
+        let failureVal: String = {
+            let base = zh
+                ? "\(audit.stage2Failed) / \(audit.stage3ParentFallbackCalls) 次"
+                : "\(audit.stage2Failed) / \(audit.stage3ParentFallbackCalls)"
+            return s2FailureBreakdown.isEmpty ? base : "\(base) (\(s2FailureBreakdown))"
+        }()
         rows.append(Tip.Row(
-            zh ? "429 / 强制降级" : "429 / forced fallback",
-            zh ? "\(audit.rateLimit429Count) / \(audit.stage3ParentFallbackCalls) 次" : "\(audit.rateLimit429Count) / \(audit.stage3ParentFallbackCalls)",
-            color: (audit.rateLimit429Count > 0 || audit.stage3ParentFallbackCalls > 0) ? Palette.critical : nil
+            zh ? "S2 失败 / 强制升级 S3" : "S2 failures / forced S3",
+            failureVal,
+            color: (audit.rateLimit429Count > 0 || audit.stage3ParentFallbackCalls > 0 || audit.stage2Failed > 0) ? Palette.critical : nil
         ))
 
         let hiddenTokStr = "~\(UsageFormatter.compactTokens(audit.estimatedInputTokens))"
         let ratioSuffix: String = {
-            guard let r = audit.uncachedInputRatio(visibleUncachedInputTokens: visible.uncachedInputTokens), r.isFinite, r >= 0.05 else {
+            guard let r = audit.uncachedInputRatio(visibleUncachedInputTokens: visible.geminiUncachedInputTokens), r.isFinite, r >= 0.05 else {
                 return ""
             }
             return zh
@@ -435,7 +461,7 @@ struct SafetyAuditSectionView: View {
         ))
         rows.append(Tip.Row(
             zh ? "累计阻塞等待" : "Blocked latency",
-            formatBlockedDuration(audit.totalBlockedSeconds)
+            formatBlockedDuration(audit.totalBlockedSeconds, zh: zh)
         ))
 
         if let lastS3 = store.safetyAuditReport.lastStage3At, store.safetyAuditReport.lastStage3Chars > 0 {
@@ -458,8 +484,8 @@ struct SafetyAuditSectionView: View {
         }
 
         let note = zh
-            ? "只读解析本地 Antigravity 日志，按 ~3.8 字/token 估算；独立展示，不计入主统计。点击金额切换货币。"
-            : "Parsed read-only from local Antigravity logs (~3.8 chars/token). Shown separately from primary usage. Click the amount to switch currency."
+            ? "只读解析本地 Antigravity 日志，按 ~3.0 字/token 估算（S2 含 12K rubric）；S3 与主模型共享 Gemini 桶，S2 归属未证实故给出配额区间。点击金额切换货币。"
+            : "Parsed read-only from local logs (~3.0 chars/tok, +12K S2 rubric). S3 shares the Gemini quota bucket; S2 billing is unconfirmed, so quota drain is shown as a range. Click amount to switch currency."
 
         return Tip(
             title: zh ? "后台审查明细（\(windowTitle)）" : "Safety audit details (\(windowTitle))",
@@ -509,37 +535,78 @@ struct SafetyAuditSectionView: View {
         return "+\(preferences.formatMoneyCompact(audit.estimatedCostUSD))"
     }
 
-    private func estimatedQuotaDrainText(tab: SafetyAuditWindowTab, share: Double, zh: Bool) -> String? {
-        guard share.isFinite, share > 0.005 else { return nil }
+    private func estimatedQuotaDrainText(
+        tab: SafetyAuditWindowTab,
+        s3Share: Double,
+        totalShare: Double,
+        zh: Bool
+    ) -> String? {
+        guard totalShare.isFinite, totalShare > 0.005 else { return nil }
+        let bucket: QuotaBucketEvaluation?
+        let isWeekly: Bool
         switch tab {
         case .fiveHour:
-            guard let b = store.officialReport.primaryFiveHour, !b.isResetElapsed, b.usedFraction > 0 else { return nil }
-            let usedPct = b.usedFraction * 100.0
-            let drainPct = usedPct * share
-            return zh
-                ? String(format: "约 %.1f%%（占已用 %.1f%%）", drainPct, usedPct)
-                : String(format: "~%.1f%% (of %.1f%% used)", drainPct, usedPct)
+            bucket = store.officialReport.primaryFiveHour
+            isWeekly = false
         case .week:
-            guard let b = store.officialReport.primaryWeekly, !b.isResetElapsed, b.usedFraction > 0 else { return nil }
-            let usedPct = b.usedFraction * 100.0
-            let drainPct = usedPct * share
-            return zh
-                ? String(format: "约 %.1f%%（本周已用 %.1f%%）", drainPct, usedPct)
-                : String(format: "~%.1f%% (of %.1f%% weekly)", drainPct, usedPct)
+            bucket = store.officialReport.primaryWeekly
+            isWeekly = true
         case .today:
             return nil
         }
+        guard let b = bucket, !b.isResetElapsed, b.usedFraction > 0 else { return nil }
+        let usedPct = b.usedFraction * 100.0
+        let upperPct = usedPct * totalShare
+        let lowerPct = usedPct * (s3Share.isFinite ? max(0, s3Share) : 0)
+        let suffix = isWeekly
+            ? (zh ? String(format: "（本周已用 %.1f%%）", usedPct) : String(format: " (of %.1f%% weekly)", usedPct))
+            : (zh ? String(format: "（占已用 %.1f%%）", usedPct) : String(format: " (of %.1f%% used)", usedPct))
+
+        if lowerPct >= 0.05 && (upperPct - lowerPct) >= 0.1 {
+            return zh
+                ? String(format: "约 %.1f%%–%.1f%%%@", lowerPct, upperPct, suffix)
+                : String(format: "~%.1f%%–%.1f%%%@", lowerPct, upperPct, suffix)
+        }
+        if lowerPct < 0.05 {
+            return zh
+                ? String(format: "≤%.1f%%%@", upperPct, suffix)
+                : String(format: "≤%.1f%%%@", upperPct, suffix)
+        }
+        return zh
+            ? String(format: "约 %.1f%%%@", upperPct, suffix)
+            : String(format: "~%.1f%%%@", upperPct, suffix)
+    }
+
+    private func formatFailureBreakdown(_ byKind: [String: Int], zh: Bool) -> String {
+        let orderedKeys: [(String, String, String)] = [
+            ("429", "429", "429"),
+            ("5xx", "5xx", "5xx"),
+            ("4xx", "4xx", "4xx"),
+            ("timeout", "超时", "timeout"),
+            ("unmarshal", "解析", "unmarshal"),
+            ("canceled", "取消", "canceled"),
+            ("other", "其他", "other"),
+        ]
+        var parts: [String] = []
+        for (key, zhLabel, enLabel) in orderedKeys {
+            if let count = byKind[key], count > 0 {
+                parts.append("\(zh ? zhLabel : enLabel) \(count)")
+            }
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func alertLineText(audit: SafetyAuditWindowSummary, zh: Bool) -> String {
-        if audit.rateLimit429Count > 0 {
+        let breakdown = formatFailureBreakdown(audit.stage2FailByKind, zh: zh)
+        if audit.stage3ParentFallbackCalls > 0 {
+            let suffix = breakdown.isEmpty ? "" : (zh ? "（\(breakdown)）" : " (\(breakdown))")
             return zh
-                ? "触发 \(audit.rateLimit429Count) 次 429 强制升级 S3"
-                : "\(audit.rateLimit429Count) HTTP 429 fallback escalations"
+                ? "S2 失败触发 \(audit.stage3ParentFallbackCalls) 次强制升级 S3\(suffix)"
+                : "\(audit.stage3ParentFallbackCalls) S2 failure fallback escalations\(suffix)"
         }
         return zh
-            ? "S2 异常触发 \(audit.stage3ParentFallbackCalls) 次强制升级 S3"
-            : "\(audit.stage3ParentFallbackCalls) S2 failure fallback escalations"
+            ? "触发 \(audit.rateLimit429Count) 次 429 限流"
+            : "\(audit.rateLimit429Count) HTTP 429 rate limits"
     }
 
     private func compactChars(_ count: Int) -> String {
@@ -558,19 +625,19 @@ struct SafetyAuditSectionView: View {
         return Int((clamped * 100.0).rounded())
     }
 
-    private func formatBlockedDuration(_ seconds: Double) -> String {
-        guard seconds.isFinite else { return "0s" }
+    private func formatBlockedDuration(_ seconds: Double, zh: Bool) -> String {
+        guard seconds.isFinite && seconds > 0 else { return zh ? "0 秒" : "0s" }
         let total = max(0, Int(min(seconds.rounded(), Double(Int.max / 2))))
         if total < 60 {
-            return "\(total)s"
+            return zh ? "\(total) 秒" : "\(total)s"
         }
         let mins = total / 60
         let secs = total % 60
         if mins < 60 {
-            return "\(mins)m \(secs)s"
+            return zh ? "\(mins)分 \(secs)秒" : "\(mins)m \(secs)s"
         }
         let hrs = mins / 60
         let remMins = mins % 60
-        return "\(hrs)h \(remMins)m"
+        return zh ? "\(hrs)小时 \(remMins)分" : "\(hrs)h \(remMins)m"
     }
 }

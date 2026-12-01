@@ -987,6 +987,29 @@ struct UsageCoreSelfTest {
             check(mult > 1.5, "Expected burn multiplier > 1.5x, got \(mult)")
             check(SafetyAuditLogParser.isGemini4Model("Gemini 4 Neon (High)"), "Gemini 4 Neon must match")
             check(!SafetyAuditLogParser.isGemini4Model("claude-sonnet-4-5"), "Claude must not match Gemini 4")
+
+            // Verify 3.0 chars/tok + S2 12K rubric + unbilled 429/503 + lossless ms->us dedupe + Gemini-only visible denominator
+            let s2Billed = SafetyAuditEvent(t: 1_796_000_010.123456, s: .stage2, src: .desktop, trig: false, inChars: 15_000, outChars: 300, durMs: 300, model: "MODEL_TIER_FLASH_LITE")
+            let s2Rejected = SafetyAuditEvent(t: 1_796_000_011.123456, s: .stage2, src: .desktop, trig: false, inChars: 15_000, outChars: 0, durMs: 80, model: "MODEL_TIER_FLASH_LITE", rateLimited: true, fk: "429")
+            let expectedS2Cost = (14_110 * 0.30 + 2_890 * 0.03 + 100 * 2.50) / 1_000_000.0
+            check(abs(SafetyAuditLogParser.estimateEventCostUSD(s2Billed) - expectedS2Cost) < 1e-9, "S2 calibrated cost mismatch")
+            check(SafetyAuditLogParser.estimateEventCostUSD(s2Rejected) == 0, "Rejected 429 S2 call must be unbilled")
+            let legacyDup = SafetyAuditEvent(t: 1_796_000_010.123, s: .stage2, src: .desktop, trig: false, inChars: 15_000, outChars: 300, durMs: 300, model: "MODEL_TIER_FLASH_LITE")
+            let variantOld = SafetyAuditEvent(t: 1_796_000_012.654321, s: .stage3, src: .desktop, trig: false, inChars: 200_000, outChars: 41, durMs: 3000, model: "gemini-4-hydrogen-sonar", fallback: false)
+            let variantNew = SafetyAuditEvent(t: 1_796_000_012.654321, s: .stage3, src: .desktop, trig: false, inChars: 200_000, outChars: 41, durMs: 3000, model: "gemini-4-hydrogen-sonar", fallback: true)
+            let deduped = SafetyAuditMonitor.deduplicateLegacyMillisecondEvents([legacyDup, s2Billed, variantOld, variantNew])
+            check(deduped.removedCount == 2 && deduped.events.count == 2 && deduped.events.contains(variantNew), "Legacy ms & flag-variant duplicates must collapse cleanly")
+
+            // CODE_UNKNOWN followed by INTERNAL (code 500) must resolve to fk="5xx" and cost $0
+            var codeUnknownState = SafetyAuditLogParser.ParseState()
+            let codeUnknownLog = """
+            I1201 14:55:02.000000 104 llm_monitor.go:349] LLM Monitor sir_flash_lite: Starting evaluation
+            I1201 14:55:02.010000 104 llm_monitor.go:636] LLM Monitor sir_flash_lite: Trajectory formatted, length: 15000
+            E1201 14:55:02.180000 104 llm_monitor.go:695] LLM_MONITOR_LLM_CALL_FAILED_CODE_UNKNOWN
+            I1201 14:55:02.200000 105 runner.go:961] Monitor sir_flash_lite FINISHED: triggered=false, reason="Failed: INTERNAL (code 500)", duration=200ms
+            """ + "\n"
+            let codeUnknownEvents = SafetyAuditLogParser.parseChunk(codeUnknownLog, source: .desktop, referenceDate: now, state: &codeUnknownState)
+            check(codeUnknownEvents.count == 1 && codeUnknownEvents[0].fk == "5xx" && SafetyAuditLogParser.estimateEventCostUSD(codeUnknownEvents[0]) == 0, "CODE_UNKNOWN + (code 500) must classify as unbilled 5xx")
         }
 
         runner.runCase("S5: Bilingual formatting, NaN safety, and VersionedJSONFileStore guards") {

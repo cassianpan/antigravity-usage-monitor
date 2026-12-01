@@ -1149,13 +1149,13 @@ final class UsageMonitorStore {
 
     func safetyAuditMenuBarSample() -> (text: String, hex: UInt32) {
         let audit = safetyAuditReport.fiveHour
-        let visible = localReport.fiveHour.estimatedCostUSD
+        let visible = localReport.fiveHour.geminiCostUSD
         guard audit.hasCloudOverhead else {
             return ("1.0×", 0x5EC27B)
         }
         let share = audit.overheadShare(visibleCostUSD: visible)
         let hex: UInt32
-        if audit.rateLimit429Count > 0 || share >= 0.35 {
+        if audit.rateLimit429Count > 0 || audit.stage3ParentFallbackCalls > 0 || share >= 0.35 {
             hex = 0xE5584F
         } else if share >= 0.15 || audit.stage3Calls > 0 {
             hex = 0xE3A24B

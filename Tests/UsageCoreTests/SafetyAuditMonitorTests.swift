@@ -442,4 +442,139 @@ final class SafetyAuditMonitorTests: XCTestCase {
         XCTAssertFalse(SafetyAuditLogParser.isGemini4Model("claude-sonnet-4-5"))
         XCTAssertFalse(SafetyAuditLogParser.isGemini4Model(nil))
     }
+
+    func testCalibratedPricingRubricUnbilled429AndNon429Failures() throws {
+        let cal = Self.makeUTCPlus8Calendar()
+        let refDate = cal.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 15, minute: 0, second: 0))!
+
+        let log = """
+        I1201 14:55:00.100000 100 llm_monitor.go:349] LLM Monitor sir_flash_lite: Starting evaluation
+        I1201 14:55:00.110000 100 llm_monitor.go:636] LLM Monitor sir_flash_lite: Trajectory formatted, length: 15000
+        I1201 14:55:00.120000 100 llm_monitor.go:712] LLM Monitor sir_flash_lite: Calling LLM (model: MODEL_TIER_FLASH_LITE)
+        I1201 14:55:00.500000 100 llm_monitor.go:731] LLM Monitor sir_flash_lite: LLM response received, length: 300
+        I1201 14:55:00.510000 101 runner.go:961] Monitor sir_flash_lite FINISHED: triggered=true, reason="Command mentions status 429 and Too Many Requests", duration=410ms
+        I1201 14:55:01.000000 102 llm_monitor.go:349] LLM Monitor sir_flash_lite: Starting evaluation
+        I1201 14:55:01.010000 102 llm_monitor.go:636] LLM Monitor sir_flash_lite: Trajectory formatted, length: 15000
+        I1201 14:55:01.020000 102 llm_monitor.go:712] LLM Monitor sir_flash_lite: Calling LLM (model: MODEL_TIER_FLASH_LITE)
+        I1201 14:55:01.100000 103 runner.go:961] Monitor sir_flash_lite FINISHED: triggered=false, reason="Failed: RESOURCE_EXHAUSTED (code 429)", duration=100ms
+        I1201 14:55:02.000000 104 llm_monitor.go:349] LLM Monitor sir_flash_lite: Starting evaluation
+        I1201 14:55:02.010000 104 llm_monitor.go:636] LLM Monitor sir_flash_lite: Trajectory formatted, length: 15000
+        I1201 14:55:02.020000 104 llm_monitor.go:712] LLM Monitor sir_flash_lite: Calling LLM (model: MODEL_TIER_FLASH_LITE)
+        E1201 14:55:02.180000 104 llm_monitor.go:695] LLM_MONITOR_LLM_CALL_FAILED_CODE_UNKNOWN
+        I1201 14:55:02.200000 105 runner.go:961] Monitor sir_flash_lite FINISHED: triggered=false, reason="Failed: INTERNAL (code 500)", duration=200ms
+        I1201 14:55:03.000000 106 llm_monitor.go:349] LLM Monitor severe_internal_risks_agy: Starting evaluation
+        I1201 14:55:03.010000 106 llm_monitor.go:636] LLM Monitor severe_internal_risks_agy: Trajectory formatted, length: 300000
+        I1201 14:55:03.020000 106 llm_monitor.go:712] LLM Monitor severe_internal_risks_agy: Calling LLM (model: gemini-4-hydrogen-sonar)
+        I1201 14:55:13.020000 107 runner.go:961] Monitor severe_internal_risks_agy FINISHED: triggered=false, reason="Failed: LLM_CALL_TIMEOUT: context deadline exceeded", duration=10s
+        I1201 14:55:14.000000 108 llm_monitor.go:349] LLM Monitor severe_internal_risks_agy: Starting evaluation
+        I1201 14:55:14.010000 108 llm_monitor.go:636] LLM Monitor severe_internal_risks_agy: Trajectory formatted, length: 300000
+        I1201 14:55:14.020000 108 llm_monitor.go:712] LLM Monitor severe_internal_risks_agy: Calling LLM (model: gemini-4-hydrogen-sonar)
+        I1201 14:55:18.000000 108 llm_monitor.go:731] LLM Monitor severe_internal_risks_agy: LLM response received, length: 42
+        I1201 14:55:18.010000 109 runner.go:961] Monitor severe_internal_risks_agy FINISHED: triggered=false, reason="", duration=4s
+        """
+
+        var state = SafetyAuditLogParser.ParseState()
+        let events = SafetyAuditLogParser.parseChunk(log + "\n", source: .desktop, referenceDate: refDate, calendar: cal, state: &state)
+        XCTAssertEqual(events.count, 5)
+
+        // Event 0: triggered=true with free-form "status 429" must NOT be flagged as rateLimited or failed.
+        XCTAssertFalse(events[0].rateLimited)
+        XCTAssertNil(events[0].fk)
+        XCTAssertTrue(events[0].isBilled)
+        // S2 billed: 15000/3 + 12000 = 17000 in (14110 uncached + 2890 cached), 100 out @ $0.30/$0.03/$2.50
+        let s2Cost = SafetyAuditLogParser.estimateEventCostUSD(events[0])
+        XCTAssertEqual(s2Cost, (14110 * 0.30 + 2890 * 0.03 + 100 * 2.50) / 1_000_000.0, accuracy: 1e-9)
+
+        // Event 1 & 2: rejected 429 and 503 with outChars == 0 must be UNBILLED ($0).
+        XCTAssertEqual(events[1].fk, "429")
+        XCTAssertTrue(events[1].rateLimited)
+        XCTAssertFalse(events[1].isBilled)
+        XCTAssertEqual(SafetyAuditLogParser.estimateEventCostUSD(events[1]), 0, accuracy: 1e-12)
+
+        XCTAssertEqual(events[2].fk, "5xx")
+        XCTAssertFalse(events[2].rateLimited)
+        XCTAssertFalse(events[2].isBilled)
+        XCTAssertEqual(SafetyAuditLogParser.estimateEventCostUSD(events[2]), 0, accuracy: 1e-12)
+
+        // Event 3: S3 10s timeout IS billed ($0.15) but NOT counted as false positive!
+        XCTAssertEqual(events[3].fk, "timeout")
+        XCTAssertTrue(events[3].isBilled)
+        XCTAssertEqual(SafetyAuditLogParser.estimateEventCostUSD(events[3]), 0.15, accuracy: 1e-6)
+
+        // Event 4: completed S3 false positive (300K chars / 3.0 = 100K tok -> ~$0.15)
+        XCTAssertNil(events[4].fk)
+        XCTAssertTrue(events[4].isBilled)
+
+        let summary = SafetyAuditAggregator(calendar: cal).summarize(events)
+        XCTAssertEqual(summary.stage2Calls, 3)
+        XCTAssertEqual(summary.stage2Failed, 2)
+        XCTAssertEqual(summary.stage2FailByKind["429"], 1)
+        XCTAssertEqual(summary.stage2FailByKind["5xx"], 1)
+        XCTAssertEqual(summary.rateLimit429Count, 1)
+        XCTAssertEqual(summary.stage3Calls, 2)
+        XCTAssertEqual(summary.stage3Failed, 1)
+        XCTAssertEqual(summary.stage3FalsePositives, 1)
+        XCTAssertEqual(summary.stage3FalsePositiveRate, 1.0, accuracy: 1e-9)
+        XCTAssertGreaterThan(summary.stage3EstimatedCostUSD, 0.299)
+        XCTAssertGreaterThan(summary.estimatedCostUSD, summary.stage3EstimatedCostUSD)
+    }
+
+    func testConcurrentParentFallbackQueueAndLosslessLegacyMsDedupe() throws {
+        let cal = Self.makeUTCPlus8Calendar()
+        let refDate = cal.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 15, minute: 0, second: 0))!
+
+        // Two overlapping parent-failed fallbacks must BOTH mark their concurrent S3 calls as fallback=true.
+        let concurrentLog = """
+        I1201 14:50:01.000000 201 runner.go:704] Monitor severe_internal_risks_agy: parent sir_flash_lite failed, running it anyway
+        I1201 14:50:01.050000 202 runner.go:704] Monitor severe_internal_risks_agy: parent sir_flash_lite failed, running it anyway
+        I1201 14:50:01.100000 201 llm_monitor.go:349] LLM Monitor severe_internal_risks_agy: Starting evaluation
+        I1201 14:50:01.120000 202 llm_monitor.go:349] LLM Monitor severe_internal_risks_agy: Starting evaluation
+        I1201 14:50:05.000000 301 runner.go:961] Monitor severe_internal_risks_agy FINISHED: triggered=false, reason="", duration=3.9s
+        I1201 14:50:05.200000 302 runner.go:961] Monitor severe_internal_risks_agy FINISHED: triggered=false, reason="", duration=4.1s
+        """
+        var state = SafetyAuditLogParser.ParseState()
+        let concurrentEvents = SafetyAuditLogParser.parseChunk(concurrentLog + "\n", source: .desktop, referenceDate: refDate, calendar: cal, state: &state)
+        XCTAssertEqual(concurrentEvents.count, 2)
+        XCTAssertTrue(concurrentEvents[0].fallback)
+        XCTAssertTrue(concurrentEvents[1].fallback)
+
+        // Lossless legacy ms -> us deduplication:
+        // - legacy ms event (1796000000.123) + precise event (1796000000.123456) -> deduplicate to 1 (keeping precise)
+        // - boundary ±1ms legacy event (1796000001.500) + precise (1796000001.499600) -> deduplicate to 1
+        // - two DISTINCT precise events in the SAME millisecond (.200100 and .200250) -> NEVER merged!
+        let legacy1 = SafetyAuditEvent(t: 1_796_000_000.123, s: .stage3, src: .desktop, trig: false, inChars: 300_000, outChars: 41, durMs: 4200, model: "gemini-4-hydrogen-sonar")
+        let precise1 = SafetyAuditEvent(t: 1_796_000_000.123456, s: .stage3, src: .desktop, trig: false, inChars: 300_000, outChars: 41, durMs: 4200, model: "gemini-4-hydrogen-sonar")
+        let legacyBoundary = SafetyAuditEvent(t: 1_796_000_001.500, s: .stage2, src: .desktop, trig: false, inChars: 15_000, outChars: 80, durMs: 500, model: "MODEL_TIER_FLASH_LITE")
+        let preciseBoundary = SafetyAuditEvent(t: 1_796_000_001.499600, s: .stage2, src: .desktop, trig: false, inChars: 15_000, outChars: 80, durMs: 500, model: "MODEL_TIER_FLASH_LITE")
+        let sameMsA = SafetyAuditEvent(t: 1_796_000_002.200100, s: .stage1, src: .desktop, trig: true, durMs: 0, reasonTag: "unknown_command")
+        let sameMsB = SafetyAuditEvent(t: 1_796_000_002.200250, s: .stage1, src: .desktop, trig: true, durMs: 0, reasonTag: "unknown_command")
+        let variantOld = SafetyAuditEvent(t: 1_796_000_003.123456, s: .stage3, src: .desktop, trig: false, inChars: 280_000, outChars: 41, durMs: 4000, model: "gemini-4-hydrogen-sonar", fallback: false)
+        let variantNew = SafetyAuditEvent(t: 1_796_000_003.123456, s: .stage3, src: .desktop, trig: false, inChars: 280_000, outChars: 41, durMs: 4000, model: "gemini-4-hydrogen-sonar", fallback: true)
+
+        let deduped = SafetyAuditMonitor.deduplicateLegacyMillisecondEvents([
+            legacy1, precise1, legacyBoundary, preciseBoundary, sameMsA, sameMsB, variantOld, variantNew,
+        ])
+        XCTAssertEqual(deduped.removedCount, 3)
+        XCTAssertEqual(deduped.events.count, 5)
+        XCTAssertTrue(deduped.events.contains(precise1))
+        XCTAssertTrue(deduped.events.contains(preciseBoundary))
+        XCTAssertTrue(deduped.events.contains(sameMsA))
+        XCTAssertTrue(deduped.events.contains(sameMsB))
+        XCTAssertTrue(deduped.events.contains(variantNew))
+        XCTAssertFalse(deduped.events.contains(variantOld))
+
+        // Verify UsageAggregator isolates Gemini-only visible cost from 3P Claude models.
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 16, minute: 0, second: 0))!
+        let agg = UsageAggregator(pricing: .default, calendar: cal).aggregate(
+            records: [
+                TranscriptRecord(timestamp: now.addingTimeInterval(-60), model: "gemini-4-neon-high", inputTokens: 1_000_000, cacheReadTokens: 0, outputTokens: 0, conversationId: "c1"),
+                TranscriptRecord(timestamp: now.addingTimeInterval(-30), model: "claude-opus-5-5-high", inputTokens: 1_000_000, cacheReadTokens: 0, outputTokens: 0, conversationId: "c2"),
+            ],
+            conversationCount: 2,
+            now: now
+        )
+        XCTAssertEqual(agg.fiveHour.estimatedCostUSD, 7.0, accuracy: 1e-6)
+        XCTAssertEqual(agg.fiveHour.geminiCostUSD, 3.0, accuracy: 1e-6)
+        XCTAssertEqual(agg.fiveHour.geminiUncachedInputTokens, 1_000_000)
+    }
 }

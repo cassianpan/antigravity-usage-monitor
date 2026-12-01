@@ -2,6 +2,7 @@ import {
   clamp01,
   escapeHtml,
   extractSessionNeedle,
+  formatCompactChars,
   formatCompactTokens,
   formatCountdown,
   formatDuration,
@@ -703,6 +704,43 @@ function renderQuotaSection(
   </section>`;
 }
 
+function formatAuditFailureBreakdown(
+  byKind: Record<string, number> | undefined,
+  zh: boolean,
+): string {
+  if (!byKind) return '';
+  const ordered: Array<[string, string, string]> = [
+    ['429', '429', '429'],
+    ['5xx', '5xx', '5xx'],
+    ['4xx', '4xx', '4xx'],
+    ['timeout', '超时', 'timeout'],
+    ['unmarshal', '解析', 'unmarshal'],
+    ['canceled', '取消', 'canceled'],
+    ['other', '其他', 'other'],
+  ];
+  const parts: string[] = [];
+  for (const [key, zhLabel, enLabel] of ordered) {
+    const count = Math.round(safeFinite(byKind[key]));
+    if (count > 0) {
+      parts.push(`${zh ? zhLabel : enLabel} ${count}`);
+    }
+  }
+  return parts.join(' · ');
+}
+
+function formatAuditMultiplier(
+  win: SafetyAuditWindowPayload,
+  hasCloudOverhead: boolean,
+  currency: Currency,
+  cnyRate: number,
+): string {
+  if (!hasCloudOverhead) return '1.00×';
+  if (win.burnMultiplier !== null && Number.isFinite(win.burnMultiplier)) {
+    return formatMultiplier(win.burnMultiplier);
+  }
+  return `+${formatMoneyCompact(win.estimatedExtraCostUSD, currency, cnyRate)}`;
+}
+
 function renderSafetyAuditSection(
   payload: DashboardPayload,
   state: UIState,
@@ -728,30 +766,40 @@ function renderSafetyAuditSection(
   const rate429Count = Math.max(0, Math.round(safeFinite(win.rateLimit429Count)));
   const fallbackCount = Math.max(0, Math.round(safeFinite(win.stage3ParentFallbackCalls)));
   const s3Calls = Math.max(0, Math.round(safeFinite(win.stage3Calls)));
+  const s3Failed = Math.max(0, Math.round(safeFinite(win.stage3Failed)));
+  const s3Completed = Math.max(0, s3Calls - s3Failed);
   const s2Calls = Math.max(0, Math.round(safeFinite(win.stage2Calls)));
+  const s2AvgChars = Math.max(
+    0,
+    Math.round(
+      safeFinite(
+        win.stage2AvgChars ??
+          (s2Calls > 0 && typeof win.stage2InputChars === 'number'
+            ? Math.floor(win.stage2InputChars / s2Calls)
+            : 0),
+      ),
+    ),
+  );
   const s3FP = Math.max(0, Math.round(safeFinite(win.stage3FalsePositives)));
-  const fpRate = s3Calls > 0 ? s3FP / s3Calls : 0;
+  const fpPctInt = s3Completed > 0 ? Math.round(clamp01(s3FP / s3Completed) * 100) : null;
   const s3AvgChars = Math.max(0, Math.round(safeFinite(win.stage3AvgChars)));
   const blockedSeconds = Math.max(0, safeFinite(win.totalBlockedSeconds));
   const blocked = formatDuration(blockedSeconds, lang);
+  const hasCloudOverhead = s2Calls > 0 || s3Calls > 0 || rate429Count > 0;
 
   const hiddenShare = clamp01(win.hiddenShare);
   const sharePctInt = Math.round(hiddenShare * 100);
-  const hasMultiplier =
-    win.burnMultiplier !== null && Number.isFinite(win.burnMultiplier);
-  const multiplierNum = hasMultiplier ? (win.burnMultiplier as number) : 1;
+  const multDisplay = formatAuditMultiplier(win, hasCloudOverhead, currency, cnyRate);
 
-  const sevLevel: LevelKey =
-    rate429Count > 0 ||
-    fallbackCount > 0 ||
-    hiddenShare >= 0.35 ||
-    (hasMultiplier && multiplierNum >= 1.5)
+  const sevLevel: LevelKey = !hasCloudOverhead
+    ? 'safe'
+    : rate429Count > 0 || fallbackCount > 0 || hiddenShare >= 0.35
       ? 'crit'
-      : hiddenShare >= 0.15 || s3Calls > 0 || (hasMultiplier && multiplierNum >= 1.2)
+      : hiddenShare >= 0.15 || s3Calls > 0
         ? 'warn'
         : 'safe';
 
-  const multClass = !hasMultiplier ? 'muted' : `lvl-${sevLevel}`;
+  const multClass = `lvl-${sevLevel}`;
   const dotClass =
     sevLevel === 'crit'
       ? 'live-dot live-dot-danger'
@@ -785,44 +833,52 @@ function renderSafetyAuditSection(
   const costStr = `+${formatMoney(win.estimatedExtraCostUSD, currency, cnyRate)}`;
   const collapsed = isSectionCollapsed(state, 'safety-audit');
   const collapsedInlineSummary = collapsed
-    ? `<span class="collapsed-summary mono" data-tip-key="audit" data-tip-align="trailing">
-        <span class="${dotClass}"></span>
-        <span class="${multClass}" style="font-weight:620">${escapeHtml(
-          formatMultiplier(win.burnMultiplier),
-        )}</span>
-        <span class="subtle">·</span>
-        <span class="${rate429Count > 0 ? 'lvl-crit' : 'subtle'}">${escapeHtml(
-          rate429Count > 0 ? `429×${rate429Count}` : costStr,
-        )}</span>
-      </span>`
+    ? !hasCloudOverhead
+      ? `<span class="collapsed-summary mono" data-tip-key="audit" data-tip-align="trailing">
+          <span class="lvl-safe" style="font-weight:560">1.00×</span>
+        </span>`
+      : `<span class="collapsed-summary mono" data-tip-key="audit" data-tip-align="trailing">
+          <span class="${dotClass}"></span>
+          <span class="${multClass}" style="font-weight:620">${escapeHtml(multDisplay)}</span>
+          <span class="subtle">·</span>
+          <span class="${rate429Count > 0 ? 'lvl-crit' : 'subtle'}">${escapeHtml(
+            rate429Count > 0 ? `429×${rate429Count}` : costStr,
+          )}</span>
+        </span>`
     : '';
 
+  const fpText = fpPctInt !== null ? `${fpPctInt}%` : '--';
+  const s3FailSuffix =
+    s3Failed > 0
+      ? zh
+        ? `（失败 ${s3Failed}）`
+        : ` (${s3Failed} err)`
+      : '';
   const leftFoot =
     s3Calls > 0
       ? zh
-        ? `S3 ${s3Calls} 次 · 误报 ${escapeHtml(formatPercent(fpRate, 0))} · 均 ${escapeHtml(
-            formatCompactTokens(s3AvgChars),
+        ? `S3 ${s3Calls} 次 · 误报 ${escapeHtml(fpText)}${escapeHtml(s3FailSuffix)} · 均 ${escapeHtml(
+            formatCompactChars(s3AvgChars),
           )}`
-        : `S3 ${s3Calls} · ${escapeHtml(formatPercent(fpRate, 0))} FP · avg ${escapeHtml(
-            formatCompactTokens(s3AvgChars),
+        : `S3 ${s3Calls} · ${escapeHtml(fpText)} FP${escapeHtml(s3FailSuffix)} · avg ${escapeHtml(
+            formatCompactChars(s3AvgChars),
           )}`
       : zh
-        ? `S2 预检 ${s2Calls} 次`
-        : `S2 ${s2Calls} checks`;
+        ? `S2 预检 ${s2Calls} 次 · 均 ${escapeHtml(formatCompactChars(s2AvgChars))}`
+        : `S2 ${s2Calls} checks · avg ${escapeHtml(formatCompactChars(s2AvgChars))}`;
 
   const hasEscalationAlert = rate429Count > 0 || fallbackCount > 0;
-  const rightFoot = `~${escapeHtml(formatCompactTokens(win.estimatedInputTokens))} tok${
-    !hasEscalationAlert && blockedSeconds >= 1 ? ` · ${escapeHtml(blocked)}` : ''
-  }`;
+  const rightFoot = `~${escapeHtml(formatCompactTokens(win.estimatedInputTokens))} tok`;
 
+  const failureBreakdown = formatAuditFailureBreakdown(win.stage2FailByKind, zh);
   const alertLineText =
-    rate429Count > 0
+    fallbackCount > 0
       ? zh
-        ? `触发 ${rate429Count} 次 429 强制升级 S3`
-        : `${rate429Count} HTTP 429 fallback escalations`
+        ? `S2 失败触发 ${fallbackCount} 次强制升级 S3${failureBreakdown ? `（${failureBreakdown}）` : ''}`
+        : `${fallbackCount} S2 failure fallback escalations${failureBreakdown ? ` (${failureBreakdown})` : ''}`
       : zh
-        ? `S2 异常触发 ${fallbackCount} 次强制升级 S3`
-        : `${fallbackCount} S2 failure fallback escalations`;
+        ? `触发 ${rate429Count} 次 429 限流`
+        : `${rate429Count} HTTP 429 rate limits`;
 
   const alertRowHtml = hasEscalationAlert
     ? `<div class="audit-alert-row">
@@ -839,7 +895,16 @@ function renderSafetyAuditSection(
 
   const expandedBody = collapsed
     ? ''
-    : `<div class="audit-tip-zone" data-tip-key="audit" data-tip-align="center">
+    : !hasCloudOverhead
+      ? `<div class="audit-tip-zone" data-tip-key="audit" data-tip-align="center">
+          <div class="audit-hero">
+            <span class="subtle" style="font-size:11px">${escapeHtml(
+              zh ? '当前窗口无后台安全审查消耗' : 'No background safety audit burn in this window',
+            )}</span>
+            <span class="lvl-safe mono" style="font-size:11.5px;font-weight:560">1.00×</span>
+          </div>
+        </div>`
+      : `<div class="audit-tip-zone" data-tip-key="audit" data-tip-align="center">
       <div class="audit-hero">
         <div class="audit-left">
           <span>${escapeHtml(zh ? '额外消耗' : 'Extra burn')}</span>
@@ -848,7 +913,7 @@ function renderSafetyAuditSection(
           )}</span>
         </div>
         <span class="${multClass} mono" style="font-size:13px;font-weight:660">${escapeHtml(
-          formatMultiplier(win.burnMultiplier),
+          multDisplay,
         )}</span>
       </div>
       <div class="dual-bar-track" role="img" aria-label="${escapeHtml(
@@ -2166,16 +2231,32 @@ export function resolveHoverTip(
     const s1Total = Math.max(0, Math.round(safeFinite(win.stage1Total)));
     const s1Trig = Math.max(0, Math.round(safeFinite(win.stage1Triggered)));
     const s2Calls = Math.max(0, Math.round(safeFinite(win.stage2Calls)));
+    const s2Failed = Math.max(0, Math.round(safeFinite(win.stage2Failed)));
+    const s2TotalChars = Math.max(0, Math.round(safeFinite(win.stage2InputChars)));
     const s3Calls = Math.max(0, Math.round(safeFinite(win.stage3Calls)));
+    const s3Failed = Math.max(0, Math.round(safeFinite(win.stage3Failed)));
+    const s3Completed = Math.max(0, s3Calls - s3Failed);
     const s3FP = Math.max(0, Math.round(safeFinite(win.stage3FalsePositives)));
     const s3Avg = Math.max(0, Math.round(safeFinite(win.stage3AvgChars)));
+    const s3TotalChars = Math.max(
+      0,
+      Math.round(safeFinite(win.stage3InputChars ?? s3Avg * s3Calls)),
+    );
     const rate429 = Math.max(0, Math.round(safeFinite(win.rateLimit429Count)));
     const fallback = Math.max(0, Math.round(safeFinite(win.stage3ParentFallbackCalls)));
+    const hasCloudOverhead = s2Calls > 0 || s3Calls > 0 || rate429 > 0;
     const hiddenShare = clamp01(win.hiddenShare);
-    const multText = formatMultiplier(win.burnMultiplier);
-    const extraStr = `+${formatMoney(win.estimatedExtraCostUSD, currency, cnyRate)} (${multText})`;
-    const sevTone: 'safe' | 'warn' | 'crit' =
-      rate429 > 0 || fallback > 0 || hiddenShare >= 0.35
+    const hiddenShareS3 =
+      typeof win.hiddenShareS3 === 'number' && Number.isFinite(win.hiddenShareS3)
+        ? clamp01(win.hiddenShareS3)
+        : hiddenShare;
+    const multText = formatAuditMultiplier(win, hasCloudOverhead, currency, cnyRate);
+    const extraStr = hasCloudOverhead
+      ? `+${formatMoney(win.estimatedExtraCostUSD, currency, cnyRate)} (${multText})`
+      : `${formatMoney(0, currency, cnyRate)} (1.00×)`;
+    const sevTone: 'safe' | 'warn' | 'crit' = !hasCloudOverhead
+      ? 'safe'
+      : rate429 > 0 || fallback > 0 || hiddenShare >= 0.35
         ? 'crit'
         : hiddenShare >= 0.15 || s3Calls > 0
           ? 'warn'
@@ -2189,40 +2270,69 @@ export function resolveHoverTip(
       },
     ];
 
-    if (hiddenShare > 0.005 && payload.officialQuota.hasSnapshot) {
-      const targetKind = state.auditWindow === '5h' ? 'fiveHour' : state.auditWindow === 'week' ? 'weekly' : null;
+    if (hasCloudOverhead && hiddenShare > 0.005 && payload.officialQuota.hasSnapshot) {
+      const targetKind =
+        state.auditWindow === '5h' ? 'fiveHour' : state.auditWindow === 'week' ? 'weekly' : null;
       if (targetKind) {
         const primary = payload.officialQuota.buckets.find(
           (b) => quotaGroupKey(b.bucketId) === 'gemini' && b.windowKind === targetKind,
         );
         if (primary && !primary.isResetElapsed && clamp01(primary.usedFraction) > 0) {
           const usedPct = clamp01(primary.usedFraction) * 100;
-          const drainPct = usedPct * hiddenShare;
+          const upperPct = usedPct * hiddenShare;
+          const lowerPct = usedPct * hiddenShareS3;
+          const suffix =
+            targetKind === 'weekly'
+              ? zh
+                ? `（本周已用 ${usedPct.toFixed(1)}%）`
+                : ` (of ${usedPct.toFixed(1)}% weekly)`
+              : zh
+                ? `（占已用 ${usedPct.toFixed(1)}%）`
+                : ` (of ${usedPct.toFixed(1)}% used)`;
+          const drainText =
+            lowerPct >= 0.05 && upperPct - lowerPct >= 0.1
+              ? zh
+                ? `约 ${lowerPct.toFixed(1)}%–${upperPct.toFixed(1)}%${suffix}`
+                : `~${lowerPct.toFixed(1)}%–${upperPct.toFixed(1)}%${suffix}`
+              : lowerPct < 0.05
+                ? `≤${upperPct.toFixed(1)}%${suffix}`
+                : zh
+                  ? `约 ${upperPct.toFixed(1)}%${suffix}`
+                  : `~${upperPct.toFixed(1)}%${suffix}`;
           rows.push({
             label: zh ? '估算多消耗配额' : 'Est. quota drain',
-            value: zh
-              ? `约 ${drainPct.toFixed(1)}%（占已用 ${usedPct.toFixed(1)}%）`
-              : `~${drainPct.toFixed(1)}% (of ${usedPct.toFixed(1)}% used)`,
+            value: drainText,
           });
         }
       }
     }
 
-    const fpStr = s3Calls > 0 ? formatPercent(s3FP / s3Calls, 0) : '--';
+    const fpStr = s3Completed > 0 ? `${Math.round(clamp01(s3FP / s3Completed) * 100)}%` : '--';
+    const s3FailSuffix =
+      s3Failed > 0 ? (zh ? `（失败 ${s3Failed}）` : ` (${s3Failed} err)`) : '';
     rows.push({
       label: zh ? 'S3 深度复审' : 'Stage 3 deep audit',
-      value: zh ? `${s3Calls} 次 · 误报 ${fpStr}` : `${s3Calls} · ${fpStr} FP`,
+      value: zh
+        ? `${s3Calls} 次 · 误报 ${fpStr}${s3FailSuffix}`
+        : `${s3Calls} · ${fpStr} FP${s3FailSuffix}`,
       separated: true,
     });
-    if (s3Calls > 0 && s3Avg > 0) {
+    if (s3Calls > 0) {
       rows.push({
-        label: zh ? 'S3 平均输入' : 'S3 avg chars',
-        value: zh ? `${formatCompactTokens(s3Avg)} 字` : `${formatCompactTokens(s3Avg)} chars`,
+        label: zh ? 'S3 均长 / 总字符' : 'S3 avg / total chars',
+        value: `${formatCompactChars(s3Avg)} / ${formatCompactChars(s3TotalChars)}`,
       });
     }
     rows.push({
       label: zh ? 'S2 云端预检' : 'Stage 2 pre-check',
-      value: zh ? `${s2Calls} 次` : `${s2Calls}`,
+      value:
+        s2TotalChars > 0
+          ? zh
+            ? `${s2Calls} 次 · ${formatCompactChars(s2TotalChars)}`
+            : `${s2Calls} · ${formatCompactChars(s2TotalChars)}`
+          : zh
+            ? `${s2Calls} 次`
+            : `${s2Calls}`,
     });
     if (s1Total > 0 || s1Trig > 0) {
       rows.push({
@@ -2230,17 +2340,25 @@ export function resolveHoverTip(
         value: zh ? `${s1Trig} / ${s1Total} 次` : `${s1Trig} / ${s1Total}`,
       });
     }
-    if (rate429 > 0 || fallback > 0) {
-      rows.push({
-        label: zh ? '429 / 强制降级' : '429 / forced fallback',
-        value: zh ? `${rate429} / ${fallback} 次` : `${rate429} / ${fallback}`,
-        tone: 'crit',
-      });
-    }
+    const failBreakdown = formatAuditFailureBreakdown(win.stage2FailByKind, zh);
+    const failCountBase = zh ? `${s2Failed} / ${fallback} 次` : `${s2Failed} / ${fallback}`;
+    rows.push({
+      label: zh ? 'S2 失败 / 强制升级 S3' : 'S2 failures / forced S3',
+      value: failBreakdown ? `${failCountBase} (${failBreakdown})` : failCountBase,
+      tone: rate429 > 0 || fallback > 0 || s2Failed > 0 ? 'crit' : undefined,
+    });
 
+    const ratioSuffix =
+      typeof win.uncachedInputRatio === 'number' &&
+      Number.isFinite(win.uncachedInputRatio) &&
+      win.uncachedInputRatio >= 0.05
+        ? zh
+          ? ` (${win.uncachedInputRatio.toFixed(1)}× 可见)`
+          : ` (${win.uncachedInputRatio.toFixed(1)}× visible)`
+        : '';
     rows.push({
       label: zh ? '隐藏未缓存输入' : 'Hidden uncached input',
-      value: `~${formatCompactTokens(win.estimatedInputTokens)} tok`,
+      value: `~${formatCompactTokens(win.estimatedInputTokens)}${ratioSuffix}`,
       tone: safeFinite(win.estimatedInputTokens) > 0 ? 'warn' : undefined,
       separated: true,
     });
@@ -2248,6 +2366,15 @@ export function resolveHoverTip(
       label: zh ? '累计阻塞等待' : 'Blocked latency',
       value: formatDuration(Math.max(0, safeFinite(win.totalBlockedSeconds)), lang),
     });
+
+    if (payload.safetyAudit.lastStage3At && safeFinite(payload.safetyAudit.lastStage3Chars) > 0) {
+      const age = formatRelativeTime(payload.safetyAudit.lastStage3At, lang);
+      const chars = formatCompactChars(payload.safetyAudit.lastStage3Chars ?? 0);
+      rows.push({
+        label: zh ? '最近一次 S3' : 'Latest Stage 3',
+        value: zh ? `${age} · ${chars} 字` : `${age} · ${chars} chars`,
+      });
+    }
 
     const fullReasons = (win.topStage1Reasons ?? [])
       .map(normalizeStage1Reason)
@@ -2270,8 +2397,8 @@ export function resolveHoverTip(
       title: zh ? `后台审查明细（${winTitle}）` : `Safety audit details (${winTitle})`,
       rows,
       note: zh
-        ? '只读解析本地 Antigravity 日志（~3.8 字/token 估算），独立展示，不计入主统计。'
-        : 'Parsed read-only from local Antigravity logs (~3.8 chars/token), shown separately.',
+        ? '只读解析本地 Antigravity 日志，按 ~3.0 字/token 估算（S2 含 12K rubric）；S3 与主模型共享 Gemini 桶，S2 归属未证实故给出配额区间。'
+        : 'Parsed read-only from local logs (~3.0 chars/tok, +12K S2 rubric). S3 shares the Gemini quota bucket; S2 billing is unconfirmed, so quota drain is shown as a range.',
     };
   }
 

@@ -123,6 +123,21 @@ export function formatCompactTokens(count: number): string {
   return `${rounded}`;
 }
 
+export function formatCompactChars(count: number): string {
+  const safe = safeFinite(count, 0);
+  const rounded = Math.trunc(safe);
+  const sign = rounded < 0 ? '-' : '';
+  const absCount = Math.abs(rounded);
+
+  if (absCount >= 1_000_000) {
+    return `${sign}${(absCount / 1_000_000).toFixed(2)}M`;
+  }
+  if (absCount >= 1_000) {
+    return `${sign}${Math.round(absCount / 1_000)}K`;
+  }
+  return `${rounded}`;
+}
+
 export function formatPercent(fraction: number, decimals = 0): string {
   const clamped = clamp01(fraction);
   if (decimals <= 0) {
@@ -138,6 +153,9 @@ export function formatMultiplier(multiplier: number | null | undefined): string 
   }
   if (!Number.isFinite(multiplier) || multiplier < 1) {
     return '1.00×';
+  }
+  if (multiplier >= 10) {
+    return `${multiplier.toFixed(1)}×`;
   }
   return `${multiplier.toFixed(2)}×`;
 }

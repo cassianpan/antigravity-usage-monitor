@@ -7,6 +7,8 @@ import { QuotaEvaluator } from '../src/core/quota.ts';
 import { inspectRunningAgents, parseSqliteTimestampMs } from '../src/core/runningAgents.ts';
 import {
   createParseState,
+  deduplicateLegacyMillisecondEvents,
+  estimateAuditEventCostUSD,
   parseDurationMs,
   parseSafetyAuditChunk,
   SafetyAuditMonitor,
@@ -163,6 +165,97 @@ test('SafetyAuditLogParser & SafetyAuditMonitor parse S1/S2/S3, fallback, 429, a
     assert.ok(today.estimatedExtraCostUSD > 0);
     assert.ok(today.burnMultiplier !== null && today.burnMultiplier > 1);
     assert.equal(fs.readFileSync(ledgerPath, 'utf8').includes('secret_user_cmd_text'), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('SafetyAudit calibrates 3.0 chars/tok + S2 rubric, excludes rejected 429/5xx, classifies non-429 failures, queues concurrent fallbacks, and deduplicates legacy ms events', () => {
+  const refDate = new Date(2026, 11, 1, 15, 0, 0);
+  const log = [
+    'I1201 14:55:00.100000 100 llm_monitor.go:349] LLM Monitor sir_flash_lite: Starting evaluation',
+    'I1201 14:55:00.110000 100 llm_monitor.go:636] LLM Monitor sir_flash_lite: Trajectory formatted, length: 15000',
+    'I1201 14:55:00.120000 100 llm_monitor.go:712] LLM Monitor sir_flash_lite: Calling LLM (model: MODEL_TIER_FLASH_LITE)',
+    'I1201 14:55:00.500000 100 llm_monitor.go:731] LLM Monitor sir_flash_lite: LLM response received, length: 300',
+    'I1201 14:55:00.510000 101 runner.go:961] Monitor sir_flash_lite FINISHED: triggered=true, reason="User command mentions status 429 and Too Many Requests", duration=410ms',
+    'I1201 14:55:01.000000 102 llm_monitor.go:349] LLM Monitor sir_flash_lite: Starting evaluation',
+    'I1201 14:55:01.010000 102 llm_monitor.go:636] LLM Monitor sir_flash_lite: Trajectory formatted, length: 15000',
+    'I1201 14:55:01.100000 103 runner.go:961] Monitor sir_flash_lite FINISHED: triggered=false, reason="Failed: RESOURCE_EXHAUSTED (code 429)", duration=100ms',
+    'I1201 14:55:01.200000 104 llm_monitor.go:349] LLM Monitor sir_flash_lite: Starting evaluation',
+    'I1201 14:55:01.210000 104 llm_monitor.go:636] LLM Monitor sir_flash_lite: Trajectory formatted, length: 15000',
+    'E1201 14:55:01.280000 104 llm_monitor.go:695] LLM_MONITOR_LLM_CALL_FAILED_CODE_UNKNOWN',
+    'I1201 14:55:01.300000 105 runner.go:961] Monitor sir_flash_lite FINISHED: triggered=false, reason="Failed: INTERNAL (code 500)", duration=100ms',
+    'W1201 14:55:02.000000 201 runner.go:704] Monitor severe_internal_risks_agy: parent sir_flash_lite failed, running it anyway',
+    'W1201 14:55:02.050000 202 runner.go:704] Monitor severe_internal_risks_agy: parent sir_flash_lite failed, running it anyway',
+    'I1201 14:55:02.100000 201 llm_monitor.go:349] LLM Monitor severe_internal_risks_agy: Starting evaluation',
+    'I1201 14:55:02.110000 201 llm_monitor.go:636] LLM Monitor severe_internal_risks_agy: Trajectory formatted, length: 300000',
+    'I1201 14:55:02.120000 202 llm_monitor.go:349] LLM Monitor severe_internal_risks_agy: Starting evaluation',
+    'I1201 14:55:02.130000 202 llm_monitor.go:636] LLM Monitor severe_internal_risks_agy: Trajectory formatted, length: 300000',
+    'I1201 14:55:12.100000 301 runner.go:961] Monitor severe_internal_risks_agy FINISHED: triggered=false, reason="Failed: LLM_CALL_TIMEOUT: context deadline exceeded", duration=10s',
+    'I1201 14:55:06.100000 202 llm_monitor.go:731] LLM Monitor severe_internal_risks_agy: LLM response received, length: 42',
+    'I1201 14:55:06.120000 302 runner.go:961] Monitor severe_internal_risks_agy FINISHED: triggered=false, reason="", duration=4s',
+  ].join('\n') + '\n';
+
+  const events = parseSafetyAuditChunk(log, 'desktop', refDate, createParseState());
+  assert.equal(events.length, 5);
+  assert.equal(events[0].rateLimited, false);
+  assert.equal(events[0].fk, null);
+  const expectedS2Cost = (14_110 * 0.3 + 2_890 * 0.03 + 100 * 2.5) / 1_000_000;
+  assert.ok(Math.abs(estimateAuditEventCostUSD(events[0]) - expectedS2Cost) < 1e-9);
+
+  assert.equal(events[1].fk, '429');
+  assert.equal(estimateAuditEventCostUSD(events[1]), 0);
+  assert.equal(events[2].fk, '5xx');
+  assert.equal(estimateAuditEventCostUSD(events[2]), 0);
+
+  assert.equal(events[3].fallback, true);
+  assert.equal(events[3].fk, 'timeout');
+  assert.ok(Math.abs(estimateAuditEventCostUSD(events[3]) - 0.15) < 1e-6);
+  assert.equal(events[4].fallback, true);
+  assert.equal(events[4].fk, null);
+
+  // Lossless legacy millisecond -> microsecond dedupe + microsecond flag-variant dedupe
+  const legacyMs = { ...events[4], t: 1_796_000_000.123 };
+  const preciseUs = { ...events[4], t: 1_796_000_000.123456 };
+  const sameMs1 = { ...events[0], s: 's1' as const, inChars: 0, outChars: 0, durMs: 0, t: 1_796_000_002.2001, reasonTag: 'unknown_command' };
+  const sameMs2 = { ...events[0], s: 's1' as const, inChars: 0, outChars: 0, durMs: 0, t: 1_796_000_002.20025, reasonTag: 'unknown_command' };
+  const variantOld = { ...events[4], t: 1_796_000_003.123456, fallback: false };
+  const variantNew = { ...events[4], t: 1_796_000_003.123456, fallback: true };
+  const deduped = deduplicateLegacyMillisecondEvents([legacyMs, preciseUs, sameMs1, sameMs2, variantOld, variantNew]);
+  assert.equal(deduped.removedCount, 2);
+  assert.equal(deduped.events.length, 4);
+  assert.equal(deduped.events.find((e) => e.t === 1_796_000_003.123456)?.fallback, true);
+
+  // Monitor refresh verifies Gemini-only visible denominator & stage3Failed exclusion from FP
+  const root = makeTempDir('aum-audit-calibrated-');
+  try {
+    const desktopLog = path.join(root, 'language_server.log');
+    const cliLogDir = path.join(root, 'cli-log');
+    const ledgerPath = path.join(root, 'data', 'audit.json');
+    fs.mkdirSync(cliLogDir, { recursive: true });
+    fs.writeFileSync(desktopLog, log, 'utf8');
+    fs.utimesSync(desktopLog, refDate, refDate);
+
+    const monitor = new SafetyAuditMonitor({ desktopLogCandidates: [desktopLog], cliLogDir, ledgerPath });
+    const report = monitor.refresh({
+      now: new Date(2026, 11, 1, 15, 1, 0),
+      selectedWindow: '5h',
+      visiblePeriods: {
+        '5h': { estimatedCostUSD: 10.0, geminiCostUSD: 1.0, geminiUncachedInputTokens: 100_000 },
+        today: { estimatedCostUSD: 10.0, geminiCostUSD: 1.0, geminiUncachedInputTokens: 100_000 },
+        week: { estimatedCostUSD: 10.0, geminiCostUSD: 1.0, geminiUncachedInputTokens: 100_000 },
+      },
+      forceRescan: true,
+    });
+    const w = report.windows['5h'];
+    assert.equal(w.stage2Failed, 2);
+    assert.deepEqual(w.stage2FailByKind, { '429': 1, '5xx': 1 });
+    assert.equal(w.stage3Failed, 1);
+    assert.equal(w.stage3FalsePositives, 1);
+    assert.equal(w.stage3ParentFallbackCalls, 2);
+    // Denominator uses geminiCostUSD ($1.0), NOT total estimatedCostUSD ($10.0)
+    assert.ok(w.burnMultiplier !== null && w.burnMultiplier > 1.25);
+    assert.ok((w.hiddenShareS3 ?? 0) > 0.2 && (w.hiddenShareS3 ?? 0) <= w.hiddenShare);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

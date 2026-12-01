@@ -254,19 +254,29 @@ public struct UsageAggregator: Sendable {
         var output = 0
         var costUSD = 0.0
         var savingsUSD = 0.0
+        var geminiCostUSD = 0.0
+        var geminiUncached = 0
         var unpriced = Set<String>()
 
         for record in records {
             uncached += record.inputTokens
             cacheRead += record.cacheReadTokens
             output += record.outputTokens
+            let isGemini = PricingCatalog.isGeminiQuotaFamily(record.model)
+            if isGemini {
+                geminiUncached += record.inputTokens
+            }
 
             if let price = pricing.price(for: record.model, at: record.timestamp) {
-                costUSD += price.costUSD(
+                let recCost = price.costUSD(
                     uncachedInput: record.inputTokens,
                     cacheRead: record.cacheReadTokens,
                     output: record.outputTokens
                 )
+                costUSD += recCost
+                if isGemini {
+                    geminiCostUSD += recCost
+                }
                 savingsUSD += price.cacheSavingsUSD(
                     cacheRead: record.cacheReadTokens,
                     uncachedInput: record.inputTokens
@@ -283,7 +293,9 @@ public struct UsageAggregator: Sendable {
             requestCount: records.count,
             estimatedCostUSD: costUSD,
             cacheSavingsUSD: savingsUSD,
-            unpricedModels: unpriced.sorted()
+            unpricedModels: unpriced.sorted(),
+            geminiCostUSD: geminiCostUSD,
+            geminiUncachedInputTokens: geminiUncached
         )
     }
 

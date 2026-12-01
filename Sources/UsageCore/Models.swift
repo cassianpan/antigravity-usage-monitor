@@ -48,6 +48,10 @@ public struct UsageWindowSummary: Sendable, Equatable {
     public let estimatedCostUSD: Double
     public let cacheSavingsUSD: Double
     public let unpricedModels: [String]
+    /// Estimated visible API-equivalent cost for Gemini quota-family models only (excluding Claude/GPT 3P models).
+    public let geminiCostUSD: Double
+    /// Visible uncached input tokens for Gemini quota-family models only.
+    public let geminiUncachedInputTokens: Int
 
     public init(
         uncachedInputTokens: Int = 0,
@@ -56,7 +60,9 @@ public struct UsageWindowSummary: Sendable, Equatable {
         requestCount: Int = 0,
         estimatedCostUSD: Double = 0,
         cacheSavingsUSD: Double = 0,
-        unpricedModels: [String] = []
+        unpricedModels: [String] = [],
+        geminiCostUSD: Double = 0,
+        geminiUncachedInputTokens: Int = 0
     ) {
         self.uncachedInputTokens = uncachedInputTokens
         self.cacheReadTokens = cacheReadTokens
@@ -65,6 +71,8 @@ public struct UsageWindowSummary: Sendable, Equatable {
         self.estimatedCostUSD = estimatedCostUSD
         self.cacheSavingsUSD = cacheSavingsUSD
         self.unpricedModels = unpricedModels
+        self.geminiCostUSD = geminiCostUSD
+        self.geminiUncachedInputTokens = geminiUncachedInputTokens
     }
 
     public var totalInputTokens: Int {
