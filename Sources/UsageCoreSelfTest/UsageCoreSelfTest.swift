@@ -1145,11 +1145,24 @@ struct UsageCoreSelfTest {
             let updatedServer = try String(contentsOf: targetDir.appendingPathComponent("dist/server.mjs"), encoding: .utf8)
             check(updatedServer == "// v0.2.1", "Updated server.mjs content mismatch")
 
-            // Sibling plugin must survive uninstall
+            // Sibling plugin and sibling data must survive uninstall while own plugin_data is wiped
             let sibling = pluginsDir.appendingPathComponent("other-plugin", isDirectory: true)
+            let ownPluginData = tmp.appendingPathComponent(".gemini/antigravity/plugin_data/antigravity-usage-monitor", isDirectory: true)
+            let siblingPluginData = tmp.appendingPathComponent(".gemini/antigravity/plugin_data/other-plugin", isDirectory: true)
             try fm.createDirectory(at: sibling, withIntermediateDirectories: true)
+            try fm.createDirectory(at: ownPluginData, withIntermediateDirectories: true)
+            try fm.createDirectory(at: siblingPluginData, withIntermediateDirectories: true)
+            try "{}".write(to: ownPluginData.appendingPathComponent("preferences.json"), atomically: true, encoding: .utf8)
+            try "keep".write(to: siblingPluginData.appendingPathComponent("keep.json"), atomically: true, encoding: .utf8)
+
             try inst2.uninstall()
-            check(!inst2.status().isInstalled && fm.fileExists(atPath: sibling.path), "Uninstall must remove only target plugin")
+            check(
+                !inst2.status().isInstalled
+                    && !fm.fileExists(atPath: ownPluginData.path)
+                    && fm.fileExists(atPath: sibling.path)
+                    && fm.fileExists(atPath: siblingPluginData.path),
+                "Uninstall must remove target plugin and own plugin_data while keeping siblings"
+            )
 
             // Symlink attack rejection
             let decoy = tmp.appendingPathComponent("decoy", isDirectory: true)

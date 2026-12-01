@@ -10,6 +10,7 @@ import {
   createUsageMonitorServer,
   DASHBOARD_RESOURCE_URI,
   MCP_APP_MIME_TYPE,
+  startUninstallWatchdog,
 } from '../src/server.ts';
 import type { DashboardPayload } from '../src/shared/types.ts';
 
@@ -232,6 +233,30 @@ test('MCP server exposes required tools, _meta entrypoints/visibility, resource,
 
     await client.close();
     await server.close();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('startUninstallWatchdog triggers cleanup callback promptly when plugin.json is removed', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aum-watchdog-'));
+  try {
+    const manifestPath = path.join(root, 'plugin.json');
+    fs.writeFileSync(manifestPath, '{"name":"antigravity-usage-monitor"}\n', 'utf8');
+
+    let triggered = 0;
+    const stop = startUninstallWatchdog({
+      manifestPath,
+      intervalMs: 250,
+      onUninstalled: () => {
+        triggered += 1;
+      },
+    });
+
+    fs.unlinkSync(manifestPath);
+    await new Promise((resolve) => setTimeout(resolve, 420));
+    stop();
+    assert.equal(triggered, 1);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

@@ -106,10 +106,24 @@ final class AntigravityPluginInstallerTests: XCTestCase {
         let entries = try fm.contentsOfDirectory(atPath: pluginsDir.path)
         XCTAssertFalse(entries.contains(where: { $0.hasPrefix(".staging-") || $0.hasPrefix(".backup-") }))
 
-        // Uninstall must remove only targetDir and leave sibling plugin untouched
+        // Create plugin_data, plugin-data, and sibling plugin data to verify thorough yet scoped uninstall
+        let pluginDataDir = tmp.appendingPathComponent(".gemini/antigravity/plugin_data/antigravity-usage-monitor", isDirectory: true)
+        let cliDataDir = tmp.appendingPathComponent(".gemini/antigravity/plugin-data/antigravity-usage-monitor", isDirectory: true)
+        let siblingDataDir = tmp.appendingPathComponent(".gemini/antigravity/plugin_data/other-plugin", isDirectory: true)
+        try fm.createDirectory(at: pluginDataDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: cliDataDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: siblingDataDir, withIntermediateDirectories: true)
+        try "{}".write(to: pluginDataDir.appendingPathComponent("preferences.json"), atomically: true, encoding: .utf8)
+        try "{}".write(to: cliDataDir.appendingPathComponent("usage-monitor-ledger-v1.json"), atomically: true, encoding: .utf8)
+        try "keep".write(to: siblingDataDir.appendingPathComponent("keep.json"), atomically: true, encoding: .utf8)
+
+        // Uninstall must remove targetDir + own plugin_data/plugin-data and leave sibling plugin & sibling data untouched
         try installerV2.uninstall()
         XCTAssertFalse(installerV2.status().isInstalled)
+        XCTAssertFalse(fm.fileExists(atPath: pluginDataDir.path))
+        XCTAssertFalse(fm.fileExists(atPath: cliDataDir.path))
         XCTAssertTrue(fm.fileExists(atPath: siblingPlugin.appendingPathComponent("marker.txt").path))
+        XCTAssertTrue(fm.fileExists(atPath: siblingDataDir.appendingPathComponent("keep.json").path))
     }
 
     func testRejectsMissingBundledFilesAndSymlinkAttacks() throws {

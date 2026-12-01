@@ -11,7 +11,8 @@
     "typecheck": "tsc --noEmit",
     "build:server": "node scripts/build-server.mjs",
     "test": "node --experimental-strip-types --test tests/*.test.ts",
-    "install:local": "node scripts/install-local.mjs"
+    "install:local": "node scripts/install-local.mjs",
+    "uninstall:local": "node scripts/uninstall-local.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.1",

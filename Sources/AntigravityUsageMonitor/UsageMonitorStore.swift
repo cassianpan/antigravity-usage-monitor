@@ -1031,9 +1031,16 @@ final class UsageMonitorStore {
             case .success(let updated):
                 self.pluginStatus = updated
                 self.pluginFeedbackIsError = false
-                self.pluginFeedback = zh
-                    ? "已卸载 Antigravity 插件（用户偏好与历史账本已保留）。"
-                    : "Uninstalled Antigravity plugin (plugin data preserved)."
+                let isAntigravityOpen = self.runningProcesses.contains(where: { $0.name == "Antigravity" })
+                if isAntigravityOpen {
+                    self.pluginFeedback = zh
+                        ? "已卸载插件并清空本地缓存。检测到 Antigravity 正在运行，在 IDE 中执行一次 Developer: Reload Window（或重启 Antigravity）即可清除侧边栏残留图标。"
+                        : "Uninstalled plugin and cleared local cache. Since Antigravity is running, run Developer: Reload Window (or restart Antigravity) to clear the cached sidebar icon."
+                } else {
+                    self.pluginFeedback = zh
+                        ? "已卸载插件并清空本地缓存。"
+                        : "Uninstalled plugin and cleared local cache."
+                }
             case .failure(let error):
                 self.pluginFeedbackIsError = true
                 let detail: String

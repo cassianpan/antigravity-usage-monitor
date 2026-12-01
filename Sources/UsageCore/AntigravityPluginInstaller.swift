@@ -93,15 +93,20 @@ public struct AntigravityPluginInstaller: Sendable {
 
     public let installDirectory: URL
     public let bundledSourceDirectory: URL?
+    public let pluginDataDirectories: [URL]
     private let nodeDetector: @Sendable () -> Bool
     private let renameOperation: @Sendable (String, String) -> Int32
 
     public init(
         installDirectory: URL = AntigravityPluginInstaller.defaultInstallDirectory,
-        bundledSourceDirectory: URL? = AntigravityPluginInstaller.defaultBundledSourceDirectory
+        bundledSourceDirectory: URL? = AntigravityPluginInstaller.defaultBundledSourceDirectory,
+        pluginDataDirectories: [URL]? = nil
     ) {
-        self.installDirectory = installDirectory.standardizedFileURL
+        let standardizedInstall = installDirectory.standardizedFileURL
+        self.installDirectory = standardizedInstall
         self.bundledSourceDirectory = bundledSourceDirectory?.standardizedFileURL
+        self.pluginDataDirectories = (pluginDataDirectories ?? Self.derivePluginDataDirectories(from: standardizedInstall))
+            .map(\.standardizedFileURL)
         self.nodeDetector = { Self.locateNodeBinary() != nil }
         self.renameOperation = { oldPath, newPath in Darwin.rename(oldPath, newPath) }
     }
@@ -109,13 +114,39 @@ public struct AntigravityPluginInstaller: Sendable {
     internal init(
         installDirectory: URL,
         bundledSourceDirectory: URL?,
+        pluginDataDirectories: [URL]? = nil,
         nodeDetector: @escaping @Sendable () -> Bool,
         renameOperation: @escaping @Sendable (String, String) -> Int32 = { Darwin.rename($0, $1) }
     ) {
-        self.installDirectory = installDirectory.standardizedFileURL
+        let standardizedInstall = installDirectory.standardizedFileURL
+        self.installDirectory = standardizedInstall
         self.bundledSourceDirectory = bundledSourceDirectory?.standardizedFileURL
+        self.pluginDataDirectories = (pluginDataDirectories ?? Self.derivePluginDataDirectories(from: standardizedInstall))
+            .map(\.standardizedFileURL)
         self.nodeDetector = nodeDetector
         self.renameOperation = renameOperation
+    }
+
+    /// Derives `${PLUGIN_DATA}` (`plugin_data/<name>`) and CLI fallback (`plugin-data/<name>`)
+    /// when `installDirectory` follows `<home>/.gemini/config/plugins/<name>`.
+    public static func derivePluginDataDirectories(from installDir: URL) -> [URL] {
+        let pluginName = installDir.lastPathComponent
+        guard !pluginName.isEmpty, pluginName != "/", pluginName != ".", pluginName != ".." else {
+            return []
+        }
+        let pluginsDir = installDir.deletingLastPathComponent()
+        let configDir = pluginsDir.deletingLastPathComponent()
+        let geminiDir = configDir.deletingLastPathComponent()
+        guard pluginsDir.lastPathComponent == "plugins",
+              configDir.lastPathComponent == "config",
+              geminiDir.lastPathComponent == ".gemini" else {
+            return []
+        }
+        let antigravityDir = geminiDir.appendingPathComponent("antigravity", isDirectory: true)
+        return [
+            antigravityDir.appendingPathComponent("plugin_data/\(pluginName)", isDirectory: true),
+            antigravityDir.appendingPathComponent("plugin-data/\(pluginName)", isDirectory: true),
+        ]
     }
 
     public var pluginsParentDirectory: URL {
@@ -252,25 +283,120 @@ public struct AntigravityPluginInstaller: Sendable {
         let parentDir = pluginsParentDirectory
         try ensureNotSymlinkAndDirectoryIfExists(parentDir)
 
+        var removedAnything = false
         var targetStat = stat()
-        guard lstat(installDirectory.path, &targetStat) == 0 else {
+        if lstat(installDirectory.path, &targetStat) == 0 {
+            if (targetStat.st_mode & S_IFMT) == S_IFLNK {
+                throw AntigravityPluginInstallerError.symlinkRejected(path: installDirectory.path)
+            }
+            guard (targetStat.st_mode & S_IFMT) == S_IFDIR else {
+                throw AntigravityPluginInstallerError.invalidTarget("目标路径不是插件目录")
+            }
+            do {
+                try FileManager.default.removeItem(at: installDirectory)
+                removedAnything = true
+            } catch {
+                throw AntigravityPluginInstallerError.ioError(error.localizedDescription)
+            }
+        } else if errno != ENOENT {
+            throw AntigravityPluginInstallerError.ioError(String(cString: strerror(errno)))
+        }
+
+        for dataDir in pluginDataDirectories {
+            if try removePluginDataDirectoryIfPresent(dataDir) {
+                removedAnything = true
+            }
+        }
+
+        guard removedAnything else {
+            throw AntigravityPluginInstallerError.notInstalled
+        }
+
+        terminateOrphanedPluginServerProcesses()
+    }
+
+    private func removePluginDataDirectoryIfPresent(_ dataDir: URL) throws -> Bool {
+        let name = dataDir.lastPathComponent
+        guard !name.isEmpty, name != "/", name != ".", name != ".." else {
+            throw AntigravityPluginInstallerError.invalidTarget(dataDir.path)
+        }
+
+        // Guard `.gemini/antigravity/plugin_data` ancestor chain against symlinks.
+        let dataParent = dataDir.deletingLastPathComponent()
+        let antigravityDir = dataParent.deletingLastPathComponent()
+        let geminiDir = antigravityDir.deletingLastPathComponent()
+        if geminiDir.lastPathComponent == ".gemini" {
+            try ensureNotSymlinkAndDirectoryIfExists(geminiDir)
+        }
+        if antigravityDir.lastPathComponent == "antigravity" {
+            try ensureNotSymlinkAndDirectoryIfExists(antigravityDir)
+        }
+        try ensureNotSymlinkAndDirectoryIfExists(dataParent)
+
+        var dataStat = stat()
+        guard lstat(dataDir.path, &dataStat) == 0 else {
             if errno == ENOENT {
-                throw AntigravityPluginInstallerError.notInstalled
+                return false
             }
             throw AntigravityPluginInstallerError.ioError(String(cString: strerror(errno)))
         }
 
-        if (targetStat.st_mode & S_IFMT) == S_IFLNK {
-            throw AntigravityPluginInstallerError.symlinkRejected(path: installDirectory.path)
+        if (dataStat.st_mode & S_IFMT) == S_IFLNK {
+            throw AntigravityPluginInstallerError.symlinkRejected(path: dataDir.path)
         }
-        guard (targetStat.st_mode & S_IFMT) == S_IFDIR else {
-            throw AntigravityPluginInstallerError.invalidTarget("目标路径不是插件目录")
+        guard (dataStat.st_mode & S_IFMT) == S_IFDIR else {
+            throw AntigravityPluginInstallerError.invalidTarget("插件数据路径不是目录：\(dataDir.path)")
         }
 
         do {
-            try FileManager.default.removeItem(at: installDirectory)
+            try FileManager.default.removeItem(at: dataDir)
+            return true
         } catch {
             throw AntigravityPluginInstallerError.ioError(error.localizedDescription)
+        }
+    }
+
+    /// Best-effort `SIGTERM` for any orphaned `node <installDirectory>/dist/server.mjs` process owned by the current user.
+    private func terminateOrphanedPluginServerProcesses() {
+        let serverScriptPath = installDirectory.appendingPathComponent("dist/server.mjs", isDirectory: false).path
+        guard !serverScriptPath.isEmpty else { return }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/ps")
+        proc.arguments = ["-axo", "pid=,uid=,command="]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+        } catch {
+            return
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0,
+              let output = String(data: data, encoding: .utf8) else {
+            return
+        }
+
+        let currentUID = getuid()
+        let selfPID = getpid()
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            let parts = trimmed.split(maxSplits: 2, omittingEmptySubsequences: true, whereSeparator: { $0 == " " || $0 == "\t" })
+            guard parts.count == 3,
+                  let pid = pid_t(parts[0]),
+                  let uid = uid_t(parts[1]),
+                  pid > 1,
+                  pid != selfPID,
+                  uid == currentUID else {
+                continue
+            }
+            let command = String(parts[2])
+            if command.contains(serverScriptPath) {
+                _ = Darwin.kill(pid, SIGTERM)
+            }
         }
     }
 

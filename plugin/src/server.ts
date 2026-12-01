@@ -472,13 +472,54 @@ export function parseDataDirArg(argv: string[]): string | undefined {
   return undefined;
 }
 
+export function startUninstallWatchdog(options: {
+  manifestPath: string;
+  intervalMs?: number;
+  onUninstalled: () => void | Promise<void>;
+}): () => void {
+  const intervalMs = Math.max(250, options.intervalMs ?? 2500);
+  // Only arm the watchdog if plugin.json existed when the server booted.
+  if (fs.lstatSync(options.manifestPath, { throwIfNoEntry: false }) === undefined) {
+    return () => {};
+  }
+  let stopping = false;
+  const timer = setInterval(() => {
+    if (stopping) return;
+    const st = fs.lstatSync(options.manifestPath, { throwIfNoEntry: false });
+    if (st === undefined) {
+      stopping = true;
+      clearInterval(timer);
+      void Promise.resolve(options.onUninstalled()).catch(() => {});
+    }
+  }, intervalMs);
+  timer.unref();
+  return () => {
+    stopping = true;
+    clearInterval(timer);
+  };
+}
+
 async function main(): Promise<void> {
   const dataDir = parseDataDirArg(process.argv.slice(2));
+  const selfDir = path.dirname(fileURLToPath(import.meta.url));
+  const manifestPath = path.resolve(selfDir, '..', 'plugin.json');
   const { server } = createUsageMonitorServer({
     pathOptions: { dataDir },
+    serverDir: selfDir,
   });
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  startUninstallWatchdog({
+    manifestPath,
+    onUninstalled: async () => {
+      try {
+        await server.close();
+      } catch {
+        // ignore shutdown errors
+      }
+      process.exit(0);
+    },
+  });
 }
 
 const isEntrypoint = (() => {
