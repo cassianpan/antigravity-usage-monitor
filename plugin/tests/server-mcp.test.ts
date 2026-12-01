@@ -41,9 +41,9 @@ test('plugin.json and mcp_config.json strictly follow Antigravity plugin schema'
   assert.equal(manifest.name, 'antigravity-usage-monitor');
   assert.equal(manifest.displayName, 'Antigravity Usage Monitor');
   assert.equal(manifest.version, '0.2.0');
-  assert.equal(manifest.logo, 'assets/logo.svg');
+  assert.equal(manifest.logo, 'assets/brand-logo.svg');
   assert.ok(Array.isArray(manifest.suggestedPrompts) && manifest.suggestedPrompts.length === 3);
-  assert.ok(fs.existsSync(path.join(pluginRoot, 'assets', 'logo.svg')));
+  assert.ok(fs.existsSync(path.join(pluginRoot, 'assets', 'brand-logo.svg')));
 
   const mcpConfig = JSON.parse(
     fs.readFileSync(path.join(pluginRoot, 'mcp_config.json'), 'utf8'),

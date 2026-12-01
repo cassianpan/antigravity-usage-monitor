@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="aumBrandGrad" x1="20" y1="18" x2="108" y2="110" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7AB8FF"/>
+      <stop offset="52%" stop-color="#4F8CFF"/>
+      <stop offset="100%" stop-color="#7361FA"/>
+    </linearGradient>
+  </defs>
+  <path d="M90 18.97Q73.94 61.34 109.03 90Q66.66 73.94 38 109.03Q54.06 66.66 18.97 38Q61.34 54.06 90 18.97Z" fill="url(#aumBrandGrad)"/>
+</svg>

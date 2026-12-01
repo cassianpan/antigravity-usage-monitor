@@ -32,11 +32,11 @@ export const WIDE_BREAKPOINT_PX = 680;
 
 /**
  * Exact match for `BrandMarkView` + `FourPointStarShape` in `Theme.swift`:
- * 4-point star with `r * 0.14` quadratic Bezier control points rotated +30°,
+ * Pre-baked +30° clockwise rotated `r * 0.14` quadratic Bezier 4-point star,
  * filled with `#7AB8FF → #4F8CFF → #7361FA` linear gradient.
  */
 function renderBrandMark(gradId: string): string {
-  return `<svg class="brand-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><defs><linearGradient id="${gradId}" x1="3" y1="3" x2="21" y2="21" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#7AB8FF"/><stop offset="50%" stop-color="#4F8CFF"/><stop offset="100%" stop-color="#7361FA"/></linearGradient></defs><g transform="rotate(30 12 12)"><path d="M12 2Q13.4 10.6 22 12Q13.4 13.4 12 22Q10.6 13.4 2 12Q10.6 10.6 12 2Z" fill="url(#${gradId})"/></g></svg>`;
+  return `<svg class="brand-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><defs><linearGradient id="${gradId}" x1="3.5" y1="3.3" x2="20.5" y2="20.7" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#7AB8FF"/><stop offset="52%" stop-color="#4F8CFF"/><stop offset="100%" stop-color="#7361FA"/></linearGradient></defs><path d="M17 3.34Q13.91 11.49 20.66 17Q12.51 13.91 7 20.66Q10.09 12.51 3.34 7Q11.49 10.09 17 3.34Z" fill="url(#${gradId})"/></svg>`;
 }
 
 /** SF Symbol `arrow.clockwise` */
@@ -59,6 +59,11 @@ function renderChevron(collapsed: boolean): string {
   return `<svg class="chevron${collapsed ? ' is-collapsed' : ''}" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5L6 8l3.5-3.5"/></svg>`;
 }
 
+/** Matches `LimitsSectionView.swift` unused group chevron (`0deg` down collapsed -> `180deg` up expanded) */
+function renderGroupChevron(expanded: boolean): string {
+  return `<svg class="chevron${expanded ? ' is-flipped' : ''}" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5L6 8l3.5-3.5"/></svg>`;
+}
+
 type LevelKey = 'safe' | 'lime' | 'warn' | 'orange' | 'crit';
 
 /** Exact 5-step `Palette.levelHex(for:overPace:)` from `Theme.swift` */
@@ -71,19 +76,41 @@ function quotaLevelKey(fraction: number, overPace = false): LevelKey {
   return 'safe';
 }
 
-function quotaLevelCssVar(key: LevelKey): string {
+function quotaLevelBarVar(key: LevelKey): string {
   switch (key) {
     case 'crit':
-      return 'var(--aum-critical)';
+      return 'var(--aum-bar-critical)';
     case 'orange':
-      return 'var(--aum-orange)';
+      return 'var(--aum-bar-orange)';
     case 'warn':
-      return 'var(--aum-warning)';
+      return 'var(--aum-bar-warning)';
     case 'lime':
-      return 'var(--aum-lime)';
+      return 'var(--aum-bar-lime)';
     case 'safe':
-      return 'var(--aum-safe-green)';
+      return 'var(--aum-bar-safe)';
   }
+}
+
+/** Exact `ThinBar` fill from `Theme.swift`: 5-step level color + crimson segment past safeLine when exceeded */
+function renderQuotaBarFill(
+  usedFrac: number,
+  safeFrac: number | null,
+  isOverPace: boolean,
+  isResetElapsed = false,
+): string {
+  if (isResetElapsed) {
+    return `<div class="bar-fill bar-lvl-safe" style="width:${(usedFrac * 100).toFixed(1)}%"></div>`;
+  }
+  const baseLevel = quotaLevelKey(usedFrac, false);
+  if (isOverPace && safeFrac !== null && usedFrac > safeFrac && usedFrac > 0) {
+    const splitPct = Math.max(0, Math.min(100, (safeFrac / usedFrac) * 100)).toFixed(1);
+    const baseVar = quotaLevelBarVar(baseLevel);
+    return `<div class="bar-fill" style="width:${(usedFrac * 100).toFixed(
+      1,
+    )}%;background:linear-gradient(to right,${baseVar} 0% ${splitPct}%,var(--aum-bar-critical) ${splitPct}% 100%)"></div>`;
+  }
+  const finalLevel = isOverPace ? 'crit' : baseLevel;
+  return `<div class="bar-fill bar-lvl-${finalLevel}" style="width:${(usedFrac * 100).toFixed(1)}%"></div>`;
 }
 
 /** Exact `PlanTagView` tier capsule from `Theme.swift` */
@@ -330,16 +357,12 @@ function renderQuotaBucketRow(
   const pctLevel: LevelKey = bucket.isResetElapsed
     ? 'safe'
     : quotaLevelKey(usedFrac, bucket.isOverPace);
-  const baseBarLevel: LevelKey = quotaLevelKey(usedFrac, false);
-
-  let barStyle = `width:${(usedFrac * 100).toFixed(1)}%`;
-  let barClass = `bar-fill bar-lvl-${bucket.isOverPace ? 'crit' : baseBarLevel}`;
-  if (bucket.isOverPace && safeFrac !== null && usedFrac > safeFrac && usedFrac > 0) {
-    const splitPct = Math.max(0, Math.min(100, (safeFrac / usedFrac) * 100)).toFixed(1);
-    const baseVar = quotaLevelCssVar(baseBarLevel);
-    barClass = 'bar-fill';
-    barStyle = `width:${(usedFrac * 100).toFixed(1)}%;background:linear-gradient(to right,${baseVar} 0% ${splitPct}%,var(--aum-critical) ${splitPct}% 100%)`;
-  }
+  const barFillHtml = renderQuotaBarFill(
+    usedFrac,
+    safeFrac,
+    bucket.isOverPace,
+    bucket.isResetElapsed,
+  );
 
   const resetText = formatBucketReset(bucket, lang, false);
   const paceLabel =
@@ -372,7 +395,7 @@ function renderQuotaBucketRow(
     </div>
     <div class="bar-wrap" title="${escapeHtml(paceLabel)}">
       <div class="bar-track">
-        <div class="${barClass}" style="${barStyle}"></div>
+        ${barFillHtml}
       </div>
       ${safeMarkerHtml}
     </div>
@@ -461,7 +484,7 @@ function renderQuotaSection(
                 </span>
                 <span class="collapsed-summary mono subtle">
                   <span>${escapeHtml(isGroupExpanded ? (zh ? '收起' : 'Hide') : '0%')}</span>
-                  ${renderChevron(!isGroupExpanded)}
+                  ${renderGroupChevron(isGroupExpanded)}
                 </span>
               </button>
               ${groupRows}
@@ -1527,8 +1550,12 @@ function renderInlineView(payload: DashboardPayload, state: UIState): string {
           const hasSafeLine =
             b.safeLineFraction !== null && Number.isFinite(b.safeLineFraction);
           const safeFrac = hasSafeLine ? clamp01(b.safeLineFraction as number) : null;
-          const baseLvl = quotaLevelKey(usedFrac, b.isOverPace);
-          const fillClass = `bar-fill bar-lvl-${baseLvl}`;
+          const barFillHtml = renderQuotaBarFill(
+            usedFrac,
+            safeFrac,
+            b.isOverPace,
+            b.isResetElapsed,
+          );
           const label = zh ? b.displayNameZh : b.displayNameEn;
           const resetText = formatBucketReset(b, lang, true);
           const safeMarkerHtml =
@@ -1538,9 +1565,7 @@ function renderInlineView(payload: DashboardPayload, state: UIState): string {
           return `<div class="inline-pace-row">
             <span class="truncate muted">${escapeHtml(label)}</span>
             <div class="bar-wrap">
-              <div class="bar-track"><div class="${fillClass}" style="width:${(
-                usedFrac * 100
-              ).toFixed(1)}%"></div></div>
+              <div class="bar-track">${barFillHtml}</div>
               ${safeMarkerHtml}
             </div>
             <span class="mono ${b.isOverPace ? 'lvl-crit' : 'subtle'}">${Math.round(

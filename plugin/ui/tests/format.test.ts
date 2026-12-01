@@ -687,8 +687,8 @@ test('aligns macOS app palette levels, PlanTagView capsules, +30deg brand mark, 
   });
 
   const html = renderDashboard(ultraPayload, { ...createInitialUIState(420), isLoading: false });
-  // +30° rotated gradient 4-point star BrandMarkView
-  assert.match(html, /transform="rotate\(30 12 12\)"/);
+  // Pre-baked +30° clockwise gradient 4-point star BrandMarkView
+  assert.match(html, /M17 3\.34Q13\.91 11\.49 20\.66 17/);
   assert.match(html, /#7AB8FF/);
   assert.match(html, /#4F8CFF/);
   assert.match(html, /#7361FA/);
@@ -711,7 +711,7 @@ test('aligns macOS app palette levels, PlanTagView capsules, +30deg brand mark, 
   assert.match(html, /lvl-warn/);
   assert.match(html, /lvl-orange/);
   assert.match(html, /lvl-crit/);
-  assert.match(html, /linear-gradient\(to right,var\(--aum-lime\)/);
+  assert.match(html, /linear-gradient\(to right,var\(--aum-bar-lime\)/);
   // Safety audit dualShareBar + 429 escalation alert row
   assert.match(html, /class="dual-bar-track"/);
   assert.match(html, /class="dual-bar-visible"/);
