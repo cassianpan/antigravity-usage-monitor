@@ -25,6 +25,8 @@ import {
   renderErrorState,
   renderLoading,
   renderSessionsTableBody,
+  renderTipBubble,
+  resolveHoverTip,
   sortSessions,
 } from '../src/render';
 import type { DashboardPayload, PeriodSummaryPayload } from '../src/types';
@@ -911,6 +913,92 @@ test('supports bidirectional session ID copy/paste, table sorting, only-running 
     }),
     { ...createInitialUIState(420), isLoading: false },
   );
-  assert.match(pluginOverrideHtml, /<option value="-1">跟随客户端（自然月）<\/option>/);
+    assert.match(pluginOverrideHtml, /<option value="-1">跟随客户端（自然月）<\/option>/);
   assert.match(pluginOverrideHtml, /<option value="10" selected>每月 10 日<\/option>/);
+});
+
+test('resolves and renders the 4 high-value data hover tips safely (mini bars, safety audit, model rows, projected spend)', () => {
+  const base = makePayload();
+  const payload = makePayload({
+    periods: {
+      ...base.periods,
+      month: {
+        ...base.periods.month,
+        projectedCostUSD: 245.5,
+        projectedTokens: 52_000_000,
+        projectionIsRunRate: false,
+      },
+      week: {
+        ...base.periods.week,
+        projectedCostUSD: 49.0,
+        projectedTokens: 9_800_000,
+        projectionIsRunRate: true,
+      },
+    },
+    modelsByPeriod: {
+      ...base.modelsByPeriod,
+      month: base.modelsByPeriod.month.map((m, i) =>
+        i === 0
+          ? {
+              ...m,
+              uncachedInputTokens: 1_200_000,
+              outputTokens: 450_000,
+              cacheReadTokens: 8_000_000,
+              cacheSavingsUSD: 18.4,
+            }
+          : m,
+      ),
+    },
+  });
+  const state = { ...createInitialUIState(420), isLoading: false };
+
+  // 1. 14-day mini bar tip
+  const barTip = resolveHoverTip(payload, state, 'bar:3');
+  assert.ok(barTip);
+  assert.equal(barTip.title, '2026-12-01');
+  const barBubble = renderTipBubble(barTip);
+  assert.match(barBubble, /980\.0K/);
+  assert.match(barBubble, /\$4\.50/);
+
+  // 2. Safety audit full breakdown tip (including 5h quota drain + full trigger reasons)
+  const audit5hTip = resolveHoverTip(payload, { ...state, auditWindow: '5h' }, 'audit');
+  assert.ok(audit5hTip);
+  const auditBubble = renderTipBubble(audit5hTip);
+  assert.match(auditBubble, /后台审查明细（5h 窗口）/);
+  assert.match(auditBubble, /估算多消耗配额/);
+  assert.match(auditBubble, /S1 规则命中/);
+  assert.match(auditBubble, /shell_pipe/);
+
+  // 3. Single model breakdown & Other group breakdown
+  const modelTip = resolveHoverTip(payload, state, 'model:0');
+  assert.ok(modelTip);
+  const modelBubble = renderTipBubble(modelTip);
+  assert.match(modelBubble, /Gemini 3 Pro/);
+  assert.match(modelBubble, /1\.20M/);
+  assert.match(modelBubble, /8\.00M/);
+  assert.match(modelBubble, /\$18\.40/);
+
+  const otherTip = resolveHoverTip(payload, state, 'model:other');
+  assert.ok(otherTip);
+  assert.equal(otherTip.title, '其他 2 个模型');
+  const otherBubble = renderTipBubble(otherTip);
+  assert.match(otherBubble, /Gemini 3 Flash/);
+  assert.match(otherBubble, /GPT-OSS 120B/);
+
+  // 4. Projected spend basis (calibrated vs run-rate) + XSS escaping
+  const projCalibrated = resolveHoverTip(payload, state, 'projected');
+  assert.ok(projCalibrated);
+  assert.equal(projCalibrated.title, '满额预计用量');
+  assert.match(renderTipBubble(projCalibrated), /~52\.00M/);
+
+  const projRunRate = resolveHoverTip(payload, { ...state, period: 'week' }, 'projected');
+  assert.ok(projRunRate);
+  assert.equal(projRunRate.title, '按当前节奏预计');
+
+  const xssBubble = renderTipBubble({
+    title: '<script>alert(1)</script>',
+    rows: [{ label: '<img onerror=alert(2)>', value: '100' }],
+    note: '<b>raw</b>',
+  });
+  assert.doesNotMatch(xssBubble, /<script>|<img|<b>/);
 });

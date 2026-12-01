@@ -761,7 +761,7 @@ function renderSafetyAuditSection(
 
   const alert429 =
     rate429Count > 0
-      ? `<span class="alert-429-mark mono">429×${rate429Count}</span>`
+      ? `<span class="alert-429-mark mono" data-tip-key="audit" data-tip-align="trailing">429×${rate429Count}</span>`
       : '';
 
   const reasons = (win.topStage1Reasons ?? [])
@@ -779,15 +779,13 @@ function renderSafetyAuditSection(
       : '';
 
   const reasonsHtml = reasonsText
-    ? `<div class="audit-reasons-line" title="${escapeHtml(reasonsText)}">${escapeHtml(
-        reasonsText,
-      )}</div>`
+    ? `<div class="audit-reasons-line">${escapeHtml(reasonsText)}</div>`
     : '';
 
   const costStr = `+${formatMoney(win.estimatedExtraCostUSD, currency, cnyRate)}`;
   const collapsed = isSectionCollapsed(state, 'safety-audit');
   const collapsedInlineSummary = collapsed
-    ? `<span class="collapsed-summary mono">
+    ? `<span class="collapsed-summary mono" data-tip-key="audit" data-tip-align="trailing">
         <span class="${dotClass}"></span>
         <span class="${multClass}" style="font-weight:620">${escapeHtml(
           formatMultiplier(win.burnMultiplier),
@@ -841,29 +839,31 @@ function renderSafetyAuditSection(
 
   const expandedBody = collapsed
     ? ''
-    : `<div class="audit-hero">
-      <div class="audit-left">
-        <span>${escapeHtml(zh ? '额外消耗' : 'Extra burn')}</span>
-        <span class="audit-cost-text mono"><strong>${escapeHtml(costStr)}</strong> · ${escapeHtml(
-          zh ? `占 ${sharePctInt}%` : `${sharePctInt}%`,
+    : `<div class="audit-tip-zone" data-tip-key="audit" data-tip-align="center">
+      <div class="audit-hero">
+        <div class="audit-left">
+          <span>${escapeHtml(zh ? '额外消耗' : 'Extra burn')}</span>
+          <span class="audit-cost-text mono"><strong>${escapeHtml(costStr)}</strong> · ${escapeHtml(
+            zh ? `占 ${sharePctInt}%` : `${sharePctInt}%`,
+          )}</span>
+        </div>
+        <span class="${multClass} mono" style="font-size:13px;font-weight:660">${escapeHtml(
+          formatMultiplier(win.burnMultiplier),
         )}</span>
       </div>
-      <span class="${multClass} mono" style="font-size:13px;font-weight:660">${escapeHtml(
-        formatMultiplier(win.burnMultiplier),
-      )}</span>
-    </div>
-    <div class="dual-bar-track" role="img" aria-label="${escapeHtml(
-      zh ? `后台审查消耗占比 ${sharePctInt}%` : `Safety audit share ${sharePctInt}%`,
-    )}">
-      ${hiddenShare < 0.995 ? `<div class="dual-bar-visible" style="width:${visiblePct}%"></div>` : ''}
-      ${hiddenShare > 0.002 ? `<div class="dual-bar-hidden bar-lvl-${sevLevel}" style="width:${hiddenPct}%"></div>` : ''}
-    </div>
-    <div class="audit-foot mono">
-      <span class="truncate">${leftFoot}</span>
-      <span style="flex:none">${rightFoot}</span>
-    </div>
-    ${alertRowHtml}
-    ${reasonsHtml}`;
+      <div class="dual-bar-track" role="img" aria-label="${escapeHtml(
+        zh ? `后台审查消耗占比 ${sharePctInt}%` : `Safety audit share ${sharePctInt}%`,
+      )}">
+        ${hiddenShare < 0.995 ? `<div class="dual-bar-visible" style="width:${visiblePct}%"></div>` : ''}
+        ${hiddenShare > 0.002 ? `<div class="dual-bar-hidden bar-lvl-${sevLevel}" style="width:${hiddenPct}%"></div>` : ''}
+      </div>
+      <div class="audit-foot mono">
+        <span class="truncate">${leftFoot}</span>
+        <span style="flex:none">${rightFoot}</span>
+      </div>
+      ${alertRowHtml}
+      ${reasonsHtml}
+    </div>`;
 
   return `<section class="section${collapsed ? ' is-collapsed' : ''}" data-section="safety-audit">
     <div class="section-head">
@@ -922,14 +922,7 @@ function renderMiniBars(
         : hasActivity
           ? 'mini-bar'
           : 'mini-bar zero';
-      const tip = `${p.dayKey} · ${formatCompactTokens(tokens)} tok · ${formatMoney(
-        cost,
-        currency,
-        cnyRate,
-      )}`;
-      return `<div class="mini-bar-col" title="${escapeHtml(
-        tip,
-      )}"><div class="${cls}" style="height:${pxHeight}px"></div></div>`;
+      return `<div class="mini-bar-col" data-tip-key="bar:${idx}" data-tip-align="trailing"><div class="${cls}" style="height:${pxHeight}px"></div></div>`;
     })
     .join('');
 
@@ -951,15 +944,15 @@ function renderModelBreakdownList(
     return `<div class="empty-note">${escapeHtml(zh ? '当前周期暂无模型消耗记录' : 'No model usage in this period')}</div>`;
   }
 
-  const renderSingleModelRow = (m: ModelBreakdownPayload): string => {
+  const renderSingleModelRow = (m: ModelBreakdownPayload, idx: number): string => {
     const share = clamp01(m.share);
     const costText = m.isUnpriced
       ? zh
         ? '未定价'
         : 'Unpriced'
       : formatMoney(m.costUSD, currency, cnyRate);
-    return `<div class="model-row">
-      <span class="model-name truncate" title="${escapeHtml(m.modelId)}">${escapeHtml(
+    return `<div class="model-row" data-tip-key="model:${idx}" data-tip-align="center">
+      <span class="model-name truncate">${escapeHtml(
         m.displayName || m.modelId,
       )}</span>
       <span class="model-nums mono">
@@ -987,14 +980,9 @@ function renderModelBreakdownList(
       ? '未定价'
       : 'Unpriced'
     : formatMoney(otherCostUSD, currency, cnyRate);
-  const otherTip = remainder
-    .map((m) => m.displayName || m.modelId)
-    .join(', ');
   const otherLabel = zh ? '其他' : 'Other';
 
-  const otherRowHtml = `<button type="button" class="model-row model-row-other" data-action="toggle-all-models" title="${escapeHtml(
-    otherTip,
-  )}">
+  const otherRowHtml = `<button type="button" class="model-row model-row-other" data-action="toggle-all-models" data-tip-key="model:other" data-tip-align="center">
     <span class="model-name truncate">${escapeHtml(otherLabel)}</span>
     <span class="model-nums mono">
       <span class="model-pct">${escapeHtml(formatPercent(otherShare, 1))}</span>
@@ -1034,7 +1022,7 @@ function renderSpendSection(
     Number.isFinite(period.projectedCostUSD) &&
     period.projectedCostUSD > 0;
   const projectedHtml = hasProjected
-    ? `<span class="hero-proj mono">${escapeHtml(
+    ? `<span class="hero-proj mono tip-interactive" data-tip-key="projected" data-tip-align="leading">${escapeHtml(
         zh
           ? `预计 ${formatMoneyCompact(period.projectedCostUSD as number, currency, cnyRate)}`
           : `→ ${formatMoneyCompact(period.projectedCostUSD as number, currency, cnyRate)}`,
@@ -2108,4 +2096,335 @@ export function renderDashboard(
     </main>
     ${renderFooter(payload, state)}
   </div>`;
+}
+
+export interface HoverTipRow {
+  label: string;
+  value: string;
+  dot?: 'input' | 'output' | 'cache';
+  tone?: 'safe' | 'warn' | 'crit';
+  separated?: boolean;
+}
+
+export interface HoverTipSpec {
+  title?: string;
+  rows: HoverTipRow[];
+  note?: string;
+}
+
+export function resolveHoverTip(
+  payload: DashboardPayload,
+  state: UIState,
+  tipKey: string,
+): HoverTipSpec | null {
+  const lang = payload.preferences.language;
+  const zh = lang === 'zh';
+  const currency = payload.preferences.currency;
+  const cnyRate = payload.preferences.cnyRate;
+  const activePeriodKey: PeriodKey = PERIOD_ORDER.includes(state.period) ? state.period : 'month';
+
+  // 1. 14-day mini bar detail
+  if (tipKey.startsWith('bar:')) {
+    const idx = Number.parseInt(tipKey.slice(4), 10);
+    const slice = payload.dailyTrend.slice(-14);
+    const pt = Number.isInteger(idx) && idx >= 0 && idx < slice.length ? slice[idx] : undefined;
+    if (!pt) {
+      return null;
+    }
+    return {
+      title: pt.dayKey,
+      rows: [
+        { label: 'Tokens', value: formatCompactTokens(pt.totalTokens) },
+        {
+          label: zh ? '请求' : 'Requests',
+          value: `${Math.max(0, Math.round(safeFinite(pt.requestCount)))}`,
+        },
+        {
+          label: zh ? '估算花费' : 'Est. spend',
+          value: formatMoney(pt.costUSD, currency, cnyRate),
+        },
+      ],
+    };
+  }
+
+  // 2. Background safety audit full breakdown
+  if (tipKey === 'audit') {
+    const win = getAuditWindow(payload, state.auditWindow);
+    const winTitle =
+      state.auditWindow === '5h'
+        ? zh
+          ? '5h 窗口'
+          : '5-hour window'
+        : state.auditWindow === 'today'
+          ? zh
+            ? '今日'
+            : 'Today'
+          : zh
+            ? '本周'
+            : 'This week';
+
+    const s1Total = Math.max(0, Math.round(safeFinite(win.stage1Total)));
+    const s1Trig = Math.max(0, Math.round(safeFinite(win.stage1Triggered)));
+    const s2Calls = Math.max(0, Math.round(safeFinite(win.stage2Calls)));
+    const s3Calls = Math.max(0, Math.round(safeFinite(win.stage3Calls)));
+    const s3FP = Math.max(0, Math.round(safeFinite(win.stage3FalsePositives)));
+    const s3Avg = Math.max(0, Math.round(safeFinite(win.stage3AvgChars)));
+    const rate429 = Math.max(0, Math.round(safeFinite(win.rateLimit429Count)));
+    const fallback = Math.max(0, Math.round(safeFinite(win.stage3ParentFallbackCalls)));
+    const hiddenShare = clamp01(win.hiddenShare);
+    const multText = formatMultiplier(win.burnMultiplier);
+    const extraStr = `+${formatMoney(win.estimatedExtraCostUSD, currency, cnyRate)} (${multText})`;
+    const sevTone: 'safe' | 'warn' | 'crit' =
+      rate429 > 0 || fallback > 0 || hiddenShare >= 0.35
+        ? 'crit'
+        : hiddenShare >= 0.15 || s3Calls > 0
+          ? 'warn'
+          : 'safe';
+
+    const rows: HoverTipRow[] = [
+      {
+        label: zh ? '额外 API 等效费用' : 'Extra API-equiv. cost',
+        value: extraStr,
+        tone: sevTone,
+      },
+    ];
+
+    if (hiddenShare > 0.005 && payload.officialQuota.hasSnapshot) {
+      const targetKind = state.auditWindow === '5h' ? 'fiveHour' : state.auditWindow === 'week' ? 'weekly' : null;
+      if (targetKind) {
+        const primary = payload.officialQuota.buckets.find(
+          (b) => quotaGroupKey(b.bucketId) === 'gemini' && b.windowKind === targetKind,
+        );
+        if (primary && !primary.isResetElapsed && clamp01(primary.usedFraction) > 0) {
+          const usedPct = clamp01(primary.usedFraction) * 100;
+          const drainPct = usedPct * hiddenShare;
+          rows.push({
+            label: zh ? '估算多消耗配额' : 'Est. quota drain',
+            value: zh
+              ? `约 ${drainPct.toFixed(1)}%（占已用 ${usedPct.toFixed(1)}%）`
+              : `~${drainPct.toFixed(1)}% (of ${usedPct.toFixed(1)}% used)`,
+          });
+        }
+      }
+    }
+
+    const fpStr = s3Calls > 0 ? formatPercent(s3FP / s3Calls, 0) : '--';
+    rows.push({
+      label: zh ? 'S3 深度复审' : 'Stage 3 deep audit',
+      value: zh ? `${s3Calls} 次 · 误报 ${fpStr}` : `${s3Calls} · ${fpStr} FP`,
+      separated: true,
+    });
+    if (s3Calls > 0 && s3Avg > 0) {
+      rows.push({
+        label: zh ? 'S3 平均输入' : 'S3 avg chars',
+        value: zh ? `${formatCompactTokens(s3Avg)} 字` : `${formatCompactTokens(s3Avg)} chars`,
+      });
+    }
+    rows.push({
+      label: zh ? 'S2 云端预检' : 'Stage 2 pre-check',
+      value: zh ? `${s2Calls} 次` : `${s2Calls}`,
+    });
+    if (s1Total > 0 || s1Trig > 0) {
+      rows.push({
+        label: zh ? 'S1 规则命中' : 'Stage 1 triggered',
+        value: zh ? `${s1Trig} / ${s1Total} 次` : `${s1Trig} / ${s1Total}`,
+      });
+    }
+    if (rate429 > 0 || fallback > 0) {
+      rows.push({
+        label: zh ? '429 / 强制降级' : '429 / forced fallback',
+        value: zh ? `${rate429} / ${fallback} 次` : `${rate429} / ${fallback}`,
+        tone: 'crit',
+      });
+    }
+
+    rows.push({
+      label: zh ? '隐藏未缓存输入' : 'Hidden uncached input',
+      value: `~${formatCompactTokens(win.estimatedInputTokens)} tok`,
+      tone: safeFinite(win.estimatedInputTokens) > 0 ? 'warn' : undefined,
+      separated: true,
+    });
+    rows.push({
+      label: zh ? '累计阻塞等待' : 'Blocked latency',
+      value: formatDuration(Math.max(0, safeFinite(win.totalBlockedSeconds)), lang),
+    });
+
+    const fullReasons = (win.topStage1Reasons ?? [])
+      .map(normalizeStage1Reason)
+      .filter((r) => r.reason.length > 0)
+      .slice(0, 6);
+    fullReasons.forEach((r, i) => {
+      rows.push({
+        label: r.reason,
+        value:
+          r.count !== null
+            ? zh
+              ? `${Math.round(r.count)} 次`
+              : `${Math.round(r.count)}`
+            : '-',
+        separated: i === 0,
+      });
+    });
+
+    return {
+      title: zh ? `后台审查明细（${winTitle}）` : `Safety audit details (${winTitle})`,
+      rows,
+      note: zh
+        ? '只读解析本地 Antigravity 日志（~3.8 字/token 估算），独立展示，不计入主统计。'
+        : 'Parsed read-only from local Antigravity logs (~3.8 chars/token), shown separately.',
+    };
+  }
+
+  // 3. Per-model breakdown & Other models group
+  if (tipKey.startsWith('model:')) {
+    const models = payload.modelsByPeriod[activePeriodKey] ?? [];
+    const suffix = tipKey.slice(6);
+    if (suffix === 'other') {
+      const remainder = models.slice(2);
+      if (remainder.length === 0) {
+        return null;
+      }
+      return {
+        title: zh ? `其他 ${remainder.length} 个模型` : `${remainder.length} other models`,
+        rows: remainder.map((m) => ({
+          label: m.displayName || m.modelId,
+          value: zh
+            ? `${Math.max(0, Math.round(safeFinite(m.requestCount)))} 次 · ${formatCompactTokens(m.totalTokens)}`
+            : `${Math.max(0, Math.round(safeFinite(m.requestCount)))} req · ${formatCompactTokens(m.totalTokens)}`,
+        })),
+        note: zh ? '点击展开全部模型明细' : 'Click to expand all models',
+      };
+    }
+
+    const idx = Number.parseInt(suffix, 10);
+    const m = Number.isInteger(idx) && idx >= 0 && idx < models.length ? models[idx] : undefined;
+    if (!m) {
+      return null;
+    }
+    const rows: HoverTipRow[] = [];
+    if (
+      typeof m.uncachedInputTokens === 'number' ||
+      typeof m.outputTokens === 'number' ||
+      typeof m.cacheReadTokens === 'number'
+    ) {
+      rows.push(
+        {
+          label: zh ? '新增输入' : 'Input',
+          value: formatCompactTokens(m.uncachedInputTokens ?? 0),
+          dot: 'input',
+        },
+        {
+          label: zh ? '输出' : 'Output',
+          value: formatCompactTokens(m.outputTokens ?? 0),
+          dot: 'output',
+        },
+        {
+          label: zh ? '缓存命中' : 'Cache read',
+          value: formatCompactTokens(m.cacheReadTokens ?? 0),
+          dot: 'cache',
+        },
+      );
+    } else {
+      rows.push({
+        label: 'Tokens',
+        value: formatCompactTokens(m.totalTokens),
+      });
+    }
+    rows.push(
+      {
+        label: zh ? '缓存命中率' : 'Cache hit rate',
+        value: formatPercent(clamp01(m.cacheHitRate), 1),
+        separated: true,
+      },
+      {
+        label: zh ? '请求' : 'Requests',
+        value: `${Math.max(0, Math.round(safeFinite(m.requestCount)))}`,
+      },
+    );
+    if (typeof m.cacheSavingsUSD === 'number' && m.cacheSavingsUSD > 0) {
+      rows.push({
+        label: zh ? '缓存节省' : 'Cache saved',
+        value: formatMoney(m.cacheSavingsUSD, currency, cnyRate),
+        tone: 'safe',
+      });
+    }
+    return {
+      title: m.displayName || m.modelId,
+      rows,
+    };
+  }
+
+  // 4. Projected spend basis & token projection
+  if (tipKey === 'projected') {
+    const period = getPeriodSummary(payload, activePeriodKey);
+    if (
+      period.projectedCostUSD === null ||
+      !Number.isFinite(period.projectedCostUSD) ||
+      period.projectedCostUSD <= 0
+    ) {
+      return null;
+    }
+    const isRunRate = period.projectionIsRunRate === true;
+    const rows: HoverTipRow[] = [
+      {
+        label: zh ? '预计花费' : 'Projected spend',
+        value: formatMoneyCompact(period.projectedCostUSD, currency, cnyRate),
+      },
+    ];
+    if (
+      typeof period.projectedTokens === 'number' &&
+      Number.isFinite(period.projectedTokens) &&
+      period.projectedTokens > 0
+    ) {
+      rows.push({
+        label: zh ? '预计 Tokens' : 'Projected tokens',
+        value: `~${formatCompactTokens(period.projectedTokens)}`,
+      });
+    }
+    return {
+      title: isRunRate
+        ? zh
+          ? '按当前节奏预计'
+          : 'Projected at current pace'
+        : zh
+          ? '满额预计用量'
+          : 'Projected full-limit usage',
+      rows,
+      note: isRunRate
+        ? zh
+          ? '本周有效配额样本尚不足，暂按本周期日均消耗推算。'
+          : 'Not enough weekly quota samples yet; extrapolated from current daily pace.'
+        : zh
+          ? '结合多点斜率与历史周期基准推算用满 100% 周额度时的大致总量，仅供体感参考。'
+          : 'Calibrated from active-cycle slope and prior-cycle history assuming 100% weekly quota usage.',
+    };
+  }
+
+  return null;
+}
+
+export function renderTipBubble(tip: HoverTipSpec): string {
+  const titleHtml = tip.title
+    ? `<div class="aum-tip-title">${escapeHtml(tip.title)}</div>`
+    : '';
+  const rowsHtml =
+    tip.rows.length > 0
+      ? `<div class="aum-tip-rows">${tip.rows
+          .map((row, idx) => {
+            const sepCls = idx > 0 && row.separated ? ' is-separated' : '';
+            const dotHtml = row.dot
+              ? `<span class="aum-tip-dot dot-${row.dot}"></span>`
+              : '';
+            const toneCls = row.tone ? ` tone-${row.tone}` : '';
+            return `<div class="aum-tip-row${sepCls}">
+              <span class="aum-tip-label">${dotHtml}<span>${escapeHtml(row.label)}</span></span>
+              <span class="aum-tip-val mono${toneCls}">${escapeHtml(row.value)}</span>
+            </div>`;
+          })
+          .join('')}</div>`
+      : '';
+  const noteHtml = tip.note
+    ? `<div class="aum-tip-note">${escapeHtml(tip.note)}</div>`
+    : '';
+  return `<div class="aum-tip-bubble" role="tooltip">${titleHtml}${rowsHtml}${noteHtml}</div>`;
 }

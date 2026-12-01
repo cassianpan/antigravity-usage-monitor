@@ -1104,6 +1104,12 @@ button {
 /* =========================================================
    SAFETY AUDIT (FLAT DUAL BAR + SINGLE-LINE REASONS)
    ========================================================= */
+.audit-tip-zone {
+  display: flex;
+  flex-direction: column;
+  gap: 7.5px;
+}
+
 .audit-hero {
   display: flex;
   align-items: baseline;
@@ -1232,6 +1238,11 @@ button {
 .hero-proj {
   font-size: 11px;
   color: var(--color-text-tertiary);
+}
+
+.tip-interactive {
+  cursor: default;
+  border-bottom: 1px dotted var(--color-border-primary);
 }
 
 .hero-sub {
@@ -2087,4 +2098,100 @@ button {
   .inline-col:last-child {
     border-bottom: none;
   }
+}
+
+/* =========================================================
+   FLOATING TIP BUBBLE (MATCHES Tips.swift TipBubble)
+   ========================================================= */
+.aum-tip-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 120;
+  overflow: hidden;
+}
+
+.aum-tip-bubble {
+  position: fixed;
+  top: 0;
+  left: 0;
+  min-width: 172px;
+  max-width: min(296px, calc(100vw - 20px));
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: rgba(25, 26, 31, 0.97);
+  color: rgba(255, 255, 255, 0.92);
+  border: 0.5px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.36);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 11px;
+  line-height: 1.38;
+  pointer-events: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.aum-tip-title {
+  font-size: 11.5px;
+  font-weight: 620;
+  color: rgba(255, 255, 255, 0.95);
+}
+
+.aum-tip-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.aum-tip-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.aum-tip-row.is-separated {
+  margin-top: 3px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.aum-tip-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: rgba(255, 255, 255, 0.58);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 176px;
+}
+
+.aum-tip-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.aum-tip-dot.dot-input { background: rgba(255, 255, 255, 0.68); }
+.aum-tip-dot.dot-output { background: rgba(255, 255, 255, 0.34); }
+.aum-tip-dot.dot-cache { background: #4f8cff; }
+
+.aum-tip-val {
+  color: rgba(255, 255, 255, 0.92);
+  text-align: right;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.aum-tip-val.tone-safe { color: #5ec27b; }
+.aum-tip-val.tone-warn { color: #e3a24b; }
+.aum-tip-val.tone-crit { color: #ee685f; }
+
+.aum-tip-note {
+  font-size: 10.5px;
+  color: rgba(255, 255, 255, 0.56);
+  line-height: 1.42;
 }

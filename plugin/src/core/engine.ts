@@ -128,6 +128,7 @@ export class UsageMonitorEngine {
       officialWeeklyResetMs: quotaCtx.primaryWeeklyResetMs,
       billingDay: prefs.billingDay,
       savedFullWeekCostUSD,
+      savedFullWeekTokens: macDefaults?.savedFullWeekTokens ?? null,
       conversationsById: agentInfo.conversationsById,
       snapshotConversationId: quotaCtx.snapshotConversationId,
       snapshotConversationTitle: quotaCtx.snapshotConversationTitle,

@@ -17,6 +17,7 @@ export interface AggregationInput {
   officialWeeklyResetMs?: number | null;
   billingDay: number;
   savedFullWeekCostUSD?: number | null;
+  savedFullWeekTokens?: number | null;
   conversationsById?: Map<string, ConversationMeta>;
   snapshotConversationId?: string | null;
   snapshotConversationTitle?: string | null;
@@ -95,7 +96,10 @@ function summarizeRecords(
     periodRangeEn: string;
     elapsedDays: number;
     totalDays: number;
-    computeProjectedCostUSD?: (estimatedCostUSD: number) => number | null;
+    computeProjection?: (
+      estimatedCostUSD: number,
+      totalTokens: number,
+    ) => { costUSD: number; tokens: number | null; isRunRate: boolean } | null;
   },
 ): PeriodSummary {
   let uncached = 0;
@@ -122,13 +126,19 @@ function summarizeRecords(
   const totalTokens = totalInput + output;
   const cacheHitRate = totalInput > 0 ? cacheRead / totalInput : 0;
 
-  const rawProjected = meta.computeProjectedCostUSD ? meta.computeProjectedCostUSD(cost) : null;
+  const proj = meta.computeProjection ? meta.computeProjection(cost, totalTokens) : null;
   const projectedCostUSD =
-    typeof rawProjected === 'number' && Number.isFinite(rawProjected) && rawProjected > 0
-      ? rawProjected
+    proj && Number.isFinite(proj.costUSD) && proj.costUSD > 0 ? proj.costUSD : null;
+  const projectedTokens =
+    projectedCostUSD !== null &&
+    proj &&
+    typeof proj.tokens === 'number' &&
+    Number.isFinite(proj.tokens) &&
+    proj.tokens > 0
+      ? Math.round(proj.tokens)
       : null;
 
-  return {
+  const summary: PeriodSummary = {
     key,
     labelZh: meta.labelZh,
     labelEn: meta.labelEn,
@@ -148,6 +158,11 @@ function summarizeRecords(
     hasUnpricedModels: unpriced.size > 0,
     unpricedModels: Array.from(unpriced).sort(),
   };
+  if (projectedCostUSD !== null && proj) {
+    summary.projectedTokens = projectedTokens;
+    summary.projectionIsRunRate = proj.isRunRate;
+  }
+  return summary;
 }
 
 function summarizeByModel(records: TranscriptRecord[]): ModelBreakdownItem[] {
@@ -157,6 +172,7 @@ function summarizeByModel(records: TranscriptRecord[]): ModelBreakdownItem[] {
     output: number;
     count: number;
     costUSD: number;
+    savingsUSD: number;
     anyPriced: boolean;
   }
 
@@ -164,7 +180,15 @@ function summarizeByModel(records: TranscriptRecord[]): ModelBreakdownItem[] {
   for (const rec of records) {
     let acc = grouped.get(rec.model);
     if (!acc) {
-      acc = { uncached: 0, cacheRead: 0, output: 0, count: 0, costUSD: 0, anyPriced: false };
+      acc = {
+        uncached: 0,
+        cacheRead: 0,
+        output: 0,
+        count: 0,
+        costUSD: 0,
+        savingsUSD: 0,
+        anyPriced: false,
+      };
       grouped.set(rec.model, acc);
     }
     acc.uncached += rec.inputTokens;
@@ -176,6 +200,7 @@ function summarizeByModel(records: TranscriptRecord[]): ModelBreakdownItem[] {
     if (price) {
       acc.anyPriced = true;
       acc.costUSD += costUSD(price, rec.inputTokens, rec.cacheReadTokens, rec.outputTokens);
+      acc.savingsUSD += cacheSavingsUSD(price, rec.cacheReadTokens, rec.inputTokens);
     }
   }
 
@@ -187,6 +212,10 @@ function summarizeByModel(records: TranscriptRecord[]): ModelBreakdownItem[] {
       displayName: displayName(modelId),
       costUSD: acc.anyPriced ? acc.costUSD : 0,
       totalTokens,
+      uncachedInputTokens: acc.uncached,
+      cacheReadTokens: acc.cacheRead,
+      outputTokens: acc.output,
+      cacheSavingsUSD: acc.anyPriced ? acc.savingsUSD : 0,
       cacheHitRate: totalInput > 0 ? acc.cacheRead / totalInput : 0,
       requestCount: acc.count,
       isUnpriced: !acc.anyPriced,
@@ -486,6 +515,12 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
     input.savedFullWeekCostUSD > 0
       ? input.savedFullWeekCostUSD
       : null;
+  const fullWeekTokens =
+    typeof input.savedFullWeekTokens === 'number' &&
+    Number.isFinite(input.savedFullWeekTokens) &&
+    input.savedFullWeekTokens > 0
+      ? input.savedFullWeekTokens
+      : null;
   const weeksInMonth = monthDays.totalDays / 7;
 
   const periods: Record<PeriodKey, PeriodSummary> = {
@@ -502,9 +537,9 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
           : 'Last 5 hours',
       elapsedDays: 1,
       totalDays: 1,
-      computeProjectedCostUSD: (cost) =>
+      computeProjection: (cost, tok) =>
         fiveHourFraction !== null && fiveHourFraction > 0.05 && fiveHourFraction < 1 && cost > 0
-          ? cost / fiveHourFraction
+          ? { costUSD: cost / fiveHourFraction, tokens: tok / fiveHourFraction, isRunRate: true }
           : null,
     }),
     today: summarizeRecords('today', recordsToday, {
@@ -522,10 +557,17 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
       periodRangeEn: `${formatPeriodDateTime(new Date(weekStartMs), false)} – ${formatPeriodDateTime(new Date(weekEndMs), false)}`,
       elapsedDays: weekDays.elapsedDays,
       totalDays: weekDays.totalDays,
-      computeProjectedCostUSD: (cost) => {
-        if (fullWeekCostUSD !== null) return fullWeekCostUSD;
+      computeProjection: (cost, tok) => {
+        if (fullWeekCostUSD !== null) {
+          return {
+            costUSD: fullWeekCostUSD,
+            tokens: fullWeekTokens,
+            isRunRate: false,
+          };
+        }
         if (weekDays.elapsedDays >= 1 && cost > 0) {
-          return cost * (weekDays.totalDays / weekDays.elapsedDays);
+          const scale = weekDays.totalDays / weekDays.elapsedDays;
+          return { costUSD: cost * scale, tokens: tok * scale, isRunRate: true };
         }
         return null;
       },
@@ -537,10 +579,17 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
       periodRangeEn: `${formatPeriodDateTime(new Date(monthStartMs), false)} – ${formatPeriodDateTime(new Date(monthEndMs), false)}`,
       elapsedDays: monthDays.elapsedDays,
       totalDays: monthDays.totalDays,
-      computeProjectedCostUSD: (cost) => {
-        if (fullWeekCostUSD !== null) return fullWeekCostUSD * weeksInMonth;
+      computeProjection: (cost, tok) => {
+        if (fullWeekCostUSD !== null) {
+          return {
+            costUSD: fullWeekCostUSD * weeksInMonth,
+            tokens: fullWeekTokens !== null ? fullWeekTokens * weeksInMonth : null,
+            isRunRate: false,
+          };
+        }
         if (monthBounds !== null && monthDays.elapsedDays >= 1 && cost > 0) {
-          return cost * (monthDays.totalDays / monthDays.elapsedDays);
+          const scale = monthDays.totalDays / monthDays.elapsedDays;
+          return { costUSD: cost * scale, tokens: tok * scale, isRunRate: true };
         }
         return null;
       },

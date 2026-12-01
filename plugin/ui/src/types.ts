@@ -70,6 +70,8 @@ export interface PeriodSummaryPayload {
   totalDays: number;
   estimatedCostUSD: number;
   projectedCostUSD: number | null;
+  projectedTokens?: number | null;
+  projectionIsRunRate?: boolean;
   cacheSavingsUSD: number;
   uncachedInputTokens: number;
   cacheReadTokens: number;
@@ -87,6 +89,10 @@ export interface ModelBreakdownPayload {
   costUSD: number;
   share: number;
   totalTokens: number;
+  uncachedInputTokens?: number;
+  cacheReadTokens?: number;
+  outputTokens?: number;
+  cacheSavingsUSD?: number;
   cacheHitRate: number;
   requestCount: number;
   isUnpriced: boolean;

@@ -15,7 +15,9 @@ import {
   renderErrorState,
   renderLoading,
   renderSessionsTableBody,
+  renderTipBubble,
   renderWideFocusSession,
+  resolveHoverTip,
 } from './render';
 import type {
   AuditWindowKey,
@@ -30,6 +32,10 @@ import type {
 const FALLBACK_FETCH_DELAY_MS = 600;
 const AUTO_REFRESH_INTERVAL_MS = 30_000;
 const VISIBILITY_REFRESH_MIN_AGE_MS = 15_000;
+const TIP_ENTER_DELAY_MS = 140;
+const TIP_WARM_WINDOW_MS = 600;
+const TIP_GAP_PX = 7;
+const TIP_MARGIN_PX = 10;
 
 const COLLAPSIBLE_IDS = new Set<CollapsibleSectionId>([
   'quota',
@@ -169,7 +175,95 @@ function mount(): void {
   let isSilentRefreshing = false;
   let lastRefreshAtMs = 0;
 
+  // Floating TipCenter state (mirrors Tips.swift: 140ms enter delay + 600ms warm instant switch)
+  let tipLayer = document.getElementById('aum-tip-layer');
+  if (!tipLayer) {
+    tipLayer = document.createElement('div');
+    tipLayer.id = 'aum-tip-layer';
+    tipLayer.className = 'aum-tip-layer';
+    tipLayer.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(tipLayer);
+  }
+  const tipHost: HTMLElement = tipLayer;
+  let hoveredTipKey: string | null = null;
+  let shownTipKey: string | null = null;
+  let tipEnterTimer: ReturnType<typeof setTimeout> | null = null;
+  let tipHiddenAtMs = 0;
+
   const state: UIState = createInitialUIState(window.innerWidth || 400);
+
+  function clearTipTimer(): void {
+    if (tipEnterTimer !== null) {
+      clearTimeout(tipEnterTimer);
+      tipEnterTimer = null;
+    }
+  }
+
+  function hideTip(): void {
+    clearTipTimer();
+    hoveredTipKey = null;
+    if (shownTipKey !== null) {
+      shownTipKey = null;
+      tipHiddenAtMs = Date.now();
+      tipHost.innerHTML = '';
+    }
+  }
+
+  function placeAndShowTip(key: string): void {
+    if (!payload) {
+      hideTip();
+      return;
+    }
+    const anchor = root.querySelector<HTMLElement>(
+      `[data-tip-key="${CSS.escape(key)}"]`,
+    );
+    if (!anchor) {
+      hideTip();
+      return;
+    }
+    const spec = resolveHoverTip(payload, state, key);
+    if (!spec) {
+      hideTip();
+      return;
+    }
+    shownTipKey = key;
+    tipHost.innerHTML = renderTipBubble(spec);
+    const bubble = tipHost.firstElementChild as HTMLElement | null;
+    if (!bubble) {
+      return;
+    }
+
+    const rect = anchor.getBoundingClientRect();
+    const bw = bubble.offsetWidth;
+    const bh = bubble.offsetHeight;
+    const vw = window.innerWidth || 400;
+    const vh = window.innerHeight || 600;
+    const align = anchor.dataset.tipAlign || 'center';
+
+    const aboveY = rect.top - TIP_GAP_PX - bh;
+    const rawY =
+      aboveY >= TIP_MARGIN_PX
+        ? aboveY
+        : rect.bottom + TIP_GAP_PX;
+    const y = Math.max(
+      TIP_MARGIN_PX,
+      Math.min(vh - TIP_MARGIN_PX - bh, Math.round(rawY)),
+    );
+
+    let idealX = rect.left + rect.width / 2 - bw / 2;
+    if (align === 'leading') {
+      idealX = rect.left;
+    } else if (align === 'trailing') {
+      idealX = rect.right - bw;
+    }
+    const x = Math.max(
+      TIP_MARGIN_PX,
+      Math.min(vw - TIP_MARGIN_PX - bw, Math.round(idealX)),
+    );
+
+    bubble.style.left = `${x}px`;
+    bubble.style.top = `${y}px`;
+  }
 
   function clearFallbackTimer(): void {
     if (fallbackTimer !== null) {
@@ -235,6 +329,9 @@ function mount(): void {
           }
         }
       }
+    }
+    if (shownTipKey !== null) {
+      placeAndShowTip(shownTipKey);
     }
   }
 
@@ -460,7 +557,51 @@ function mount(): void {
   };
 
   // Delegated UI event listeners (CSP-safe: zero inline handlers)
+  root.addEventListener('pointerover', (event) => {
+    const target = event.target as HTMLElement | null;
+    const tipEl = target?.closest<HTMLElement>('[data-tip-key]');
+    const nextKey = tipEl?.dataset.tipKey ?? null;
+    if (nextKey === hoveredTipKey) {
+      return;
+    }
+    clearTipTimer();
+    hoveredTipKey = nextKey;
+    if (!nextKey) {
+      if (shownTipKey !== null) {
+        shownTipKey = null;
+        tipHiddenAtMs = Date.now();
+        tipHost.innerHTML = '';
+      }
+      return;
+    }
+    if (shownTipKey !== null || Date.now() - tipHiddenAtMs < TIP_WARM_WINDOW_MS) {
+      placeAndShowTip(nextKey);
+      return;
+    }
+    tipEnterTimer = setTimeout(() => {
+      tipEnterTimer = null;
+      if (hoveredTipKey === nextKey) {
+        placeAndShowTip(nextKey);
+      }
+    }, TIP_ENTER_DELAY_MS);
+  });
+
+  root.addEventListener('pointerleave', () => {
+    hideTip();
+  });
+
+  document.addEventListener(
+    'scroll',
+    () => {
+      if (shownTipKey !== null || hoveredTipKey !== null) {
+        hideTip();
+      }
+    },
+    { capture: true, passive: true },
+  );
+
   root.addEventListener('click', (event) => {
+    hideTip();
     const target = event.target as HTMLElement | null;
     const actionEl = target?.closest<HTMLElement>('[data-action]');
     if (!actionEl) {
@@ -690,6 +831,10 @@ function mount(): void {
   });
 
   root.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      hideTip();
+      return;
+    }
     if (event.key !== 'Enter' || !payload) {
       return;
     }
