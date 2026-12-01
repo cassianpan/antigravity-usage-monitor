@@ -41,7 +41,7 @@ test('plugin.json and mcp_config.json strictly follow Antigravity plugin schema'
   }
   assert.equal(manifest.name, 'antigravity-usage-monitor');
   assert.equal(manifest.displayName, 'Antigravity Usage Monitor');
-  assert.equal(manifest.version, '0.2.0');
+  assert.equal(manifest.version, '0.2.1');
   assert.equal(manifest.logo, 'assets/brand-logo.svg');
   assert.ok(Array.isArray(manifest.suggestedPrompts) && manifest.suggestedPrompts.length === 3);
   assert.ok(fs.existsSync(path.join(pluginRoot, 'assets', 'brand-logo.svg')));
@@ -189,7 +189,7 @@ test('MCP server exposes required tools, _meta entrypoints/visibility, resource,
     const dashCall = await client.callTool({ name: 'open_usage_dashboard', arguments: {} });
     const payload = dashCall.structuredContent as unknown as DashboardPayload;
     assert.equal(payload.schemaVersion, 1);
-    assert.equal(payload.pluginVersion, '0.2.0');
+    assert.equal(payload.pluginVersion, '0.2.1');
     assert.equal(payload.viewMode, 'dashboard');
     assert.equal(payload.periods.today.requestCount, 2);
     assert.equal(payload.sessions.length, 2);

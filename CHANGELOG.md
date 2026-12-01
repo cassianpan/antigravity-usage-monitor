@@ -8,6 +8,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-01
+
+### Fixed
+
+- **Calibrated background safety-audit overhead estimation & pricing (Swift + Plugin)**
+  - Updates `charsPerToken` from `3.8` to **`3.0`** (verified against observed trajectory truncation caps: `48K` chars / `16K` tokens for Stage 2, `300K` chars / `100K` tokens for Stage 3), accounts for Stage 2's **`12K`-token fixed rubric prompt** with **`17%` cache read** ratio, and adds explicit `MODEL_TIER_FLASH_LITE` (`$0.30/$0.03/$2.50`) and `MODEL_TIER_FLASH` (`$0.50/$0.05/$3.00`) rules to `shared/pricing-catalog.json` and `PricingCatalog.swift`, correcting the previous ~`1.6×` underestimate.
+  - **Gemini-only visible denominator**: Computes safety-audit overhead share, burn multiplier, uncached input ratio, and the menu bar `AUDIT` column strictly against Gemini quota-family visible spend (excluding Claude / GPT 3P spend), and reports estimated quota drain as a range (Stage 3 lower bound vs. Stage 2 + Stage 3 upper bound).
+- **Lossless historical safety-audit ledger deduplication**
+  - Eliminates duplicate historical entries caused when ledger timestamps upgraded from millisecond to microsecond precision across log rescans: pairs legacy millisecond-aligned events (`±1ms` coarse key) and collapses microsecond flag variants (`variantKey`) in-place without merging distinct same-millisecond microsecond events, preserving `version = 1` compatibility.
+- **Structured failure classification, unbilled rejections & concurrent fallback queue**
+  - Parses failure kinds (`429` / `4xx` / `5xx` / `timeout` / `unmarshal` / `canceled` / `other`) exclusively from non-triggered structured error reasons—preventing false `429` flags from free-form `triggered=true` text and preferring explicit HTTP status codes over preceding `CODE_UNKNOWN` markers.
+  - Excludes rejected `429`/`4xx`/`5xx` calls with zero output bytes from cost/token billing, excludes failed Stage 3 calls from false-positive rate calculations, and replaces the scalar parent-fallback tracker with a FIFO queue for concurrent sessions.
+- **macOS App & Plugin UI parity**
+  - Aligns severity thresholds, rounded percentages, `+$x` empty-visible & `≥10×` one-decimal multiplier formatting, zero-overhead calm row, failure breakdown alerts, zero-decimal char compaction, and hover breakdown rows across Swift and TypeScript UIs.
+
 ## [0.2.0] - 2026-12-01
 
 ### Added
