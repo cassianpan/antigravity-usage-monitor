@@ -979,8 +979,8 @@ struct SettingsView: View {
                         .foregroundStyle(statusColor)
 
                     Text(zh
-                         ? "侧边栏全屏看板与对话查询，安装后 Antigravity 自动热加载，无需重启"
-                         : "Sidebar dashboard and in-chat queries. Hot-loads in Antigravity without restart.")
+                         ? "侧边栏全屏看板与对话查询；Antigravity 运行中安装或卸载后，执行 Reload Window 即可刷新侧边栏入口"
+                         : "Sidebar dashboard and in-chat queries. Run Reload Window in Antigravity to refresh sidebar entries.")
                         .font(.system(size: 10.5))
                         .foregroundStyle(Palette.tertiary)
                         .fixedSize(horizontal: false, vertical: true)

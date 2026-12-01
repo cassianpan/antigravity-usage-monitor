@@ -982,14 +982,23 @@ final class UsageMonitorStore {
                 self.pluginStatus = updated
                 self.pluginFeedbackIsError = false
                 let versionSuffix = updated.installedVersion.map { " v\($0)" } ?? ""
+                let isAntigravityOpen = self.runningProcesses.contains(where: { $0.name == "Antigravity" })
                 if wasInstalled {
-                    self.pluginFeedback = zh
-                        ? "插件已更新至\(versionSuffix)，Antigravity 将自动热加载，无需重启。"
-                        : "Plugin updated to\(versionSuffix). Antigravity will hot-reload automatically."
+                    self.pluginFeedback = isAntigravityOpen
+                        ? (zh
+                            ? "插件已更新至\(versionSuffix)。请在 Antigravity 中执行 Developer: Reload Window 加载最新版本。"
+                            : "Plugin updated to\(versionSuffix). Run Developer: Reload Window in Antigravity to load the update.")
+                        : (zh
+                            ? "插件已更新至\(versionSuffix)。"
+                            : "Plugin updated to\(versionSuffix).")
                 } else {
-                    self.pluginFeedback = zh
-                        ? "插件\(versionSuffix) 已安装，Antigravity 将自动热加载，无需重启。"
-                        : "Plugin\(versionSuffix) installed. Antigravity will hot-reload automatically."
+                    self.pluginFeedback = isAntigravityOpen
+                        ? (zh
+                            ? "插件\(versionSuffix) 已安装。对话工具下一轮生效；执行一次 Developer: Reload Window 即可显示侧边栏入口。"
+                            : "Plugin\(versionSuffix) installed. Tools activate next turn; run Developer: Reload Window to show the sidebar entry.")
+                        : (zh
+                            ? "插件\(versionSuffix) 已安装，下次启动 Antigravity 自动生效。"
+                            : "Plugin\(versionSuffix) installed and ready for Antigravity.")
                 }
             case .failure(let error):
                 self.pluginFeedbackIsError = true

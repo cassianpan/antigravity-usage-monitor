@@ -10,6 +10,7 @@ const geminiDir = path.join(homeDir, '.gemini');
 const configDir = path.join(geminiDir, 'config');
 const pluginsDir = path.join(configDir, 'plugins');
 const antigravityDir = path.join(geminiDir, 'antigravity');
+const antigravityCliDir = path.join(geminiDir, 'antigravity-cli');
 
 const targets = [
   {
@@ -28,6 +29,12 @@ const targets = [
     label: 'plugin-data cache',
     ancestors: [geminiDir, antigravityDir, path.join(antigravityDir, 'plugin-data')],
     target: path.join(antigravityDir, 'plugin-data', 'antigravity-usage-monitor'),
+    allowSymlinkTarget: false,
+  },
+  {
+    label: 'CLI plugin_data cache',
+    ancestors: [geminiDir, antigravityCliDir, path.join(antigravityCliDir, 'plugin_data')],
+    target: path.join(antigravityCliDir, 'plugin_data', 'antigravity-usage-monitor'),
     allowSymlinkTarget: false,
   },
 ];

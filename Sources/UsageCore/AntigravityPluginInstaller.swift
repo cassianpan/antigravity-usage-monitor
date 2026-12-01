@@ -143,9 +143,11 @@ public struct AntigravityPluginInstaller: Sendable {
             return []
         }
         let antigravityDir = geminiDir.appendingPathComponent("antigravity", isDirectory: true)
+        let antigravityCLIDir = geminiDir.appendingPathComponent("antigravity-cli", isDirectory: true)
         return [
             antigravityDir.appendingPathComponent("plugin_data/\(pluginName)", isDirectory: true),
             antigravityDir.appendingPathComponent("plugin-data/\(pluginName)", isDirectory: true),
+            antigravityCLIDir.appendingPathComponent("plugin_data/\(pluginName)", isDirectory: true),
         ]
     }
 
@@ -328,7 +330,7 @@ public struct AntigravityPluginInstaller: Sendable {
         if geminiDir.lastPathComponent == ".gemini" {
             try ensureNotSymlinkAndDirectoryIfExists(geminiDir)
         }
-        if antigravityDir.lastPathComponent == "antigravity" {
+        if antigravityDir.lastPathComponent == "antigravity" || antigravityDir.lastPathComponent == "antigravity-cli" {
             try ensureNotSymlinkAndDirectoryIfExists(antigravityDir)
         }
         try ensureNotSymlinkAndDirectoryIfExists(dataParent)
