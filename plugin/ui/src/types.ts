@@ -1,0 +1,176 @@
+export type ViewMode =
+  | 'dashboard'
+  | 'inline_summary'
+  | 'inline_session'
+  | 'inline_quota';
+
+export type PeriodKey = '5h' | 'today' | 'week' | 'month' | 'all';
+
+export type AuditWindowKey = '5h' | 'today' | 'week';
+
+export type Language = 'zh' | 'en';
+
+export type Currency = 'USD' | 'CNY';
+
+export interface PreferencesPayload {
+  language: Language;
+  currency: Currency;
+  billingDay: number;
+  cnyRate: number;
+}
+
+export interface QuotaBucketPayload {
+  bucketId: string;
+  windowKind: 'fiveHour' | 'weekly' | 'other' | string;
+  displayNameZh: string;
+  displayNameEn: string;
+  usedFraction: number;
+  usedPercentageInt: number;
+  remainingPercentageInt: number;
+  safeLineFraction: number | null;
+  safeLinePercentageInt: number | null;
+  isOverPace: boolean;
+  isResetElapsed: boolean;
+  remainingSecondsUntilReset: number | null;
+  resetInZh: string;
+  resetInEn: string;
+}
+
+export interface OfficialQuotaPayload {
+  hasSnapshot: boolean;
+  planTier: string | null;
+  email: string | null;
+  isStale: boolean;
+  staleAgeSeconds: number | null;
+  syncedAgeZh: string;
+  syncedAgeEn: string;
+  buckets: QuotaBucketPayload[];
+  setupHintCommand: string;
+}
+
+export interface PeriodSummaryPayload {
+  key: PeriodKey;
+  labelZh: string;
+  labelEn: string;
+  periodRangeZh: string;
+  periodRangeEn: string;
+  elapsedDays: number;
+  totalDays: number;
+  estimatedCostUSD: number;
+  projectedCostUSD: number | null;
+  cacheSavingsUSD: number;
+  uncachedInputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  cacheHitRate: number;
+  requestCount: number;
+  hasUnpricedModels: boolean;
+  unpricedModels: string[];
+}
+
+export interface ModelBreakdownPayload {
+  modelId: string;
+  displayName: string;
+  costUSD: number;
+  share: number;
+  totalTokens: number;
+  cacheHitRate: number;
+  requestCount: number;
+  isUnpriced: boolean;
+}
+
+export interface DailyTrendPointPayload {
+  dayKey: string;
+  costUSD: number;
+  totalTokens: number;
+  requestCount: number;
+}
+
+export interface SessionUsagePayload {
+  conversationId: string;
+  shortId: string;
+  title: string;
+  primaryModel: string;
+  displayModel: string;
+  estimatedCostUSD: number;
+  cacheSavingsUSD: number;
+  uncachedInputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  cacheHitRate: number;
+  turnCount: number;
+  lastUpdatedAt: string | number;
+  isRunning: boolean;
+  subagentCount: number;
+}
+
+export type Stage1ReasonItem =
+  | { reason: string; count: number }
+  | { label: string; count: number }
+  | [string, number]
+  | string;
+
+export interface SafetyAuditWindowPayload {
+  window: AuditWindowKey;
+  stage1Total: number;
+  stage1Triggered: number;
+  stage2Calls: number;
+  stage3Calls: number;
+  stage3FalsePositives: number;
+  stage3AvgChars: number;
+  estimatedInputTokens: number;
+  estimatedExtraCostUSD: number;
+  hiddenShare: number;
+  burnMultiplier: number | null;
+  rateLimit429Count: number;
+  stage3ParentFallbackCalls: number;
+  totalBlockedSeconds: number;
+  topStage1Reasons: Stage1ReasonItem[];
+}
+
+export interface SafetyAuditPayload {
+  available: boolean;
+  shouldDisplay: boolean;
+  selectedWindow: AuditWindowKey;
+  windows: Record<AuditWindowKey, SafetyAuditWindowPayload>;
+}
+
+export interface RunningAgentsPayload {
+  available: boolean;
+  totalCount: number;
+  desktopCount: number;
+  cliCount: number;
+}
+
+export interface DashboardPayload {
+  schemaVersion: 1;
+  pluginVersion: string;
+  platform: string;
+  generatedAt: string;
+  viewMode: ViewMode;
+  selectedPeriod: PeriodKey;
+  preferences: PreferencesPayload;
+  officialQuota: OfficialQuotaPayload;
+  periods: Record<PeriodKey, PeriodSummaryPayload>;
+  modelsByPeriod: Record<PeriodKey, ModelBreakdownPayload[]>;
+  dailyTrend: DailyTrendPointPayload[];
+  activeSession: SessionUsagePayload | null;
+  sessions: SessionUsagePayload[];
+  safetyAudit: SafetyAuditPayload;
+  runningAgents: RunningAgentsPayload;
+}
+
+export interface UIState {
+  period: PeriodKey;
+  auditWindow: AuditWindowKey;
+  sessionQuery: string;
+  sessionsExpanded: boolean;
+  isLoading: boolean;
+  isRefreshing: boolean;
+  isSavingPref: boolean;
+  copiedHint: boolean;
+  errorMessage: string | null;
+  viewportWidth: number;
+}

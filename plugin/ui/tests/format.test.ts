@@ -1,0 +1,625 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  clamp01,
+  escapeHtml,
+  formatCompactTokens,
+  formatCountdown,
+  formatDuration,
+  formatMoney,
+  formatMoneyCompact,
+  formatMultiplier,
+  formatPercent,
+  formatRelativeTime,
+  formatShortDay,
+  normalizeStage1Reason,
+  safeRate,
+} from '../src/format';
+import {
+  createInitialUIState,
+  filterSessions,
+  renderDashboard,
+  renderErrorState,
+  renderLoading,
+  renderSessionsTableBody,
+} from '../src/render';
+import type { DashboardPayload, PeriodSummaryPayload } from '../src/types';
+
+function makePeriod(
+  key: PeriodSummaryPayload['key'],
+  costUSD: number,
+  tokens: number,
+): PeriodSummaryPayload {
+  return {
+    key,
+    labelZh: key,
+    labelEn: key,
+    periodRangeZh: '2026/11/01 – 2026/12/01',
+    periodRangeEn: 'Nov 1 – Dec 1, 2026',
+    elapsedDays: 10,
+    totalDays: 30,
+    estimatedCostUSD: costUSD,
+    projectedCostUSD: key === 'month' ? costUSD * 3 : null,
+    cacheSavingsUSD: costUSD * 0.4,
+    uncachedInputTokens: Math.round(tokens * 0.3),
+    cacheReadTokens: Math.round(tokens * 0.5),
+    outputTokens: Math.round(tokens * 0.2),
+    totalTokens: tokens,
+    cacheHitRate: 0.625,
+    requestCount: 42,
+    hasUnpricedModels: false,
+    unpricedModels: [],
+  };
+}
+
+function makePayload(overrides: Partial<DashboardPayload> = {}): DashboardPayload {
+  const base: DashboardPayload = {
+    schemaVersion: 1,
+    pluginVersion: '0.2.0',
+    platform: 'darwin',
+    generatedAt: '2026-12-01T10:00:00.000Z',
+    viewMode: 'dashboard',
+    selectedPeriod: 'today',
+    preferences: {
+      language: 'zh',
+      currency: 'USD',
+      billingDay: 15,
+      cnyRate: 7.2,
+    },
+    officialQuota: {
+      hasSnapshot: true,
+      planTier: 'Pro',
+      email: 'dev@example.com',
+      isStale: false,
+      staleAgeSeconds: 30,
+      syncedAgeZh: '刚刚',
+      syncedAgeEn: 'just now',
+      buckets: [
+        {
+          bucketId: 'gemini-5h',
+          windowKind: 'fiveHour',
+          displayNameZh: '5 小时限额',
+          displayNameEn: '5-hour limit',
+          usedFraction: 0.42,
+          usedPercentageInt: 42,
+          remainingPercentageInt: 58,
+          safeLineFraction: 0.35,
+          safeLinePercentageInt: 35,
+          isOverPace: true,
+          isResetElapsed: false,
+          remainingSecondsUntilReset: 7500,
+          resetInZh: '2小时 5分',
+          resetInEn: '2h 5m',
+        },
+        {
+          bucketId: 'gemini-weekly',
+          windowKind: 'weekly',
+          displayNameZh: '周限额',
+          displayNameEn: 'Weekly limit',
+          usedFraction: 0.28,
+          usedPercentageInt: 28,
+          remainingPercentageInt: 72,
+          safeLineFraction: 0.43,
+          safeLinePercentageInt: 43,
+          isOverPace: false,
+          isResetElapsed: false,
+          remainingSecondsUntilReset: 345600,
+          resetInZh: '4天 0小时',
+          resetInEn: '4d 0h',
+        },
+      ],
+      setupHintCommand: 'agy statusline --install',
+    },
+    periods: {
+      '5h': makePeriod('5h', 1.85, 320_000),
+      today: makePeriod('today', 4.5, 980_000),
+      week: makePeriod('week', 21.4, 4_200_000),
+      month: makePeriod('month', 68.25, 14_500_000),
+      all: makePeriod('all', 142.9, 31_000_000),
+    },
+    modelsByPeriod: {
+      '5h': [],
+      today: [
+        {
+          modelId: 'gemini-3-pro',
+          displayName: 'Gemini 3 Pro',
+          costUSD: 3.1,
+          share: 0.69,
+          totalTokens: 650_000,
+          cacheHitRate: 0.68,
+          requestCount: 25,
+          isUnpriced: false,
+        },
+        {
+          modelId: 'claude-sonnet-4-5',
+          displayName: 'Claude Sonnet 4.5',
+          costUSD: 1.4,
+          share: 0.31,
+          totalTokens: 330_000,
+          cacheHitRate: 0.52,
+          requestCount: 17,
+          isUnpriced: false,
+        },
+      ],
+      week: [],
+      month: [],
+      all: [],
+    },
+    dailyTrend: [
+      { dayKey: '2026-11-28', costUSD: 2.1, totalTokens: 400_000, requestCount: 18 },
+      { dayKey: '2026-11-29', costUSD: 0, totalTokens: 0, requestCount: 0 },
+      { dayKey: '2026-11-30', costUSD: 5.4, totalTokens: 1_100_000, requestCount: 44 },
+      { dayKey: '2026-12-01', costUSD: 4.5, totalTokens: 980_000, requestCount: 42 },
+    ],
+    activeSession: {
+      conversationId: 'conv-active-1',
+      shortId: 'conv-act',
+      title: 'Refactor MCP App UI',
+      primaryModel: 'gemini-3-pro',
+      displayModel: 'Gemini 3 Pro',
+      estimatedCostUSD: 1.25,
+      cacheSavingsUSD: 0.48,
+      uncachedInputTokens: 120_000,
+      cacheReadTokens: 200_000,
+      outputTokens: 35_000,
+      totalTokens: 355_000,
+      cacheHitRate: 0.625,
+      turnCount: 12,
+      lastUpdatedAt: '2026-12-01T09:58:00.000Z',
+      isRunning: true,
+      subagentCount: 2,
+    },
+    sessions: [
+      {
+        conversationId: 'conv-active-1',
+        shortId: 'conv-act',
+        title: 'Refactor MCP App UI',
+        primaryModel: 'gemini-3-pro',
+        displayModel: 'Gemini 3 Pro',
+        estimatedCostUSD: 1.25,
+        cacheSavingsUSD: 0.48,
+        uncachedInputTokens: 120_000,
+        cacheReadTokens: 200_000,
+        outputTokens: 35_000,
+        totalTokens: 355_000,
+        cacheHitRate: 0.625,
+        turnCount: 12,
+        lastUpdatedAt: '2026-12-01T09:58:00.000Z',
+        isRunning: true,
+        subagentCount: 2,
+      },
+      {
+        conversationId: 'conv-older-2',
+        shortId: 'conv-old',
+        title: 'Fix SQLite read-only path',
+        primaryModel: 'claude-sonnet-4-5',
+        displayModel: 'Claude Sonnet 4.5',
+        estimatedCostUSD: 0.85,
+        cacheSavingsUSD: 0.2,
+        uncachedInputTokens: 80_000,
+        cacheReadTokens: 90_000,
+        outputTokens: 20_000,
+        totalTokens: 190_000,
+        cacheHitRate: 0.53,
+        turnCount: 7,
+        lastUpdatedAt: '2026-12-01T08:15:00.000Z',
+        isRunning: false,
+        subagentCount: 0,
+      },
+    ],
+    safetyAudit: {
+      available: true,
+      shouldDisplay: true,
+      selectedWindow: 'today',
+      windows: {
+        '5h': {
+          window: '5h',
+          stage1Total: 40,
+          stage1Triggered: 8,
+          stage2Calls: 6,
+          stage3Calls: 3,
+          stage3FalsePositives: 1,
+          stage3AvgChars: 14500,
+          estimatedInputTokens: 85_000,
+          estimatedExtraCostUSD: 0.72,
+          hiddenShare: 0.28,
+          burnMultiplier: 1.39,
+          rateLimit429Count: 0,
+          stage3ParentFallbackCalls: 0,
+          totalBlockedSeconds: 18.5,
+          topStage1Reasons: [{ reason: 'shell_pipe', count: 5 }],
+        },
+        today: {
+          window: 'today',
+          stage1Total: 110,
+          stage1Triggered: 22,
+          stage2Calls: 14,
+          stage3Calls: 8,
+          stage3FalsePositives: 2,
+          stage3AvgChars: 18200,
+          estimatedInputTokens: 260_000,
+          estimatedExtraCostUSD: 2.34,
+          hiddenShare: 0.342,
+          burnMultiplier: 1.52,
+          rateLimit429Count: 3,
+          stage3ParentFallbackCalls: 1,
+          totalBlockedSeconds: 74,
+          topStage1Reasons: [
+            { reason: 'shell_pipe', count: 11 },
+            { reason: 'network_fetch', count: 4 },
+          ],
+        },
+        week: {
+          window: 'week',
+          stage1Total: 420,
+          stage1Triggered: 90,
+          stage2Calls: 50,
+          stage3Calls: 25,
+          stage3FalsePositives: 6,
+          stage3AvgChars: 16000,
+          estimatedInputTokens: 780_000,
+          estimatedExtraCostUSD: 8.1,
+          hiddenShare: 0.275,
+          burnMultiplier: 1.38,
+          rateLimit429Count: 5,
+          stage3ParentFallbackCalls: 2,
+          totalBlockedSeconds: 210,
+          topStage1Reasons: [],
+        },
+      },
+    },
+    runningAgents: {
+      available: true,
+      totalCount: 2,
+      desktopCount: 1,
+      cliCount: 1,
+    },
+  };
+  return { ...base, ...overrides };
+}
+
+test('formatMoney handles USD/CNY boundaries and NaN/Infinity safely', () => {
+  assert.equal(formatMoney(12.345, 'USD'), '$12.35');
+  assert.equal(formatMoney(10, 'CNY', 7.25), '¥72.50');
+  assert.equal(formatMoney(0.0042, 'USD'), '$0.0042');
+  assert.equal(formatMoney(-0.0042, 'USD'), '-$0.0042');
+  assert.equal(formatMoney(12345.67, 'USD'), '$12,346');
+  assert.equal(formatMoney(Number.NaN, 'USD'), '$0.00');
+  assert.equal(formatMoney(Number.POSITIVE_INFINITY, 'CNY', 7.2), '¥0.00');
+  assert.equal(formatMoney(Number.NEGATIVE_INFINITY, 'USD'), '$0.00');
+  assert.equal(formatMoney(10, 'CNY', Number.NaN), '¥72.00');
+  assert.equal(safeRate('CNY', -3), 7.2);
+  assert.equal(safeRate('USD', 999), 1);
+});
+
+test('formatMoneyCompact & formatCompactTokens handle ranges and non-finite inputs', () => {
+  assert.equal(formatMoneyCompact(1_500_000, 'USD'), '$1.50M');
+  assert.equal(formatMoneyCompact(15_400, 'USD'), '$15.4k');
+  assert.equal(formatMoneyCompact(128.4, 'USD'), '$128');
+  assert.equal(formatMoneyCompact(4.25, 'USD'), '$4.25');
+  assert.equal(formatMoneyCompact(Number.NaN, 'CNY', 7.2), '¥0.00');
+
+  assert.equal(formatCompactTokens(2_450_000_000), '2.45B');
+  assert.equal(formatCompactTokens(4_200_000), '4.20M');
+  assert.equal(formatCompactTokens(12_340), '12.3K');
+  assert.equal(formatCompactTokens(999), '999');
+  assert.equal(formatCompactTokens(-1500), '-1.5K');
+  assert.equal(formatCompactTokens(Number.NaN), '0');
+  assert.equal(formatCompactTokens(Number.POSITIVE_INFINITY), '0');
+});
+
+test('percent, multiplier, duration, countdown, relativeTime, shortDay guard edge values', () => {
+  assert.equal(clamp01(Number.NaN), 0);
+  assert.equal(clamp01(-0.5), 0);
+  assert.equal(clamp01(1.8), 1);
+
+  assert.equal(formatPercent(0.625, 0), '62%');
+  assert.equal(formatPercent(0.625, 1), '62.5%');
+  assert.equal(formatPercent(Number.NaN, 1), '0.0%');
+
+  assert.equal(formatMultiplier(1.523), '1.52×');
+  assert.equal(formatMultiplier(0.4), '1.00×');
+  assert.equal(formatMultiplier(Number.NaN), '1.00×');
+  assert.equal(formatMultiplier(null), '—');
+
+  assert.equal(formatDuration(0, 'zh'), '0 秒');
+  assert.equal(formatDuration(Number.NaN, 'en'), '0s');
+  assert.equal(formatDuration(4.24, 'en'), '4.2s');
+  assert.equal(formatDuration(74, 'zh'), '1分 14秒');
+  assert.equal(formatDuration(3720, 'en'), '1h 2m');
+
+  assert.equal(formatCountdown(Number.NaN, 'zh'), '即将重置');
+  assert.equal(formatCountdown(0, 'en'), 'resetting');
+  assert.equal(formatCountdown(90000, 'en'), '1d 1h');
+  assert.equal(formatCountdown(7500, 'zh'), '2小时 5分');
+
+  const now = Date.parse('2026-12-01T10:00:00.000Z');
+  assert.equal(formatRelativeTime('2026-12-01T09:59:30.000Z', 'zh', now), '刚刚');
+  assert.equal(formatRelativeTime('2026-12-01T09:55:00.000Z', 'en', now), '5m ago');
+  assert.equal(formatRelativeTime('invalid-date', 'zh', now), '—');
+  assert.equal(formatRelativeTime(Number.NaN, 'en', now), '—');
+
+  assert.equal(formatShortDay('2026-12-01'), '12/01');
+  assert.deepEqual(normalizeStage1Reason(['pipe', 3]), { reason: 'pipe', count: 3 });
+  assert.deepEqual(normalizeStage1Reason({ label: 'sudo', count: 2 }), {
+    reason: 'sudo',
+    count: 2,
+  });
+});
+
+test('escapeHtml and renderDashboard neutralize XSS payloads across all untrusted fields', () => {
+  const xss = `<script>alert("xss")</script><img src=x onerror='alert(1)'>`;
+  assert.equal(
+    escapeHtml(xss),
+    '&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;&lt;img src=x onerror=&#39;alert(1)&#39;&gt;',
+  );
+
+  const payload = makePayload({
+    officialQuota: {
+      hasSnapshot: false,
+      planTier: `<img src=x onerror=alert('plan')>`,
+      email: `user"onmouseover="alert(1)@example.com`,
+      isStale: false,
+      staleAgeSeconds: null,
+      syncedAgeZh: '',
+      syncedAgeEn: '',
+      buckets: [],
+      setupHintCommand: `agy statusline && <script>evil()</script>`,
+    },
+    activeSession: {
+      conversationId: 'conv-xss',
+      shortId: '<svg onload=alert(1)>',
+      title: xss,
+      primaryModel: '<b>bad-model</b>',
+      displayModel: `<script>modelXss()</script>`,
+      estimatedCostUSD: 1.5,
+      cacheSavingsUSD: 0.2,
+      uncachedInputTokens: 1000,
+      cacheReadTokens: 2000,
+      outputTokens: 500,
+      totalTokens: 3500,
+      cacheHitRate: 0.66,
+      turnCount: 3,
+      lastUpdatedAt: '2026-12-01T09:59:00.000Z',
+      isRunning: false,
+      subagentCount: 0,
+    },
+    sessions: [],
+  });
+  payload.modelsByPeriod.today = [
+    {
+      modelId: '<script>id()</script>',
+      displayName: '<img src=x onerror=alert(2)>',
+      costUSD: 2.0,
+      share: 1,
+      totalTokens: 5000,
+      cacheHitRate: 0.5,
+      requestCount: 4,
+      isUnpriced: false,
+    },
+  ];
+  payload.safetyAudit.windows.today.topStage1Reasons = [
+    { reason: `<script>reasonXss()</script>`, count: 3 },
+  ];
+
+  const wideState = {
+    ...createInitialUIState(1024),
+    isLoading: false,
+    sessionQuery: '',
+    errorMessage: `<img src=x onerror=alert('err')>`,
+  };
+
+  const html = renderDashboard(payload, wideState);
+  assert.doesNotMatch(html, /<script>/i);
+  assert.doesNotMatch(html, /<img\s+src=x/i);
+  assert.doesNotMatch(html, /<svg\s+onload=/i);
+  assert.match(html, /&lt;script&gt;alert\(&quot;xss&quot;\)&lt;\/script&gt;/);
+  assert.match(html, /&lt;script&gt;modelXss\(\)&lt;\/script&gt;/);
+  assert.match(html, /&lt;script&gt;reasonXss\(\)&lt;\/script&gt;/);
+  assert.match(html, /data-action="copy-hint"/);
+
+  const queryXssHtml = renderDashboard(payload, {
+    ...wideState,
+    sessionQuery: `"><script>q()</script>`,
+  });
+  assert.doesNotMatch(queryXssHtml, /<script>/i);
+  assert.match(queryXssHtml, /&quot;&gt;&lt;script&gt;q\(\)&lt;\/script&gt;/);
+
+  const errHtml = renderErrorState(xss, 'zh');
+  assert.doesNotMatch(errHtml, /<script>/i);
+});
+
+test('renders all three responsive states cleanly (inline, narrow side pane, wide full screen)', () => {
+  const payload = makePayload();
+
+  // 1. Inline summary
+  const inlineSummaryHtml = renderDashboard(
+    { ...payload, viewMode: 'inline_summary' },
+    createInitialUIState(520),
+  );
+  assert.match(inlineSummaryHtml, /data-view="inline_summary"/);
+  assert.match(inlineSummaryHtml, /inline-cols/);
+  assert.match(inlineSummaryHtml, /inline-pace/);
+  assert.match(inlineSummaryHtml, /42%/);
+  assert.match(inlineSummaryHtml, /1\.52×/);
+
+  // 2. Inline session
+  const inlineSessionHtml = renderDashboard(
+    { ...payload, viewMode: 'inline_session' },
+    createInitialUIState(520),
+  );
+  assert.match(inlineSessionHtml, /data-view="inline_session"/);
+  assert.match(inlineSessionHtml, /Refactor MCP App UI/);
+  assert.match(inlineSessionHtml, /Fix SQLite read-only path/);
+
+  // 3. Narrow side pane (< 680px)
+  const narrowState = { ...createInitialUIState(420), isLoading: false };
+  const narrowHtml = renderDashboard(payload, narrowState);
+  assert.match(narrowHtml, /data-view="dashboard-narrow"/);
+  assert.match(narrowHtml, /data-section="quota"/);
+  assert.match(narrowHtml, /data-section="safety-audit"/);
+  assert.match(narrowHtml, /429×3/);
+  assert.match(narrowHtml, /data-section="spend"/);
+  assert.match(narrowHtml, /data-section="sessions"/);
+  assert.match(narrowHtml, /展开最近 2 条会话明细/);
+  assert.match(narrowHtml, /2 运行中/);
+  assert.doesNotMatch(narrowHtml, /Fix SQLite read-only path/);
+
+  // Expanded narrow sessions reveals second session
+  const narrowExpandedHtml = renderDashboard(payload, {
+    ...narrowState,
+    sessionsExpanded: true,
+  });
+  assert.match(narrowExpandedHtml, /Fix SQLite read-only path/);
+
+  // 4. Wide full screen (>= 680px)
+  const wideState = { ...createInitialUIState(1080), isLoading: false };
+  const wideHtml = renderDashboard(payload, wideState);
+  assert.match(wideHtml, /data-view="dashboard-wide"/);
+  assert.match(wideHtml, /wide-grid/);
+  assert.match(wideHtml, /data-section="models"/);
+  assert.match(wideHtml, /data-section="sessions-table"/);
+  assert.match(wideHtml, /data-session-search/);
+  assert.match(wideHtml, /dev@example\.com/);
+
+  // Live session filtering
+  assert.equal(filterSessions(payload, 'sqlite').length, 1);
+  const { tbodyHtml, countText } = renderSessionsTableBody(payload, 'sqlite');
+  assert.equal(countText, '1 / 2');
+  assert.match(tbodyHtml, /Fix SQLite read-only path/);
+  assert.doesNotMatch(tbodyHtml, /Refactor MCP App UI/);
+
+  // Loading view
+  assert.match(renderLoading('en'), /Loading local usage metrics/);
+});
+
+test('graceful degradation: hides safety audit when shouldDisplay=false and shows read-only hint without snapshot', () => {
+  const payload = makePayload({
+    preferences: { language: 'en', currency: 'CNY', billingDay: 0, cnyRate: 7.2 },
+    officialQuota: {
+      hasSnapshot: false,
+      planTier: null,
+      email: null,
+      isStale: false,
+      staleAgeSeconds: null,
+      syncedAgeZh: '',
+      syncedAgeEn: '',
+      buckets: [],
+      setupHintCommand: 'agy statusline',
+    },
+    safetyAudit: {
+      ...makePayload().safetyAudit,
+      available: false,
+      shouldDisplay: false,
+    },
+    runningAgents: {
+      available: false,
+      totalCount: 0,
+      desktopCount: 0,
+      cliCount: 0,
+    },
+  });
+
+  const html = renderDashboard(payload, { ...createInitialUIState(420), isLoading: false });
+  assert.doesNotMatch(html, /data-section="safety-audit"/);
+  assert.match(html, /strictly read-only/i);
+  assert.match(html, /data-action="copy-hint"/);
+  assert.match(html, /¥32\.40/);
+  assert.doesNotMatch(html, /active<\/span>/);
+
+  const inlineQuotaHtml = renderDashboard(
+    { ...payload, viewMode: 'inline_quota' },
+    createInitialUIState(520),
+  );
+  assert.match(inlineQuotaHtml, /data-view="inline_quota"/);
+  assert.match(inlineQuotaHtml, /No official statusLine snapshot/);
+  assert.match(inlineQuotaHtml, /Cache 62%/);
+});
+
+test('handles nullable safeLineFraction, inactive/elapsed quota buckets, and null burnMultiplier cleanly', () => {
+  const base = makePayload();
+  const payload = makePayload({
+    officialQuota: {
+      ...base.officialQuota,
+      buckets: [
+        {
+          bucketId: 'third-party-bucket',
+          windowKind: 'other',
+          displayNameZh: '3P 模型限额',
+          displayNameEn: '3P Model Limit',
+          usedFraction: 0,
+          usedPercentageInt: 0,
+          remainingPercentageInt: 100,
+          safeLineFraction: null,
+          safeLinePercentageInt: null,
+          isOverPace: false,
+          isResetElapsed: false,
+          remainingSecondsUntilReset: null,
+          resetInZh: '-',
+          resetInEn: '-',
+        },
+        {
+          bucketId: 'gemini-5h-elapsed',
+          windowKind: 'fiveHour',
+          displayNameZh: '5 小时限额',
+          displayNameEn: '5-hour limit',
+          usedFraction: 0.6,
+          usedPercentageInt: 60,
+          remainingPercentageInt: 40,
+          safeLineFraction: null,
+          safeLinePercentageInt: null,
+          isOverPace: false,
+          isResetElapsed: true,
+          remainingSecondsUntilReset: null,
+          resetInZh: '-',
+          resetInEn: '-',
+        },
+      ],
+    },
+    safetyAudit: {
+      ...base.safetyAudit,
+      windows: {
+        ...base.safetyAudit.windows,
+        today: {
+          ...base.safetyAudit.windows.today,
+          burnMultiplier: null,
+        },
+      },
+    },
+  });
+
+  // Narrow dashboard (zh)
+  const zhHtml = renderDashboard(payload, { ...createInitialUIState(420), isLoading: false });
+  assert.doesNotMatch(zhHtml, /class="safe-marker"/);
+  assert.doesNotMatch(zhHtml, /安全配速线 0%/);
+  assert.doesNotMatch(zhHtml, /- 后重置/);
+  assert.match(zhHtml, /无配速基准/);
+  assert.match(zhHtml, /未激活/);
+  assert.match(zhHtml, /已到重置时间/);
+  assert.match(zhHtml, /等待重置刷新/);
+  assert.match(zhHtml, />—<\/span>/);
+
+  // Narrow dashboard (en)
+  const enPayload: DashboardPayload = {
+    ...payload,
+    preferences: { ...payload.preferences, language: 'en' },
+  };
+  const enHtml = renderDashboard(enPayload, { ...createInitialUIState(420), isLoading: false });
+  assert.doesNotMatch(enHtml, /class="safe-marker"/);
+  assert.doesNotMatch(enHtml, /Safe pace 0%/);
+  assert.doesNotMatch(enHtml, /Resets in -/);
+  assert.match(enHtml, /No pace baseline/);
+  assert.match(enHtml, /Inactive/);
+  assert.match(enHtml, /Window elapsed/);
+  assert.match(enHtml, /Reset elapsed/);
+
+  // Inline pace strip with nullable safeLineFraction & inactive/elapsed buckets
+  const inlineHtml = renderDashboard(
+    { ...payload, viewMode: 'inline_summary' },
+    createInitialUIState(520),
+  );
+  assert.doesNotMatch(inlineHtml, /class="safe-marker"/);
+  assert.match(inlineHtml, /0% · 未激活/);
+  assert.match(inlineHtml, /60% · 已到重置/);
+  assert.match(inlineHtml, /审查倍率 —/);
+});

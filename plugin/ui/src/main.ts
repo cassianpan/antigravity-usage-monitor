@@ -1,0 +1,511 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from '@modelcontextprotocol/ext-apps';
+import type { McpUiHostContext } from '@modelcontextprotocol/ext-apps';
+import {
+  WIDE_BREAKPOINT_PX,
+  createInitialUIState,
+  renderDashboard,
+  renderErrorState,
+  renderLoading,
+  renderSessionsTableBody,
+} from './render';
+import type {
+  AuditWindowKey,
+  Currency,
+  DashboardPayload,
+  Language,
+  PeriodKey,
+  UIState,
+} from './types';
+
+const FALLBACK_FETCH_DELAY_MS = 600;
+
+function isDashboardPayload(value: unknown): value is DashboardPayload {
+  if (!value || typeof value !== 'object') {
+    return false;
+  }
+  const obj = value as Record<string, unknown>;
+  return (
+    obj.schemaVersion === 1 &&
+    typeof obj.viewMode === 'string' &&
+    typeof obj.preferences === 'object' &&
+    obj.preferences !== null &&
+    typeof obj.periods === 'object' &&
+    obj.periods !== null &&
+    typeof obj.officialQuota === 'object' &&
+    obj.officialQuota !== null
+  );
+}
+
+function extractTextFromResult(result: { content?: unknown }): string {
+  if (!Array.isArray(result.content)) {
+    return '';
+  }
+  for (const block of result.content) {
+    if (
+      block &&
+      typeof block === 'object' &&
+      'type' in block &&
+      (block as { type?: unknown }).type === 'text' &&
+      'text' in block &&
+      typeof (block as { text?: unknown }).text === 'string'
+    ) {
+      return (block as { text: string }).text;
+    }
+  }
+  return '';
+}
+
+function isPeriodKey(v: unknown): v is PeriodKey {
+  return (
+    v === '5h' ||
+    v === 'today' ||
+    v === 'week' ||
+    v === 'month' ||
+    v === 'all'
+  );
+}
+
+function isAuditWindowKey(v: unknown): v is AuditWindowKey {
+  return v === '5h' || v === 'today' || v === 'week';
+}
+
+function inferLanguageFromLocale(locale: string | undefined): Language {
+  if (typeof locale === 'string' && locale.toLowerCase().startsWith('en')) {
+    return 'en';
+  }
+  return 'zh';
+}
+
+function applyHostContext(ctx: McpUiHostContext | undefined): void {
+  if (!ctx) {
+    return;
+  }
+  if (ctx.theme) {
+    applyDocumentTheme(ctx.theme);
+  }
+  if (ctx.styles?.variables) {
+    applyHostStyleVariables(ctx.styles.variables);
+  }
+}
+
+async function copyText(text: string): Promise<boolean> {
+  if (!text) {
+    return false;
+  }
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall back to execCommand inside isolated iframe when clipboard API is denied
+  }
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    textarea.style.pointerEvents = 'none';
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function mount(): void {
+  const rootEl = document.getElementById('app');
+  if (!rootEl) {
+    return;
+  }
+  const root: HTMLElement = rootEl;
+
+  let payload: DashboardPayload | null = null;
+  let fallbackLang: Language = inferLanguageFromLocale(navigator.language);
+  let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  let resizeRaf: number | null = null;
+  let connected = false;
+  let hasServerTools = true;
+  let inFlightToolCalls = 0;
+
+  const state: UIState = createInitialUIState(window.innerWidth || 400);
+
+  function clearFallbackTimer(): void {
+    if (fallbackTimer !== null) {
+      clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+  }
+
+  function currentLanguage(): Language {
+    return payload?.preferences.language ?? fallbackLang;
+  }
+
+  function render(): void {
+    if (payload) {
+      root.innerHTML = renderDashboard(payload, state);
+      return;
+    }
+    if (state.errorMessage) {
+      root.innerHTML = renderErrorState(state.errorMessage, currentLanguage());
+      return;
+    }
+    root.innerHTML = renderLoading(currentLanguage());
+  }
+
+  function applyPayload(next: DashboardPayload, preserveLocalTabs: boolean): void {
+    clearFallbackTimer();
+    payload =
+      preserveLocalTabs && payload
+        ? { ...next, viewMode: payload.viewMode }
+        : next;
+    state.isLoading = false;
+    state.errorMessage = null;
+    if (!preserveLocalTabs) {
+      if (isPeriodKey(next.selectedPeriod)) {
+        state.period = next.selectedPeriod;
+      }
+      if (isAuditWindowKey(next.safetyAudit.selectedWindow)) {
+        state.auditWindow = next.safetyAudit.selectedWindow;
+      }
+    }
+    render();
+  }
+
+  function handleToolResult(
+    result: { structuredContent?: unknown; isError?: boolean; content?: unknown },
+    preserveLocalTabs = false,
+  ): void {
+    clearFallbackTimer();
+    if (result.isError) {
+      const msg =
+        extractTextFromResult(result) ||
+        (currentLanguage() === 'zh'
+          ? '读取本地用量数据失败'
+          : 'Failed to load local usage data');
+      state.isLoading = false;
+      state.errorMessage = msg;
+      render();
+      return;
+    }
+    if (isDashboardPayload(result.structuredContent)) {
+      applyPayload(result.structuredContent, preserveLocalTabs);
+      return;
+    }
+    const text = extractTextFromResult(result);
+    if (!payload) {
+      state.isLoading = false;
+      state.errorMessage =
+        text ||
+        (currentLanguage() === 'zh'
+          ? '未收到结构化用量数据'
+          : 'No structured usage payload received');
+      render();
+    }
+  }
+
+  const app = new App(
+    { name: 'Antigravity Usage Monitor', version: '0.2.0' },
+    {},
+  );
+
+  async function callAppTool(
+    name: 'app_refresh_data' | 'app_set_preferences',
+    args: Record<string, unknown>,
+    preserveLocalTabs: boolean,
+  ): Promise<void> {
+    if (!connected || !hasServerTools || inFlightToolCalls >= 3) {
+      return;
+    }
+    inFlightToolCalls += 1;
+    try {
+      const result = await app.callServerTool({ name, arguments: args });
+      handleToolResult(result, preserveLocalTabs);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      state.isLoading = false;
+      state.errorMessage =
+        currentLanguage() === 'zh'
+          ? `请求失败：${detail}`
+          : `Request failed: ${detail}`;
+      render();
+    } finally {
+      inFlightToolCalls = Math.max(0, inFlightToolCalls - 1);
+    }
+  }
+
+  async function refreshData(forceRescan: boolean): Promise<void> {
+    if (state.isRefreshing) {
+      return;
+    }
+    state.isRefreshing = true;
+    render();
+    try {
+      const currentViewMode = payload?.viewMode ?? 'dashboard';
+      const args: Record<string, unknown> = {
+        period: state.period,
+        auditWindow: state.auditWindow,
+        forceRescan,
+        viewMode: currentViewMode,
+      };
+      if (
+        currentViewMode === 'inline_session' &&
+        payload?.activeSession?.conversationId
+      ) {
+        args.conversationId = payload.activeSession.conversationId;
+      }
+      await callAppTool('app_refresh_data', args, true);
+    } finally {
+      state.isRefreshing = false;
+      render();
+    }
+  }
+
+  async function savePreferences(patch: {
+    language?: Language;
+    currency?: Currency;
+    billingDay?: number;
+  }): Promise<void> {
+    if (state.isSavingPref) {
+      return;
+    }
+    state.isSavingPref = true;
+    render();
+    try {
+      const currentViewMode = payload?.viewMode ?? 'dashboard';
+      const args: Record<string, unknown> = {
+        ...patch,
+        viewMode: currentViewMode,
+      };
+      if (
+        currentViewMode === 'inline_session' &&
+        payload?.activeSession?.conversationId
+      ) {
+        args.conversationId = payload.activeSession.conversationId;
+      }
+      await callAppTool('app_set_preferences', args, true);
+    } finally {
+      state.isSavingPref = false;
+      render();
+    }
+  }
+
+  // Register ALL MCP App lifecycle handlers BEFORE await app.connect()
+  app.ontoolinput = (params) => {
+    const args = params?.arguments;
+    if (args && typeof args === 'object') {
+      const rec = args as Record<string, unknown>;
+      if (isPeriodKey(rec.period)) {
+        state.period = rec.period;
+      }
+      if (isAuditWindowKey(rec.auditWindow)) {
+        state.auditWindow = rec.auditWindow;
+      }
+    }
+    if (!payload) {
+      state.isLoading = true;
+      state.errorMessage = null;
+      render();
+    }
+  };
+
+  app.ontoolresult = (result) => {
+    handleToolResult(result, false);
+  };
+
+  app.ontoolcancelled = (params) => {
+    clearFallbackTimer();
+    if (!payload) {
+      state.isLoading = false;
+      const reason =
+        params && typeof params.reason === 'string' && params.reason.trim()
+          ? params.reason.trim()
+          : currentLanguage() === 'zh'
+            ? '工具调用已取消'
+            : 'Tool call cancelled';
+      state.errorMessage = reason;
+      render();
+    }
+  };
+
+  app.onhostcontextchanged = (ctx) => {
+    applyHostContext(ctx);
+    if (ctx.locale && !payload) {
+      fallbackLang = inferLanguageFromLocale(ctx.locale);
+      render();
+    }
+  };
+
+  // Delegated UI event listeners (CSP-safe: zero inline handlers)
+  root.addEventListener('click', (event) => {
+    const target = event.target as HTMLElement | null;
+    const actionEl = target?.closest<HTMLElement>('[data-action]');
+    if (!actionEl) {
+      return;
+    }
+    const action = actionEl.dataset.action;
+    switch (action) {
+      case 'refresh': {
+        void refreshData(true);
+        break;
+      }
+      case 'set-period': {
+        const nextPeriod = actionEl.dataset.period;
+        if (isPeriodKey(nextPeriod) && nextPeriod !== state.period) {
+          state.period = nextPeriod;
+          render();
+        }
+        break;
+      }
+      case 'set-audit-window': {
+        const nextWin = actionEl.dataset.auditWindow;
+        if (isAuditWindowKey(nextWin) && nextWin !== state.auditWindow) {
+          state.auditWindow = nextWin;
+          render();
+        }
+        break;
+      }
+      case 'toggle-language': {
+        if (payload) {
+          const nextLang: Language =
+            payload.preferences.language === 'zh' ? 'en' : 'zh';
+          void savePreferences({ language: nextLang });
+        }
+        break;
+      }
+      case 'toggle-currency': {
+        if (payload) {
+          const nextCurrency: Currency =
+            payload.preferences.currency === 'USD' ? 'CNY' : 'USD';
+          void savePreferences({ currency: nextCurrency });
+        }
+        break;
+      }
+      case 'toggle-sessions': {
+        state.sessionsExpanded = !state.sessionsExpanded;
+        render();
+        break;
+      }
+      case 'copy-hint': {
+        const cmd = payload?.officialQuota.setupHintCommand || 'agy statusline';
+        void copyText(cmd).then((ok) => {
+          if (!ok) {
+            return;
+          }
+          state.copiedHint = true;
+          render();
+          if (copyTimer !== null) {
+            clearTimeout(copyTimer);
+          }
+          copyTimer = setTimeout(() => {
+            state.copiedHint = false;
+            render();
+          }, 2000);
+        });
+        break;
+      }
+      default:
+        break;
+    }
+  });
+
+  root.addEventListener('change', (event) => {
+    const target = event.target as HTMLSelectElement | null;
+    if (target?.dataset.action === 'set-billing-day') {
+      const parsed = Number.parseInt(target.value, 10);
+      if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 28) {
+        void savePreferences({ billingDay: parsed });
+      }
+    }
+  });
+
+  root.addEventListener('input', (event) => {
+    const target = event.target as HTMLInputElement | null;
+    if (!target || !target.hasAttribute('data-session-search')) {
+      return;
+    }
+    state.sessionQuery = target.value;
+    if (!payload) {
+      return;
+    }
+    const { tbodyHtml, countText } = renderSessionsTableBody(
+      payload,
+      state.sessionQuery,
+    );
+    const tbody = root.querySelector<HTMLElement>('[data-sessions-table-body]');
+    if (tbody) {
+      tbody.innerHTML = tbodyHtml;
+    }
+    const countEl = root.querySelector<HTMLElement>('[data-sessions-count]');
+    if (countEl) {
+      countEl.textContent = countText;
+    }
+  });
+
+  window.addEventListener('resize', () => {
+    if (resizeRaf !== null) {
+      cancelAnimationFrame(resizeRaf);
+    }
+    resizeRaf = requestAnimationFrame(() => {
+      resizeRaf = null;
+      const nextWidth = window.innerWidth || 400;
+      const wasWide = state.viewportWidth >= WIDE_BREAKPOINT_PX;
+      const isWide = nextWidth >= WIDE_BREAKPOINT_PX;
+      state.viewportWidth = nextWidth;
+      if (payload && payload.viewMode === 'dashboard' && wasWide !== isWide) {
+        render();
+      }
+    });
+  });
+
+  // Initial lightweight loading render before connect completes
+  render();
+
+  void app
+    .connect()
+    .then(() => {
+      connected = true;
+      const caps = app.getHostCapabilities();
+      hasServerTools = caps?.serverTools !== undefined ? Boolean(caps.serverTools) : true;
+      const ctx = app.getHostContext();
+      applyHostContext(ctx);
+      if (ctx?.locale && !payload) {
+        fallbackLang = inferLanguageFromLocale(ctx.locale);
+        render();
+      }
+
+      if (!payload && hasServerTools) {
+        clearFallbackTimer();
+        fallbackTimer = setTimeout(() => {
+          fallbackTimer = null;
+          if (!payload) {
+            void refreshData(false);
+          }
+        }, FALLBACK_FETCH_DELAY_MS);
+      }
+    })
+    .catch((err) => {
+      const detail = err instanceof Error ? err.message : String(err);
+      state.isLoading = false;
+      state.errorMessage =
+        currentLanguage() === 'zh'
+          ? `无法连接到宿主环境：${detail}`
+          : `Failed to connect to host: ${detail}`;
+      render();
+    });
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', mount, { once: true });
+} else {
+  mount();
+}

@@ -1,0 +1,19 @@
+{
+  "name": "antigravity-usage-monitor-ui",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build-ui.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node -e \"Promise.all([import('esbuild'),import('node:os'),import('node:path'),import('node:fs'),import('node:child_process')]).then(async ([e,os,p,fs,cp])=>{const dir=fs.mkdtempSync(p.join(os.tmpdir(),'aum-ui-test-'));const out=p.join(dir,'format.test.mjs');try{await e.build({entryPoints:['tests/format.test.ts'],bundle:true,platform:'node',format:'esm',packages:'external',sourcemap:'inline',outfile:out});const r=cp.spawnSync(process.execPath,['--enable-source-maps','--test',out],{stdio:'inherit'});process.exitCode=r.status??1;}finally{fs.rmSync(dir,{recursive:true,force:true});}})\""
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.2"
+  }
+}

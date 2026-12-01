@@ -1,0 +1,1143 @@
+import {
+  clamp01,
+  escapeHtml,
+  formatCompactTokens,
+  formatCountdown,
+  formatDuration,
+  formatMoney,
+  formatMoneyCompact,
+  formatMultiplier,
+  formatPercent,
+  formatRelativeTime,
+  formatShortDay,
+  normalizeStage1Reason,
+  safeFinite,
+} from './format';
+import type {
+  AuditWindowKey,
+  Currency,
+  DailyTrendPointPayload,
+  DashboardPayload,
+  Language,
+  ModelBreakdownPayload,
+  PeriodKey,
+  PeriodSummaryPayload,
+  QuotaBucketPayload,
+  SafetyAuditWindowPayload,
+  SessionUsagePayload,
+  UIState,
+} from './types';
+
+export const WIDE_BREAKPOINT_PX = 680;
+
+const STAR_SVG = `<svg class="brand-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 1.8c.45 4.82 3.38 7.75 8.2 8.2-4.82.45-7.75 3.38-8.2 8.2-.45-4.82-3.38-7.75-8.2-8.2 4.82-.45 7.75-3.38 8.2-8.2z"/></svg>`;
+
+const REFRESH_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.65"/><path d="M13.5 2.5v2.6h-2.6"/></svg>`;
+
+const PERIOD_ORDER: PeriodKey[] = ['5h', 'today', 'week', 'month', 'all'];
+const AUDIT_WINDOW_ORDER: AuditWindowKey[] = ['5h', 'today', 'week'];
+
+export function createInitialUIState(viewportWidth = 400): UIState {
+  return {
+    period: 'today',
+    auditWindow: 'today',
+    sessionQuery: '',
+    sessionsExpanded: false,
+    isLoading: true,
+    isRefreshing: false,
+    isSavingPref: false,
+    copiedHint: false,
+    errorMessage: null,
+    viewportWidth,
+  };
+}
+
+export function renderLoading(language: Language = 'zh'): string {
+  const zh = language === 'zh';
+  return `<div class="shell state-shell" data-view="loading">
+    <div class="state-title">
+      ${STAR_SVG}
+      <span class="pulse-dot"></span>
+      <span>${escapeHtml(zh ? '正在读取本地用量数据…' : 'Loading local usage metrics…')}</span>
+    </div>
+    <button type="button" class="mini-btn" data-action="refresh">
+      ${REFRESH_SVG}
+      <span>${escapeHtml(zh ? '刷新' : 'Refresh')}</span>
+    </button>
+  </div>`;
+}
+
+export function renderErrorState(message: string, language: Language = 'zh'): string {
+  const zh = language === 'zh';
+  return `<div class="shell" data-view="error">
+    <div class="error-bar">
+      <span>${escapeHtml(message)}</span>
+      <button type="button" class="mini-btn" data-action="refresh">
+        ${REFRESH_SVG}
+        <span>${escapeHtml(zh ? '重试' : 'Retry')}</span>
+      </button>
+    </div>
+  </div>`;
+}
+
+function periodShortLabel(key: PeriodKey, zh: boolean, billingDay: number): string {
+  switch (key) {
+    case '5h':
+      return '5h';
+    case 'today':
+      return zh ? '今日' : 'Today';
+    case 'week':
+      return zh ? '本周' : 'Week';
+    case 'month':
+      return zh ? (billingDay > 0 ? '本月周期' : '本月') : billingDay > 0 ? 'Cycle' : 'Month';
+    case 'all':
+      return zh ? '全部' : 'All';
+  }
+}
+
+function auditWindowLabel(key: AuditWindowKey, zh: boolean): string {
+  switch (key) {
+    case '5h':
+      return '5h';
+    case 'today':
+      return zh ? '今日' : 'Today';
+    case 'week':
+      return zh ? '本周' : 'Week';
+  }
+}
+
+function getPeriodSummary(
+  payload: DashboardPayload,
+  key: PeriodKey,
+): PeriodSummaryPayload {
+  return (
+    payload.periods[key] ??
+    payload.periods[payload.selectedPeriod] ??
+    payload.periods.today
+  );
+}
+
+function getAuditWindow(
+  payload: DashboardPayload,
+  key: AuditWindowKey,
+): SafetyAuditWindowPayload {
+  return (
+    payload.safetyAudit.windows[key] ??
+    payload.safetyAudit.windows[payload.safetyAudit.selectedWindow] ??
+    payload.safetyAudit.windows.today
+  );
+}
+
+function formatBucketReset(
+  bucket: QuotaBucketPayload,
+  lang: Language,
+  compact: boolean,
+): string {
+  const zh = lang === 'zh';
+  if (bucket.isResetElapsed) {
+    return compact
+      ? zh
+        ? '已到重置'
+        : 'Elapsed'
+      : zh
+        ? '等待重置刷新'
+        : 'Reset elapsed';
+  }
+  const raw = (zh ? bucket.resetInZh : bucket.resetInEn)?.trim() ?? '';
+  if (bucket.remainingSecondsUntilReset === null || raw === '-') {
+    return zh ? '未激活' : 'Inactive';
+  }
+  const countdown =
+    raw.length > 0
+      ? raw
+      : formatCountdown(bucket.remainingSecondsUntilReset, lang);
+  if (compact) {
+    return countdown;
+  }
+  return zh ? `${countdown} 后重置` : `Resets in ${countdown}`;
+}
+
+function renderQuotaBucketRow(bucket: QuotaBucketPayload, lang: Language): string {
+  const zh = lang === 'zh';
+  const name = zh ? bucket.displayNameZh : bucket.displayNameEn;
+  const usedFrac = clamp01(bucket.usedFraction);
+  const hasSafeLine =
+    bucket.safeLineFraction !== null && Number.isFinite(bucket.safeLineFraction);
+  const safeFrac = hasSafeLine ? clamp01(bucket.safeLineFraction as number) : null;
+  const usedPct = Number.isFinite(bucket.usedPercentageInt)
+    ? Math.max(0, Math.min(100, Math.round(bucket.usedPercentageInt)))
+    : Math.round(usedFrac * 100);
+  const remPct = Number.isFinite(bucket.remainingPercentageInt)
+    ? Math.max(0, Math.min(100, Math.round(bucket.remainingPercentageInt)))
+    : Math.max(0, 100 - usedPct);
+  const safePct =
+    safeFrac !== null
+      ? bucket.safeLinePercentageInt !== null &&
+        Number.isFinite(bucket.safeLinePercentageInt)
+        ? Math.max(0, Math.min(100, Math.round(bucket.safeLinePercentageInt)))
+        : Math.round(safeFrac * 100)
+      : null;
+  const fillClass = bucket.isOverPace
+    ? 'bar-fill over'
+    : (safeFrac === null || usedFrac <= safeFrac) && usedFrac < 0.75
+      ? 'bar-fill safe'
+      : 'bar-fill';
+  const resetText = formatBucketReset(bucket, lang, false);
+  const paceLabel =
+    safePct !== null
+      ? bucket.isOverPace
+        ? zh
+          ? `超速 · 安全线 ${safePct}%`
+          : `Over pace · safe ${safePct}%`
+        : zh
+          ? `安全配速线 ${safePct}%`
+          : `Safe pace ${safePct}%`
+      : bucket.isResetElapsed
+        ? zh
+          ? '已到重置时间'
+          : 'Window elapsed'
+        : zh
+          ? '无配速基准'
+          : 'No pace baseline';
+  const safeMarkerHtml =
+    safeFrac !== null
+      ? `<div class="safe-marker" style="left:${(safeFrac * 100).toFixed(1)}%"></div>`
+      : '';
+
+  return `<div class="quota-row">
+    <div class="quota-head">
+      <span class="quota-name truncate">${escapeHtml(name)}</span>
+      <span class="quota-nums tabular">
+        <span class="${bucket.isOverPace ? 'text-danger' : ''}" style="font-weight:600">${usedPct}%</span>
+        <span class="subtle">${escapeHtml(zh ? `余 ${remPct}%` : `${remPct}% left`)}</span>
+      </span>
+    </div>
+    <div class="bar-wrap" title="${escapeHtml(paceLabel)}">
+      <div class="bar-track">
+        <div class="${fillClass}" style="width:${(usedFrac * 100).toFixed(1)}%"></div>
+      </div>
+      ${safeMarkerHtml}
+    </div>
+    <div class="quota-sub">
+      <span class="${bucket.isOverPace ? 'text-danger' : ''}">${escapeHtml(paceLabel)}</span>
+      <span class="tabular">${escapeHtml(resetText)}</span>
+    </div>
+  </div>`;
+}
+
+function renderQuotaSection(
+  payload: DashboardPayload,
+  state: UIState,
+): string {
+  const lang = payload.preferences.language;
+  const zh = lang === 'zh';
+  const quota = payload.officialQuota;
+  const syncedText = zh ? quota.syncedAgeZh : quota.syncedAgeEn;
+
+  const metaHtml = quota.hasSnapshot
+    ? `<span class="section-meta ${quota.isStale ? 'text-warning' : ''}">${escapeHtml(
+        syncedText
+          ? zh
+            ? `${syncedText}同步${quota.isStale ? ' · 建议刷新' : ''}`
+            : `Synced ${syncedText}${quota.isStale ? ' · stale' : ''}`
+          : '',
+      )}</span>`
+    : `<span class="section-meta">${escapeHtml(zh ? '未检测到快照' : 'No snapshot')}</span>`;
+
+  let bodyHtml = '';
+  if (quota.hasSnapshot && quota.buckets.length > 0) {
+    bodyHtml = `<div class="quota-list">${quota.buckets
+      .map((b) => renderQuotaBucketRow(b, lang))
+      .join('')}</div>`;
+  } else {
+    const cmd = quota.setupHintCommand || 'agy statusline';
+    bodyHtml = `<div class="setup-hint">
+      <p class="setup-desc">${escapeHtml(
+        zh
+          ? '本插件严格纯只读，不会修改 agy CLI 配置。若需展示官方 5h / 周配额与安全配速线，请先在终端启用官方 statusLine 快照桥接：'
+          : 'This plugin is strictly read-only and never modifies agy CLI settings. To view official 5h/weekly quotas and safe pace lines, enable the statusLine snapshot bridge in your terminal:',
+      )}</p>
+      <div class="cmd-row">
+        <code class="cmd-code" title="${escapeHtml(cmd)}">${escapeHtml(cmd)}</code>
+        <button type="button" class="mini-btn" data-action="copy-hint">${escapeHtml(
+          state.copiedHint ? (zh ? '已复制' : 'Copied') : zh ? '复制命令' : 'Copy',
+        )}</button>
+      </div>
+    </div>`;
+  }
+
+  return `<section class="section" data-section="quota">
+    <div class="section-head">
+      <span class="section-title">${escapeHtml(zh ? '官方配额与安全配速' : 'Official Quota & Safe Pace')}</span>
+      ${metaHtml}
+    </div>
+    ${bodyHtml}
+  </section>`;
+}
+
+function renderSafetyAuditSection(
+  payload: DashboardPayload,
+  state: UIState,
+): string {
+  if (!payload.safetyAudit.shouldDisplay) {
+    return '';
+  }
+  const lang = payload.preferences.language;
+  const zh = lang === 'zh';
+  const currency = payload.preferences.currency;
+  const cnyRate = payload.preferences.cnyRate;
+  const win = getAuditWindow(payload, state.auditWindow);
+
+  const switcherHtml = `<div class="seg" role="tablist" aria-label="${escapeHtml(
+    zh ? '审查时间窗口' : 'Safety audit window',
+  )}">${AUDIT_WINDOW_ORDER.map(
+    (k) =>
+      `<button type="button" class="seg-btn${k === state.auditWindow ? ' active' : ''}" data-action="set-audit-window" data-audit-window="${k}" aria-pressed="${k === state.auditWindow}">${escapeHtml(
+        auditWindowLabel(k, zh),
+      )}</button>`,
+  ).join('')}</div>`;
+
+  const alert429 =
+    safeFinite(win.rateLimit429Count) > 0
+      ? `<span class="pill pill-danger tabular"><span class="live-dot live-dot-danger"></span>429×${Math.round(
+          safeFinite(win.rateLimit429Count),
+        )}</span>`
+      : '';
+
+  const hiddenShare = clamp01(win.hiddenShare);
+  const hasMultiplier =
+    win.burnMultiplier !== null && Number.isFinite(win.burnMultiplier);
+  const multiplierNum = hasMultiplier ? (win.burnMultiplier as number) : 1;
+  const s3Calls = Math.max(0, Math.round(safeFinite(win.stage3Calls)));
+  const s3FP = Math.max(0, Math.round(safeFinite(win.stage3FalsePositives)));
+  const fpRate = s3Calls > 0 ? s3FP / s3Calls : 0;
+  const s3AvgChars = Math.max(0, Math.round(safeFinite(win.stage3AvgChars)));
+  const blocked = formatDuration(win.totalBlockedSeconds, lang);
+  const fillClass =
+    safeFinite(win.rateLimit429Count) > 0 || (hasMultiplier && multiplierNum >= 1.5)
+      ? 'bar-fill over'
+      : hasMultiplier && multiplierNum >= 1.2
+        ? 'bar-fill warning'
+        : 'bar-fill';
+  const multClass = !hasMultiplier
+    ? 'muted'
+    : multiplierNum >= 1.5
+      ? 'text-danger'
+      : multiplierNum >= 1.2
+        ? 'text-warning'
+        : 'text-success';
+
+  const reasons = (win.topStage1Reasons ?? [])
+    .map(normalizeStage1Reason)
+    .filter((r) => r.reason.length > 0)
+    .slice(0, 4);
+
+  const reasonsHtml =
+    reasons.length > 0
+      ? `<div class="reason-list">${reasons
+          .map(
+            (r) =>
+              `<span class="pill tabular">${escapeHtml(r.reason)}${
+                r.count !== null ? ` ×${Math.round(r.count)}` : ''
+              }</span>`,
+          )
+          .join('')}</div>`
+      : '';
+
+  return `<section class="section" data-section="safety-audit">
+    <div class="section-head">
+      <span class="section-title">
+        <span>${escapeHtml(zh ? '后台安全审查损耗' : 'Background Safety Audit')}</span>
+        ${alert429}
+      </span>
+      ${switcherHtml}
+    </div>
+    <div class="audit-hero">
+      <div>
+        <span class="audit-cost tabular">${escapeHtml(
+          formatMoney(win.estimatedExtraCostUSD, currency, cnyRate),
+        )}</span>
+        <span class="subtle" style="margin-left:6px;font-size:11px">${escapeHtml(
+          zh ? '额外估算' : 'extra est.',
+        )}</span>
+      </div>
+      <div class="tabular" style="font-size:12px">
+        <span class="${multClass}" style="font-weight:600">${escapeHtml(
+          formatMultiplier(win.burnMultiplier),
+        )}</span>
+        <span class="subtle" style="margin-left:5px">${escapeHtml(
+          zh ? `占比 ${formatPercent(hiddenShare, 1)}` : `${formatPercent(hiddenShare, 1)} share`,
+        )}</span>
+      </div>
+    </div>
+    <div class="bar-wrap">
+      <div class="bar-track">
+        <div class="${fillClass}" style="width:${(hiddenShare * 100).toFixed(1)}%"></div>
+      </div>
+    </div>
+    <div class="audit-grid tabular">
+      <div class="kv">
+        <span class="kv-label">${escapeHtml(zh ? 'S3 复审 / 误报率' : 'S3 Calls / FP')}</span>
+        <span class="kv-val">${s3Calls} / ${escapeHtml(formatPercent(fpRate, 0))}</span>
+      </div>
+      <div class="kv">
+        <span class="kv-label">${escapeHtml(zh ? 'S3 均长 / Tokens' : 'S3 Avg / Tokens')}</span>
+        <span class="kv-val">${escapeHtml(formatCompactTokens(s3AvgChars))} · ${escapeHtml(
+          formatCompactTokens(win.estimatedInputTokens),
+        )}</span>
+      </div>
+      <div class="kv">
+        <span class="kv-label">${escapeHtml(zh ? '累计阻塞' : 'Blocked')}</span>
+        <span class="kv-val">${escapeHtml(blocked)}</span>
+      </div>
+    </div>
+    ${reasonsHtml}
+  </section>`;
+}
+
+function renderDailyTrendChart(
+  points: DailyTrendPointPayload[],
+  currency: Currency,
+  cnyRate: number,
+  lang: Language,
+): string {
+  const zh = lang === 'zh';
+  const slice = points.slice(-14);
+  if (slice.length === 0) {
+    return `<div class="empty-note">${escapeHtml(zh ? '暂无 14 天趋势数据' : 'No 14-day trend data')}</div>`;
+  }
+  const maxCost = slice.reduce(
+    (acc, p) => Math.max(acc, Math.max(0, safeFinite(p.costUSD))),
+    0,
+  );
+  const barsHtml = slice
+    .map((p) => {
+      const cost = Math.max(0, safeFinite(p.costUSD));
+      const pct = maxCost > 0 ? Math.max(4, Math.round((cost / maxCost) * 100)) : 4;
+      const cls = cost <= 0 ? 'trend-bar zero' : 'trend-bar';
+      const tip = `${p.dayKey}: ${formatMoney(cost, currency, cnyRate)} (${formatCompactTokens(
+        p.totalTokens,
+      )} tokens, ${Math.max(0, Math.round(safeFinite(p.requestCount)))} ${
+        zh ? '次' : 'reqs'
+      })`;
+      return `<div class="trend-col" title="${escapeHtml(tip)}"><div class="${cls}" style="height:${pct}%"></div></div>`;
+    })
+    .join('');
+
+  const first = slice[0];
+  const mid = slice[Math.floor(slice.length / 2)];
+  const last = slice[slice.length - 1];
+
+  return `<div class="trend-wrap">
+    <div class="trend-bars" role="img" aria-label="${escapeHtml(
+      zh ? '近 14 天每日估算费用趋势' : '14-day daily estimated cost trend',
+    )}">${barsHtml}</div>
+    <div class="trend-axis tabular">
+      <span>${escapeHtml(first ? formatShortDay(first.dayKey) : '')}</span>
+      <span>${escapeHtml(mid && slice.length >= 4 ? formatShortDay(mid.dayKey) : '')}</span>
+      <span>${escapeHtml(last ? formatShortDay(last.dayKey) : '')}</span>
+    </div>
+  </div>`;
+}
+
+function renderModelBreakdownList(
+  models: ModelBreakdownPayload[],
+  currency: Currency,
+  cnyRate: number,
+  lang: Language,
+): string {
+  const zh = lang === 'zh';
+  if (!models || models.length === 0) {
+    return `<div class="empty-note">${escapeHtml(zh ? '当前周期暂无模型消耗记录' : 'No model usage in this period')}</div>`;
+  }
+  return `<div class="model-list">${models
+    .map((m) => {
+      const share = clamp01(m.share);
+      const costText = m.isUnpriced
+        ? zh
+          ? '未定价'
+          : 'Unpriced'
+        : formatMoney(m.costUSD, currency, cnyRate);
+      return `<div class="model-row">
+        <div class="model-top">
+          <span class="model-name truncate" title="${escapeHtml(m.modelId)}">${escapeHtml(
+            m.displayName || m.modelId,
+          )}</span>
+          <span class="model-meta tabular">
+            <span class="subtle">${escapeHtml(formatCompactTokens(m.totalTokens))}</span>
+            <span class="subtle">${escapeHtml(formatPercent(share, 0))}</span>
+            <span class="model-cost">${escapeHtml(costText)}</span>
+          </span>
+        </div>
+        <div class="model-bar-track">
+          <div class="model-bar-fill" style="width:${(share * 100).toFixed(1)}%"></div>
+        </div>
+      </div>`;
+    })
+    .join('')}</div>`;
+}
+
+function renderSpendSection(
+  payload: DashboardPayload,
+  state: UIState,
+  includeModels: boolean,
+): string {
+  const lang = payload.preferences.language;
+  const zh = lang === 'zh';
+  const currency = payload.preferences.currency;
+  const cnyRate = payload.preferences.cnyRate;
+  const billingDay = payload.preferences.billingDay;
+  const period = getPeriodSummary(payload, state.period);
+  const models = payload.modelsByPeriod[state.period] ?? [];
+
+  const rangeText = zh ? period.periodRangeZh : period.periodRangeEn;
+  const switcherHtml = `<div class="seg" role="tablist" aria-label="${escapeHtml(
+    zh ? '统计周期' : 'Spend period',
+  )}">${PERIOD_ORDER.map(
+    (k) =>
+      `<button type="button" class="seg-btn${k === state.period ? ' active' : ''}" data-action="set-period" data-period="${k}" aria-pressed="${k === state.period}">${escapeHtml(
+        periodShortLabel(k, zh, billingDay),
+      )}</button>`,
+  ).join('')}</div>`;
+
+  const projectedHtml =
+    period.projectedCostUSD !== null &&
+    Number.isFinite(period.projectedCostUSD) &&
+    period.projectedCostUSD > 0
+      ? `<span>${escapeHtml(zh ? '预计' : 'Proj.')} <strong class="tabular">${escapeHtml(
+          formatMoneyCompact(period.projectedCostUSD, currency, cnyRate),
+        )}</strong></span>`
+      : '';
+
+  const unpricedHtml =
+    period.hasUnpricedModels && period.unpricedModels.length > 0
+      ? `<div class="empty-note" style="margin-top:4px">${escapeHtml(
+          zh
+            ? `含未定价模型（未计入金额）：${period.unpricedModels.join(', ')}`
+            : `Includes unpriced models (excluded from cost): ${period.unpricedModels.join(', ')}`,
+        )}</div>`
+      : '';
+
+  return `<section class="section" data-section="spend">
+    <div class="section-head">
+      <span class="section-title">${escapeHtml(zh ? '周期估算花费' : 'Estimated Spend')}</span>
+      <span class="section-meta tabular">${escapeHtml(rangeText)}</span>
+    </div>
+    ${switcherHtml}
+    <div class="spend-hero-row">
+      <div class="hero-amount tabular">${escapeHtml(
+        formatMoney(period.estimatedCostUSD, currency, cnyRate),
+      )}</div>
+      <div class="hero-sub tabular">
+        ${projectedHtml}
+        <span>${escapeHtml(formatCompactTokens(period.totalTokens))} tokens</span>
+        <span>${Math.max(0, Math.round(safeFinite(period.requestCount)))} ${escapeHtml(
+          zh ? '次请求' : 'reqs',
+        )}</span>
+      </div>
+    </div>
+    ${renderDailyTrendChart(payload.dailyTrend, currency, cnyRate, lang)}
+    <div class="metric-strip tabular">
+      <span class="metric-pair">
+        <span class="subtle">${escapeHtml(zh ? '缓存命中率' : 'Cache hit')}</span>
+        <strong>${escapeHtml(formatPercent(period.cacheHitRate, 1))}</strong>
+      </span>
+      <span class="metric-pair">
+        <span class="subtle">${escapeHtml(zh ? '缓存节省' : 'Cache saved')}</span>
+        <strong class="text-success">${escapeHtml(
+          formatMoneyCompact(period.cacheSavingsUSD, currency, cnyRate),
+        )}</strong>
+      </span>
+      <span class="metric-pair">
+        <span class="subtle">${escapeHtml(zh ? '输出' : 'Out')}</span>
+        <span>${escapeHtml(formatCompactTokens(period.outputTokens))}</span>
+      </span>
+    </div>
+    ${unpricedHtml}
+    ${includeModels ? renderModelBreakdownList(models, currency, cnyRate, lang) : ''}
+  </section>`;
+}
+
+function renderStandaloneModelsSection(
+  payload: DashboardPayload,
+  state: UIState,
+): string {
+  const lang = payload.preferences.language;
+  const zh = lang === 'zh';
+  const models = payload.modelsByPeriod[state.period] ?? [];
+  const periodLabel = periodShortLabel(
+    state.period,
+    zh,
+    payload.preferences.billingDay,
+  );
+  return `<section class="section" data-section="models">
+    <div class="section-head">
+      <span class="section-title">${escapeHtml(zh ? '按模型拆解' : 'Model Breakdown')}</span>
+      <span class="section-meta">${escapeHtml(periodLabel)} · ${models.length}</span>
+    </div>
+    ${renderModelBreakdownList(
+      models,
+      payload.preferences.currency,
+      payload.preferences.cnyRate,
+      lang,
+    )}
+  </section>`;
+}
+
+function orderedSessions(payload: DashboardPayload): SessionUsagePayload[] {
+  const result: SessionUsagePayload[] = [];
+  const seen = new Set<string>();
+  if (payload.activeSession) {
+    result.push(payload.activeSession);
+    seen.add(payload.activeSession.conversationId);
+  }
+  for (const s of payload.sessions ?? []) {
+    if (!seen.has(s.conversationId)) {
+      result.push(s);
+      seen.add(s.conversationId);
+    }
+  }
+  return result;
+}
+
+export function filterSessions(
+  payload: DashboardPayload,
+  query: string,
+): SessionUsagePayload[] {
+  const all = orderedSessions(payload);
+  const q = query.trim().toLowerCase();
+  if (!q) {
+    return all;
+  }
+  return all.filter((s) => {
+    const haystack = [
+      s.title,
+      s.displayModel,
+      s.primaryModel,
+      s.shortId,
+      s.conversationId,
+    ]
+      .join(' ')
+      .toLowerCase();
+    return haystack.includes(q);
+  });
+}
+
+function renderNarrowSessionsSection(
+  payload: DashboardPayload,
+  state: UIState,
+): string {
+  const lang = payload.preferences.language;
+  const zh = lang === 'zh';
+  const currency = payload.preferences.currency;
+  const cnyRate = payload.preferences.cnyRate;
+  const all = orderedSessions(payload);
+  const activeId = payload.activeSession?.conversationId ?? null;
+
+  if (all.length === 0) {
+    return `<section class="section" data-section="sessions">
+      <div class="section-head">
+        <span class="section-title">${escapeHtml(zh ? '当前与近期会话估算' : 'Session Estimates')}</span>
+      </div>
+      <div class="empty-note">${escapeHtml(zh ? '暂无本地会话记录' : 'No local sessions found')}</div>
+    </section>`;
+  }
+
+  const recentLimit = 8;
+  const visible = state.sessionsExpanded ? all.slice(0, recentLimit) : all.slice(0, 1);
+  const totalRecent = Math.min(all.length, recentLimit);
+
+  const itemsHtml = visible
+    .map((s) => {
+      const isActive = activeId !== null && s.conversationId === activeId;
+      const badge = isActive
+        ? `<span class="pill pill-info">${escapeHtml(zh ? '当前' : 'Active')}</span>`
+        : '';
+      const dot = s.isRunning ? '<span class="live-dot"></span>' : '';
+      const title = s.title?.trim() || s.shortId || s.conversationId;
+      return `<div class="session-item">
+        <div class="session-top">
+          <div class="session-title-wrap">
+            ${dot}
+            ${badge}
+            <span class="session-title truncate" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+          </div>
+          <span class="tabular" style="font-weight:600;flex:none">${escapeHtml(
+            formatMoney(s.estimatedCostUSD, currency, cnyRate),
+          )}</span>
+        </div>
+        <div class="session-sub tabular">
+          <span class="truncate">${escapeHtml(s.displayModel || s.primaryModel)} · ${escapeHtml(
+            formatCompactTokens(s.totalTokens),
+          )} · ${escapeHtml(zh ? '命中' : 'hit')} ${escapeHtml(
+            formatPercent(s.cacheHitRate, 0),
+          )}</span>
+          <span style="flex:none">${escapeHtml(formatRelativeTime(s.lastUpdatedAt, lang))}</span>
+        </div>
+      </div>`;
+    })
+    .join('');
+
+  const toggleBtn =
+    totalRecent > 1
+      ? `<button type="button" class="expand-btn" data-action="toggle-sessions">${escapeHtml(
+          state.sessionsExpanded
+            ? zh
+              ? '收起近期会话'
+              : 'Collapse recent sessions'
+            : zh
+              ? `展开最近 ${totalRecent} 条会话明细`
+              : `Show ${totalRecent} recent sessions`,
+        )}</button>`
+      : '';
+
+  return `<section class="section" data-section="sessions">
+    <div class="section-head">
+      <span class="section-title">${escapeHtml(zh ? '当前与近期会话估算' : 'Active & Recent Sessions')}</span>
+      <span class="section-meta tabular">${all.length}</span>
+    </div>
+    ${itemsHtml}
+    ${toggleBtn}
+  </section>`;
+}
+
+export function renderSessionsTableBody(
+  payload: DashboardPayload,
+  query: string,
+): { tbodyHtml: string; countText: string } {
+  const lang = payload.preferences.language;
+  const zh = lang === 'zh';
+  const currency = payload.preferences.currency;
+  const cnyRate = payload.preferences.cnyRate;
+  const allCount = orderedSessions(payload).length;
+  const filtered = filterSessions(payload, query);
+  const activeId = payload.activeSession?.conversationId ?? null;
+
+  const countText =
+    query.trim().length > 0
+      ? `${filtered.length} / ${allCount}`
+      : `${allCount}`;
+
+  if (filtered.length === 0) {
+    const emptyMsg =
+      allCount === 0
+        ? zh
+          ? '暂无本地会话记录'
+          : 'No local sessions found'
+        : zh
+          ? '没有匹配的会话'
+          : 'No matching sessions';
+    return {
+      tbodyHtml: `<tr><td colspan="6" class="empty-note">${escapeHtml(emptyMsg)}</td></tr>`,
+      countText,
+    };
+  }
+
+  const rowsHtml = filtered
+    .slice(0, 40)
+    .map((s) => {
+      const isActive = activeId !== null && s.conversationId === activeId;
+      const title = s.title?.trim() || s.shortId || s.conversationId;
+      const subagentBadge =
+        safeFinite(s.subagentCount) > 0
+          ? `<span class="pill tabular">+${Math.round(safeFinite(s.subagentCount))}</span>`
+          : '';
+      return `<tr>
+        <td>
+          <div class="session-title-wrap">
+            ${s.isRunning ? '<span class="live-dot"></span>' : ''}
+            ${isActive ? `<span class="pill pill-info">${escapeHtml(zh ? '当前' : 'Active')}</span>` : ''}
+            <span class="session-title truncate" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+            ${subagentBadge}
+          </div>
+          <div class="subtle mono" style="font-size:10px">${escapeHtml(s.shortId)} · ${Math.max(
+            0,
+            Math.round(safeFinite(s.turnCount)),
+          )} ${escapeHtml(zh ? '轮' : 'turns')}</div>
+        </td>
+        <td class="truncate muted" title="${escapeHtml(s.primaryModel)}">${escapeHtml(
+          s.displayModel || s.primaryModel,
+        )}</td>
+        <td class="num tabular">${escapeHtml(formatCompactTokens(s.totalTokens))}</td>
+        <td class="num tabular muted">${escapeHtml(formatPercent(s.cacheHitRate, 0))}</td>
+        <td class="num tabular" style="font-weight:600">${escapeHtml(
+          formatMoney(s.estimatedCostUSD, currency, cnyRate),
+        )}</td>
+        <td class="num tabular subtle">${escapeHtml(
+          formatRelativeTime(s.lastUpdatedAt, lang),
+        )}</td>
+      </tr>`;
+    })
+    .join('');
+
+  return { tbodyHtml: rowsHtml, countText };
+}
+
+function renderWideSessionsSection(
+  payload: DashboardPayload,
+  state: UIState,
+): string {
+  const lang = payload.preferences.language;
+  const zh = lang === 'zh';
+  const { tbodyHtml, countText } = renderSessionsTableBody(
+    payload,
+    state.sessionQuery,
+  );
+
+  return `<section class="section" data-section="sessions-table">
+    <div class="section-head">
+      <span class="section-title">${escapeHtml(zh ? '单会话估算明细' : 'Session Usage Breakdown')}</span>
+      <span class="section-meta tabular" data-sessions-count>${escapeHtml(countText)}</span>
+    </div>
+    <div class="search-row">
+      <input
+        type="search"
+        class="search-input"
+        data-session-search
+        value="${escapeHtml(state.sessionQuery)}"
+        placeholder="${escapeHtml(zh ? '按标题、模型或会话 ID 筛选…' : 'Filter by title, model, or ID…')}"
+        aria-label="${escapeHtml(zh ? '筛选会话' : 'Filter sessions')}"
+      />
+    </div>
+    <table class="session-table">
+      <colgroup>
+        <col style="width:36%" />
+        <col style="width:20%" />
+        <col style="width:11%" />
+        <col style="width:10%" />
+        <col style="width:12%" />
+        <col style="width:11%" />
+      </colgroup>
+      <thead>
+        <tr>
+          <th>${escapeHtml(zh ? '会话' : 'Session')}</th>
+          <th>${escapeHtml(zh ? '主模型' : 'Model')}</th>
+          <th class="num">Tokens</th>
+          <th class="num">${escapeHtml(zh ? '缓存' : 'Cache')}</th>
+          <th class="num">${escapeHtml(zh ? '估算费用' : 'Est. Cost')}</th>
+          <th class="num">${escapeHtml(zh ? '更新' : 'Updated')}</th>
+        </tr>
+      </thead>
+      <tbody data-sessions-table-body>${tbodyHtml}</tbody>
+    </table>
+  </section>`;
+}
+
+function renderTopBar(payload: DashboardPayload, state: UIState, isWide: boolean): string {
+  const lang = payload.preferences.language;
+  const zh = lang === 'zh';
+  const currency = payload.preferences.currency;
+  const quota = payload.officialQuota;
+  const agents = payload.runningAgents;
+
+  const planHtml = quota.planTier
+    ? `<span class="pill pill-info">${escapeHtml(quota.planTier)}</span>`
+    : '';
+
+  const agentTip = zh
+    ? `桌面端 ${Math.max(0, Math.round(safeFinite(agents.desktopCount)))} · CLI ${Math.max(
+        0,
+        Math.round(safeFinite(agents.cliCount)),
+      )}`
+    : `Desktop ${Math.max(0, Math.round(safeFinite(agents.desktopCount)))} · CLI ${Math.max(
+        0,
+        Math.round(safeFinite(agents.cliCount)),
+      )}`;
+  const agentHtml =
+    agents.available && safeFinite(agents.totalCount) > 0
+      ? `<span class="pill pill-success tabular" title="${escapeHtml(agentTip)}"><span class="live-dot"></span>${Math.round(
+          safeFinite(agents.totalCount),
+        )} ${escapeHtml(zh ? '运行中' : 'active')}</span>`
+      : '';
+
+  const emailHtml =
+    isWide && quota.email
+      ? `<span class="subtle truncate" style="font-size:11px;max-width:180px" title="${escapeHtml(
+          quota.email,
+        )}">${escapeHtml(quota.email)}</span>`
+      : '';
+
+  const syncedAge = quota.hasSnapshot
+    ? zh
+      ? quota.syncedAgeZh
+      : quota.syncedAgeEn
+    : formatRelativeTime(payload.generatedAt, lang);
+
+  return `<header class="topbar">
+    <div class="brand-group">
+      ${STAR_SVG}
+      <span class="brand-title">Antigravity Usage</span>
+      ${planHtml}
+      ${agentHtml}
+      ${emailHtml}
+    </div>
+    <div class="topbar-controls">
+      <span class="sync-age tabular${quota.hasSnapshot && quota.isStale ? ' stale' : ''}">${escapeHtml(
+        syncedAge,
+      )}</span>
+      <button type="button" class="mini-btn${state.isRefreshing ? ' spinning' : ''}" data-action="refresh" ${
+        state.isRefreshing ? 'disabled' : ''
+      } title="${escapeHtml(zh ? '重新扫描本地日志' : 'Rescan local logs')}">
+        ${REFRESH_SVG}
+        <span>${escapeHtml(zh ? '刷新' : 'Refresh')}</span>
+      </button>
+      <button type="button" class="mini-btn" data-action="toggle-language" ${
+        state.isSavingPref ? 'disabled' : ''
+      }>${lang === 'zh' ? 'EN' : '中'}</button>
+      <button type="button" class="mini-btn mono" data-action="toggle-currency" ${
+        state.isSavingPref ? 'disabled' : ''
+      }>${currency === 'USD' ? '$ → ¥' : '¥ → $'}</button>
+    </div>
+  </header>`;
+}
+
+function renderFooter(payload: DashboardPayload, state: UIState): string {
+  const lang = payload.preferences.language;
+  const zh = lang === 'zh';
+  const billingDay = Math.max(
+    0,
+    Math.min(28, Math.round(safeFinite(payload.preferences.billingDay, 0))),
+  );
+
+  const options: string[] = [
+    `<option value="0"${billingDay === 0 ? ' selected' : ''}>${escapeHtml(
+      zh ? '自然月' : 'Calendar month',
+    )}</option>`,
+  ];
+  for (let d = 1; d <= 28; d += 1) {
+    options.push(
+      `<option value="${d}"${billingDay === d ? ' selected' : ''}>${escapeHtml(
+        zh ? `每月 ${d} 日` : `Day ${d}`,
+      )}</option>`,
+    );
+  }
+
+  return `<footer class="footer">
+    <label class="billing-control">
+      <span>${escapeHtml(zh ? '账单日' : 'Billing day')}</span>
+      <select class="billing-select" data-action="set-billing-day" ${
+        state.isSavingPref ? 'disabled' : ''
+      }>${options.join('')}</select>
+    </label>
+    <span>${escapeHtml(
+      zh
+        ? '估算等值 API 费用 · 纯本地只读'
+        : 'Estimated API-equivalent cost · Local read-only',
+    )}</span>
+  </footer>`;
+}
+
+function renderInlineView(payload: DashboardPayload, state: UIState): string {
+  const lang = payload.preferences.language;
+  const zh = lang === 'zh';
+  const currency = payload.preferences.currency;
+  const cnyRate = payload.preferences.cnyRate;
+
+  const active = payload.activeSession ?? payload.sessions[0] ?? null;
+  const today = getPeriodSummary(payload, 'today');
+  const month = getPeriodSummary(payload, 'month');
+  const quota = payload.officialQuota;
+  const auditWin = payload.safetyAudit.shouldDisplay
+    ? getAuditWindow(payload, payload.safetyAudit.selectedWindow)
+    : null;
+
+  const primaryBucket = quota.buckets[0] ?? null;
+  const secondaryBucket = quota.buckets[1] ?? null;
+
+  const col1Title = zh ? '当前会话估算' : 'Active Session';
+  const col1Value = active
+    ? formatMoney(active.estimatedCostUSD, currency, cnyRate)
+    : formatMoney(0, currency, cnyRate);
+  const col1Detail = active
+    ? `${active.displayModel || active.primaryModel} · ${formatCompactTokens(active.totalTokens)}`
+    : zh
+      ? '暂无会话'
+      : 'No sessions';
+
+  const col2Title = zh ? '今日 / 本期估算' : 'Today / Cycle';
+  const col2Value = formatMoney(today.estimatedCostUSD, currency, cnyRate);
+  const col2Detail = `${zh ? '本期' : 'Cycle'} ${formatMoneyCompact(
+    month.estimatedCostUSD,
+    currency,
+    cnyRate,
+  )} · ${zh ? '省' : 'saved'} ${formatMoneyCompact(
+    month.cacheSavingsUSD,
+    currency,
+    cnyRate,
+  )}`;
+
+  const col3Title = zh ? '官方配额 / 审查倍率' : 'Quota / Audit Burn';
+  let col3Value = zh ? '未配置快照' : 'No snapshot';
+  let col3Class = 'inline-big muted';
+  if (quota.hasSnapshot && primaryBucket) {
+    const pct = Math.max(
+      0,
+      Math.min(100, Math.round(safeFinite(primaryBucket.usedPercentageInt))),
+    );
+    col3Value = `${pct}%`;
+    col3Class = primaryBucket.isOverPace ? 'inline-big text-danger tabular' : 'inline-big tabular';
+  }
+  const col3Detail =
+    payload.safetyAudit.shouldDisplay && auditWin
+      ? `${zh ? '审查倍率' : 'Audit'} ${formatMultiplier(auditWin.burnMultiplier)}${
+          safeFinite(auditWin.rateLimit429Count) > 0
+            ? ` · 429×${Math.round(safeFinite(auditWin.rateLimit429Count))}`
+            : ''
+        }`
+      : `${zh ? '缓存命中' : 'Cache'} ${formatPercent(today.cacheHitRate, 0)}`;
+
+  let middleStrip = '';
+  if (payload.viewMode === 'inline_session') {
+    const topSessions = orderedSessions(payload).slice(0, 3);
+    middleStrip =
+      topSessions.length > 0
+        ? `<div class="inline-list">${topSessions
+            .map((s) => {
+              const title = s.title?.trim() || s.shortId || s.conversationId;
+              return `<div class="inline-list-row">
+                <span class="truncate" style="min-width:0;flex:1">${escapeHtml(title)}</span>
+                <span class="subtle tabular" style="flex:none">${escapeHtml(
+                  formatCompactTokens(s.totalTokens),
+                )}</span>
+                <span class="tabular" style="font-weight:600;flex:none">${escapeHtml(
+                  formatMoney(s.estimatedCostUSD, currency, cnyRate),
+                )}</span>
+              </div>`;
+            })
+            .join('')}</div>`
+        : '';
+  } else {
+    const paceBuckets = [primaryBucket, secondaryBucket].filter(
+      (b): b is QuotaBucketPayload => b !== null,
+    );
+    if (quota.hasSnapshot && paceBuckets.length > 0) {
+      middleStrip = `<div class="inline-pace">${paceBuckets
+        .map((b) => {
+          const usedFrac = clamp01(b.usedFraction);
+          const hasSafeLine =
+            b.safeLineFraction !== null && Number.isFinite(b.safeLineFraction);
+          const safeFrac = hasSafeLine ? clamp01(b.safeLineFraction as number) : null;
+          const fillClass = b.isOverPace ? 'bar-fill over' : 'bar-fill';
+          const label = zh ? b.displayNameZh : b.displayNameEn;
+          const resetText = formatBucketReset(b, lang, true);
+          const safeMarkerHtml =
+            safeFrac !== null
+              ? `<div class="safe-marker" style="left:${(safeFrac * 100).toFixed(1)}%"></div>`
+              : '';
+          return `<div class="inline-pace-row">
+            <span class="truncate muted">${escapeHtml(label)}</span>
+            <div class="bar-wrap">
+              <div class="bar-track"><div class="${fillClass}" style="width:${(
+                usedFrac * 100
+              ).toFixed(1)}%"></div></div>
+              ${safeMarkerHtml}
+            </div>
+            <span class="tabular subtle">${Math.round(usedFrac * 100)}% · ${escapeHtml(
+              resetText,
+            )}</span>
+          </div>`;
+        })
+        .join('')}</div>`;
+    } else if (payload.viewMode === 'inline_quota') {
+      middleStrip = `<div class="inline-pace">
+        <span class="subtle" style="font-size:11px">${escapeHtml(
+          zh
+            ? `未检测到官方 statusLine 快照 · 可在终端配置：${quota.setupHintCommand || 'agy statusline'}`
+            : `No official statusLine snapshot · Configure via: ${quota.setupHintCommand || 'agy statusline'}`,
+        )}</span>
+      </div>`;
+    }
+  }
+
+  return `<div class="inline-shell" data-view="${escapeHtml(payload.viewMode)}">
+    <div class="inline-head">
+      <div class="brand-group">
+        ${STAR_SVG}
+        <span class="brand-title">Antigravity Usage</span>
+        ${quota.planTier ? `<span class="pill pill-info">${escapeHtml(quota.planTier)}</span>` : ''}
+      </div>
+      <button type="button" class="mini-btn${state.isRefreshing ? ' spinning' : ''}" data-action="refresh" ${
+        state.isRefreshing ? 'disabled' : ''
+      }>
+        ${REFRESH_SVG}
+        <span>${escapeHtml(zh ? '刷新' : 'Refresh')}</span>
+      </button>
+    </div>
+    ${
+      state.errorMessage
+        ? `<div class="error-bar"><span>${escapeHtml(state.errorMessage)}</span></div>`
+        : ''
+    }
+    <div class="inline-cols">
+      <div class="inline-col">
+        <span class="inline-kicker">${escapeHtml(col1Title)}</span>
+        <span class="inline-big tabular">${escapeHtml(col1Value)}</span>
+        <span class="inline-detail truncate">${escapeHtml(col1Detail)}</span>
+      </div>
+      <div class="inline-col">
+        <span class="inline-kicker">${escapeHtml(col2Title)}</span>
+        <span class="inline-big tabular">${escapeHtml(col2Value)}</span>
+        <span class="inline-detail truncate">${escapeHtml(col2Detail)}</span>
+      </div>
+      <div class="inline-col">
+        <span class="inline-kicker">${escapeHtml(col3Title)}</span>
+        <span class="${col3Class}">${escapeHtml(col3Value)}</span>
+        <span class="inline-detail truncate">${escapeHtml(col3Detail)}</span>
+      </div>
+    </div>
+    ${middleStrip}
+    <div class="inline-foot">
+      <span>${escapeHtml(
+        zh ? '估算等值 API 费用 · 纯本地只读' : 'Estimated API-equivalent cost · Local read-only',
+      )}</span>
+      <span class="tabular">${escapeHtml(
+        formatRelativeTime(payload.generatedAt, lang),
+      )}</span>
+    </div>
+  </div>`;
+}
+
+export function renderDashboard(
+  payload: DashboardPayload,
+  state: UIState,
+): string {
+  if (payload.viewMode !== 'dashboard') {
+    return renderInlineView(payload, state);
+  }
+
+  const isWide = state.viewportWidth >= WIDE_BREAKPOINT_PX;
+  const errorHtml = state.errorMessage
+    ? `<div class="error-bar"><span>${escapeHtml(state.errorMessage)}</span></div>`
+    : '';
+
+  if (isWide) {
+    return `<div class="shell" data-view="dashboard-wide">
+      ${renderTopBar(payload, state, true)}
+      ${errorHtml}
+      <main class="wide-grid">
+        <div class="wide-col-left">
+          ${renderQuotaSection(payload, state)}
+          ${renderSafetyAuditSection(payload, state)}
+          ${renderStandaloneModelsSection(payload, state)}
+        </div>
+        <div class="wide-col-right">
+          ${renderSpendSection(payload, state, false)}
+          ${renderWideSessionsSection(payload, state)}
+        </div>
+      </main>
+      ${renderFooter(payload, state)}
+    </div>`;
+  }
+
+  return `<div class="shell" data-view="dashboard-narrow">
+    ${renderTopBar(payload, state, false)}
+    ${errorHtml}
+    <main>
+      ${renderQuotaSection(payload, state)}
+      ${renderSafetyAuditSection(payload, state)}
+      ${renderSpendSection(payload, state, true)}
+      ${renderNarrowSessionsSection(payload, state)}
+    </main>
+    ${renderFooter(payload, state)}
+  </div>`;
+}
