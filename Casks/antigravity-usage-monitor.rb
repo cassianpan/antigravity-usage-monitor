@@ -1,6 +1,6 @@
 cask "antigravity-usage-monitor" do
-  version "0.1.14"
-  sha256 "55fac2167c082a7f665fc696f74eaf43d3a7c9df34440456524724c1d4691b40"
+  version "0.2.0"
+  sha256 "2ab05c81103fec6639aac5d3e881b95614a0bd380a010e2a67d11510cb2e7718"
 
   url "https://github.com/cassianpan/antigravity-usage-monitor/releases/download/v#{version}/AntigravityUsageMonitor-#{version}-macOS-arm64.zip"
   name "Antigravity Usage Monitor"
@@ -22,6 +22,9 @@ cask "antigravity-usage-monitor" do
   zap trash: [
     "~/Library/Application Support/AntigravityUsageMonitor",
     "~/Library/Preferences/com.cassian.antigravity-usage-monitor.plist",
+    "~/.gemini/config/plugins/antigravity-usage-monitor",
+    "~/.gemini/antigravity/plugin_data/antigravity-usage-monitor",
+    "~/.gemini/antigravity-cli/plugin_data/antigravity-usage-monitor",
   ]
 
   caveats <<~EOS
