@@ -99,6 +99,10 @@ export interface DailyTrendPointPayload {
   requestCount: number;
 }
 
+export type SessionSortKey = 'updated' | 'cost' | 'tokens' | 'cache';
+
+export type SortDirection = 'desc' | 'asc';
+
 export interface SessionUsagePayload {
   conversationId: string;
   shortId: string;
@@ -106,6 +110,9 @@ export interface SessionUsagePayload {
   primaryModel: string;
   displayModel: string;
   estimatedCostUSD: number;
+  uncachedInputCostUSD?: number;
+  outputCostUSD?: number;
+  cacheReadCostUSD?: number;
   cacheSavingsUSD: number;
   uncachedInputTokens: number;
   cacheReadTokens: number;
@@ -178,6 +185,13 @@ export interface UIState {
   period: PeriodKey;
   auditWindow: AuditWindowKey;
   sessionQuery: string;
+  narrowSessionQuery: string;
+  onlyRunningSessions: boolean;
+  sessionSortBy: SessionSortKey;
+  sessionSortDir: SortDirection;
+  selectedSessionId: string | null;
+  auxPickerOpen: boolean;
+  showAllModels: boolean;
   sessionsExpanded: boolean;
   collapsedSections: Set<CollapsibleSectionId>;
   expandedUnusedQuotaGroups: Set<string>;
@@ -185,6 +199,7 @@ export interface UIState {
   isRefreshing: boolean;
   isSavingPref: boolean;
   copiedHint: boolean;
+  copiedSessionId: string | null;
   errorMessage: string | null;
   viewportWidth: number;
 }

@@ -1,6 +1,7 @@
 import {
   clamp01,
   escapeHtml,
+  extractSessionNeedle,
   formatCompactTokens,
   formatCountdown,
   formatDuration,
@@ -24,7 +25,9 @@ import type {
   PeriodSummaryPayload,
   QuotaBucketPayload,
   SafetyAuditWindowPayload,
+  SessionSortKey,
   SessionUsagePayload,
+  SortDirection,
   UIState,
 } from './types';
 
@@ -40,7 +43,7 @@ function renderBrandMark(gradId: string): string {
 }
 
 /** SF Symbol `arrow.clockwise` */
-const REFRESH_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.65"/><path d="M13.5 2.5v2.6h-2.6"/></svg>`;
+const REFRESH_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.2 8a5.2 5.2 0 1 1-1.28-3.42"/><path d="M13.2 2.9v2.6h-2.6"/></svg>`;
 
 /** SF Symbol `chevron.forward.square` (used in `QuietNoticeRow` terminal prompt) */
 const TERMINAL_SVG = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="2.5"/><path d="M5.5 6l2.2 2-2.2 2"/><path d="M8.8 10h2"/></svg>`;
@@ -49,19 +52,21 @@ const TERMINAL_SVG = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none
 const COPY_SVG = `<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8.5" rx="1.6"/><path d="M3.5 10.5H3a1.5 1.5 0 0 1-1.5-1.5V3.5A1.5 1.5 0 0 1 3 2h5.5A1.5 1.5 0 0 1 10 3.5v.5"/></svg>`;
 const CHECK_SVG = `<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8.5l3.2 3.2L13 4.8"/></svg>`;
 
-/** SF Symbol `slider.horizontal.3` (matches macOS Footer settings icon) */
+/** SF Symbol `slider.horizontal.3` */
 const SLIDERS_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M2 4h7M11.5 4H14"/><circle cx="10" cy="4" r="1.4"/><path d="M2 8h2.5M7.5 8H14"/><circle cx="6" cy="8" r="1.4"/><path d="M2 12h8M12.5 12H14"/><circle cx="11" cy="12" r="1.4"/></svg>`;
 
 /** SF Symbol `magnifyingglass` */
-const SEARCH_SVG = `<svg class="search-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg>`;
+const SEARCH_SVG = `<svg class="search-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><circle cx="7.1" cy="7.1" r="4.4"/><path d="M10.5 10.5L13.6 13.6"/></svg>`;
+
+const SORT_DESC_SVG = `<svg width="9" height="9" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 3.6L5 6.8L7.8 3.6"/></svg>`;
+const SORT_ASC_SVG = `<svg width="9" height="9" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 6.4L5 3.2L7.8 6.4"/></svg>`;
 
 function renderChevron(collapsed: boolean): string {
-  return `<svg class="chevron${collapsed ? ' is-collapsed' : ''}" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5L6 8l3.5-3.5"/></svg>`;
+  return `<svg class="chevron${collapsed ? ' is-collapsed' : ''}" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5L6 8l3.5-3.5"/></svg>`;
 }
 
-/** Matches `LimitsSectionView.swift` unused group chevron (`0deg` down collapsed -> `180deg` up expanded) */
 function renderGroupChevron(expanded: boolean): string {
-  return `<svg class="chevron${expanded ? ' is-flipped' : ''}" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5L6 8l3.5-3.5"/></svg>`;
+  return `<svg class="chevron${expanded ? ' is-flipped' : ''}" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5L6 8l3.5-3.5"/></svg>`;
 }
 
 type LevelKey = 'safe' | 'lime' | 'warn' | 'orange' | 'crit';
@@ -144,6 +149,13 @@ export function createInitialUIState(viewportWidth = 400): UIState {
     period: 'today',
     auditWindow: 'today',
     sessionQuery: '',
+    narrowSessionQuery: '',
+    onlyRunningSessions: false,
+    sessionSortBy: 'updated',
+    sessionSortDir: 'desc',
+    selectedSessionId: null,
+    auxPickerOpen: false,
+    showAllModels: false,
     sessionsExpanded: false,
     collapsedSections: new Set<CollapsibleSectionId>(),
     expandedUnusedQuotaGroups: new Set<string>(),
@@ -151,6 +163,7 @@ export function createInitialUIState(viewportWidth = 400): UIState {
     isRefreshing: false,
     isSavingPref: false,
     copiedHint: false,
+    copiedSessionId: null,
     errorMessage: null,
     viewportWidth,
   };
@@ -230,6 +243,152 @@ function getAuditWindow(
     payload.safetyAudit.windows[payload.safetyAudit.selectedWindow] ??
     payload.safetyAudit.windows.today
   );
+}
+
+function renderCopySessionIdButton(
+  session: SessionUsagePayload,
+  copiedSessionId: string | null,
+  zh: boolean,
+): string {
+  const isCopied = copiedSessionId === session.conversationId;
+  const label = isCopied
+    ? zh
+      ? '✓ 已复制'
+      : '✓ Copied'
+    : `${escapeHtml(session.shortId)}<span class="copy-glyph" aria-hidden="true">⧉</span>`;
+  const tip = zh
+    ? `点击复制完整会话 ID：${session.conversationId}`
+    : `Copy full session ID: ${session.conversationId}`;
+  return `<button type="button" class="copy-id-btn mono${isCopied ? ' is-copied' : ''}" data-action="copy-session-id" data-session-id="${escapeHtml(
+    session.conversationId,
+  )}" title="${escapeHtml(tip)}">${label}</button>`;
+}
+
+export function orderedSessions(payload: DashboardPayload): SessionUsagePayload[] {
+  const result: SessionUsagePayload[] = [];
+  const seen = new Set<string>();
+  if (payload.activeSession) {
+    result.push(payload.activeSession);
+    seen.add(payload.activeSession.conversationId);
+  }
+  for (const s of payload.sessions ?? []) {
+    if (!seen.has(s.conversationId)) {
+      result.push(s);
+      seen.add(s.conversationId);
+    }
+  }
+  return result;
+}
+
+export function findUniqueSessionByIdNeedle(
+  sessions: SessionUsagePayload[],
+  raw: string,
+): SessionUsagePayload | null {
+  const needle = extractSessionNeedle(raw).toLowerCase();
+  if (needle.length < 8) {
+    return null;
+  }
+  const exact = sessions.find((s) => s.conversationId.toLowerCase() === needle);
+  if (exact) {
+    return exact;
+  }
+  const prefixMatches = sessions.filter(
+    (s) =>
+      s.conversationId.toLowerCase().startsWith(needle) ||
+      s.shortId.toLowerCase() === needle,
+  );
+  return prefixMatches.length === 1 ? prefixMatches[0]! : null;
+}
+
+export function resolveFocusedSession(
+  payload: DashboardPayload,
+  selectedSessionId: string | null,
+): {
+  session: SessionUsagePayload | null;
+  isManualLock: boolean;
+  defaultSessionId: string | null;
+} {
+  const all = orderedSessions(payload);
+  const defaultSession = payload.activeSession ?? all[0] ?? null;
+  const defaultSessionId = defaultSession?.conversationId ?? null;
+  if (selectedSessionId) {
+    const found = all.find((s) => s.conversationId === selectedSessionId);
+    if (found) {
+      return {
+        session: found,
+        isManualLock: found.conversationId !== defaultSessionId,
+        defaultSessionId,
+      };
+    }
+  }
+  return {
+    session: defaultSession,
+    isManualLock: false,
+    defaultSessionId,
+  };
+}
+
+export function filterSessions(
+  payload: DashboardPayload,
+  query: string,
+  onlyRunning = false,
+): SessionUsagePayload[] {
+  const all = orderedSessions(payload);
+  const needle = extractSessionNeedle(query).toLowerCase();
+  const rawQ = query.trim().toLowerCase();
+  return all.filter((s) => {
+    if (onlyRunning && !s.isRunning) {
+      return false;
+    }
+    if (!needle && !rawQ) {
+      return true;
+    }
+    const haystack = [
+      s.title,
+      s.displayModel,
+      s.primaryModel,
+      s.shortId,
+      s.conversationId,
+    ]
+      .join(' ')
+      .toLowerCase();
+    return (needle.length > 0 && haystack.includes(needle)) || (rawQ.length > 0 && haystack.includes(rawQ));
+  });
+}
+
+function parseUpdatedMs(raw: string | number | null | undefined): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw < 1e12 ? raw * 1000 : raw;
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const parsed = Date.parse(raw);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+}
+
+export function sortSessions(
+  sessions: SessionUsagePayload[],
+  sortBy: SessionSortKey = 'updated',
+  sortDir: SortDirection = 'desc',
+): SessionUsagePayload[] {
+  const dir = sortDir === 'desc' ? 1 : -1;
+  return sessions.slice().sort((a, b) => {
+    let diff = 0;
+    if (sortBy === 'cost') {
+      diff = safeFinite(b.estimatedCostUSD) - safeFinite(a.estimatedCostUSD);
+    } else if (sortBy === 'tokens') {
+      diff = safeFinite(b.totalTokens) - safeFinite(a.totalTokens);
+    } else if (sortBy === 'cache') {
+      diff = safeFinite(b.cacheHitRate) - safeFinite(a.cacheHitRate);
+    } else {
+      diff = parseUpdatedMs(b.lastUpdatedAt) - parseUpdatedMs(a.lastUpdatedAt);
+    }
+    if (Math.abs(diff) > 1e-9) {
+      return diff * dir;
+    }
+    return (safeFinite(b.estimatedCostUSD) - safeFinite(a.estimatedCostUSD)) * dir;
+  });
 }
 
 function formatBucketReset(
@@ -390,7 +549,7 @@ function renderQuotaBucketRow(
     <div class="quota-head">
       <span class="quota-name truncate">${escapeHtml(name)}</span>
       <span class="quota-nums mono">
-        <span class="lvl-${pctLevel}" style="font-weight:600">${usedPct}%</span>
+        <span class="lvl-${pctLevel}" style="font-weight:620">${usedPct}%</span>
       </span>
     </div>
     <div class="bar-wrap" title="${escapeHtml(paceLabel)}">
@@ -464,7 +623,7 @@ function renderQuotaSection(
             !canAutoCollapse || state.expandedUnusedQuotaGroups.has(group.id);
           if (canAutoCollapse) {
             const groupRows = isGroupExpanded
-              ? `<div class="quota-list" style="margin-top:6px">${group.buckets
+              ? `<div class="quota-list" style="margin-top:4px">${group.buckets
                   .map((b) => renderQuotaBucketRow(b, lang, true))
                   .join('')}</div>`
               : '';
@@ -476,7 +635,7 @@ function renderQuotaSection(
                   <span class="quota-group-label${groupColorCls}">${escapeHtml(group.title)}</span>
                   ${
                     !isGroupExpanded
-                      ? `<span class="subtle" style="font-weight:400;font-size:10.5px">${escapeHtml(
+                      ? `<span class="subtle" style="font-weight:400;font-size:11px">${escapeHtml(
                           zh ? '本周期未使用' : 'Not used yet',
                         )}</span>`
                       : ''
@@ -602,7 +761,7 @@ function renderSafetyAuditSection(
 
   const alert429 =
     rate429Count > 0
-      ? `<span class="pill pill-danger mono"><span class="live-dot live-dot-danger"></span>429×${rate429Count}</span>`
+      ? `<span class="alert-429-mark mono">429×${rate429Count}</span>`
       : '';
 
   const reasons = (win.topStage1Reasons ?? [])
@@ -610,36 +769,32 @@ function renderSafetyAuditSection(
     .filter((r) => r.reason.length > 0)
     .slice(0, 4);
 
-  const reasonsHtml =
+  const reasonsText =
     reasons.length > 0
-      ? `<div class="reason-list">${reasons
-          .map(
-            (r) =>
-              `<span class="pill tabular">${escapeHtml(r.reason)}${
-                r.count !== null ? ` ×${Math.round(r.count)}` : ''
-              }</span>`,
+      ? `${zh ? '高频触发：' : 'Top triggers: '}${reasons
+          .map((r) =>
+            r.count !== null ? `${r.reason} (${Math.round(r.count)})` : r.reason,
           )
-          .join('')}</div>`
+          .join(' · ')}`
       : '';
 
+  const reasonsHtml = reasonsText
+    ? `<div class="audit-reasons-line" title="${escapeHtml(reasonsText)}">${escapeHtml(
+        reasonsText,
+      )}</div>`
+    : '';
+
+  const costStr = `+${formatMoney(win.estimatedExtraCostUSD, currency, cnyRate)}`;
   const collapsed = isSectionCollapsed(state, 'safety-audit');
   const collapsedInlineSummary = collapsed
     ? `<span class="collapsed-summary mono">
         <span class="${dotClass}"></span>
-        <span class="${multClass}" style="font-weight:600">${escapeHtml(
+        <span class="${multClass}" style="font-weight:620">${escapeHtml(
           formatMultiplier(win.burnMultiplier),
         )}</span>
         <span class="subtle">·</span>
         <span class="${rate429Count > 0 ? 'lvl-crit' : 'subtle'}">${escapeHtml(
-          rate429Count > 0
-            ? `429×${rate429Count}`
-            : s3Calls > 0
-              ? zh
-                ? `${s3Calls}次`
-                : `${s3Calls}x`
-              : zh
-                ? `S2 ${s2Calls}次`
-                : `S2 ${s2Calls}`,
+          rate429Count > 0 ? `429×${rate429Count}` : costStr,
         )}</span>
       </span>`
     : '';
@@ -647,14 +802,14 @@ function renderSafetyAuditSection(
   const leftFoot =
     s3Calls > 0
       ? zh
-        ? `S3 ${s3Calls}次 · 误报 ${escapeHtml(formatPercent(fpRate, 0))} · 均 ${escapeHtml(
+        ? `S3 ${s3Calls} 次 · 误报 ${escapeHtml(formatPercent(fpRate, 0))} · 均 ${escapeHtml(
             formatCompactTokens(s3AvgChars),
           )}`
         : `S3 ${s3Calls} · ${escapeHtml(formatPercent(fpRate, 0))} FP · avg ${escapeHtml(
             formatCompactTokens(s3AvgChars),
           )}`
       : zh
-        ? `S2 预检 ${s2Calls}次`
+        ? `S2 预检 ${s2Calls} 次`
         : `S2 ${s2Calls} checks`;
 
   const hasEscalationAlert = rate429Count > 0 || fallbackCount > 0;
@@ -683,20 +838,19 @@ function renderSafetyAuditSection(
 
   const visiblePct = ((1 - hiddenShare) * 100).toFixed(1);
   const hiddenPct = (hiddenShare * 100).toFixed(1);
-  const costStr = `+${formatMoney(win.estimatedExtraCostUSD, currency, cnyRate)}`;
 
   const expandedBody = collapsed
     ? ''
     : `<div class="audit-hero">
       <div class="audit-left">
-        <span class="audit-label">${escapeHtml(zh ? '额外消耗' : 'Extra burn')}</span>
+        <span>${escapeHtml(zh ? '额外消耗' : 'Extra burn')}</span>
         <button type="button" class="audit-cost-btn mono" data-action="toggle-currency" title="${escapeHtml(
           zh ? '点击切换货币单位' : 'Click to toggle currency',
-        )}">${escapeHtml(
-          zh ? `${costStr} · 占 ${sharePctInt}%` : `${costStr} · ${sharePctInt}%`,
+        )}"><strong>${escapeHtml(costStr)}</strong> · ${escapeHtml(
+          zh ? `占 ${sharePctInt}%` : `${sharePctInt}%`,
         )}</button>
       </div>
-      <span class="${multClass} mono" style="font-size:12.5px;font-weight:600">${escapeHtml(
+      <span class="${multClass} mono" style="font-size:13px;font-weight:660">${escapeHtml(
         formatMultiplier(win.burnMultiplier),
       )}</span>
     </div>
@@ -731,7 +885,7 @@ function renderSafetyAuditSection(
   </section>`;
 }
 
-/** Exact match for `MiniBarsView` in `Theme.swift` (14 slim bars, rightmost bar = accent blue) */
+/** Exact match for `MiniBarsView` in `Theme.swift` (14 slim bars, rightmost bar = `#4F8CFF`) */
 function renderMiniBars(
   points: DailyTrendPointPayload[],
   currency: Currency,
@@ -764,7 +918,7 @@ function renderMiniBars(
             : 0;
       const isToday = idx === lastIdx;
       const hasActivity = tokens > 0 || cost > 0;
-      const pxHeight = hasActivity ? Math.max(3, Math.round(ratio * 30)) : 2;
+      const pxHeight = hasActivity ? Math.max(3, Math.round(ratio * 28)) : 2;
       const cls = isToday
         ? 'mini-bar today'
         : hasActivity
@@ -786,17 +940,20 @@ function renderMiniBars(
   )}">${barsHtml}</div>`;
 }
 
+/** Pure 3-column text Model Breakdown (matches SpendSectionView.swift, zero progress bars) */
 function renderModelBreakdownList(
   models: ModelBreakdownPayload[],
   currency: Currency,
   cnyRate: number,
   lang: Language,
+  showAll: boolean,
 ): string {
   const zh = lang === 'zh';
   if (!models || models.length === 0) {
     return `<div class="empty-note">${escapeHtml(zh ? '当前周期暂无模型消耗记录' : 'No model usage in this period')}</div>`;
   }
-  return `<div class="model-list">${models
+  const visible = showAll ? models : models.slice(0, 4);
+  return `<div class="model-list">${visible
     .map((m) => {
       const share = clamp01(m.share);
       const costText = m.isUnpriced
@@ -805,19 +962,13 @@ function renderModelBreakdownList(
           : 'Unpriced'
         : formatMoney(m.costUSD, currency, cnyRate);
       return `<div class="model-row">
-        <div class="model-top">
-          <span class="model-name truncate" title="${escapeHtml(m.modelId)}">${escapeHtml(
-            m.displayName || m.modelId,
-          )}</span>
-          <span class="model-meta tabular">
-            <span class="subtle">${escapeHtml(formatCompactTokens(m.totalTokens))}</span>
-            <span class="subtle">${escapeHtml(formatPercent(share, 0))}</span>
-            <span class="model-cost">${escapeHtml(costText)}</span>
-          </span>
-        </div>
-        <div class="model-bar-track">
-          <div class="model-bar-fill" style="width:${(share * 100).toFixed(1)}%"></div>
-        </div>
+        <span class="model-name truncate" title="${escapeHtml(m.modelId)}">${escapeHtml(
+          m.displayName || m.modelId,
+        )}</span>
+        <span class="model-nums mono">
+          <span class="model-pct">${escapeHtml(formatPercent(share, 1))}</span>
+          <span class="model-cost">${escapeHtml(costText)}</span>
+        </span>
       </div>`;
     })
     .join('')}</div>`;
@@ -855,7 +1006,7 @@ function renderSpendSection(
     ? `<button type="button" class="hero-proj-btn mono" data-action="toggle-currency">${escapeHtml(
         zh
           ? `预计 ${formatMoneyCompact(period.projectedCostUSD as number, currency, cnyRate)}`
-          : `→ ${formatMoneyCompact(period.projectedCostUSD as number, currency, cnyRate)}`,
+          : `Est. ${formatMoneyCompact(period.projectedCostUSD as number, currency, cnyRate)}`,
       )}</button>`
     : '';
 
@@ -866,10 +1017,17 @@ function renderSpendSection(
     subLineText = zh ? '当天' : 'Today';
   } else if (state.period === '5h') {
     subLineText = zh ? '近 5 小时窗口' : 'Rolling 5-hour window';
-  } else if (elapsedDays >= 1 && totalDays >= elapsedDays && (state.period === 'week' || state.period === 'month')) {
+  } else if (
+    elapsedDays >= 1 &&
+    totalDays >= elapsedDays &&
+    (state.period === 'week' || state.period === 'month')
+  ) {
     const dayStr = zh ? `第 ${elapsedDays} / ${totalDays} 天` : `Day ${elapsedDays} of ${totalDays}`;
     if (hasProjected) {
-      const leftUSD = Math.max(0, (period.projectedCostUSD as number) - safeFinite(period.estimatedCostUSD));
+      const leftUSD = Math.max(
+        0,
+        (period.projectedCostUSD as number) - safeFinite(period.estimatedCostUSD),
+      );
       const leftStr = formatMoneyCompact(leftUSD, currency, cnyRate);
       subLineText = zh ? `${dayStr} · 预计还剩 ${leftStr}` : `${dayStr} · ${leftStr} left`;
     } else {
@@ -881,7 +1039,7 @@ function renderSpendSection(
 
   const unpricedHtml =
     period.hasUnpricedModels && period.unpricedModels.length > 0
-      ? `<div class="lvl-warn" style="font-size:10.5px;margin-top:3px">${escapeHtml(
+      ? `<div class="lvl-warn" style="font-size:10.5px">${escapeHtml(
           zh
             ? `含未定价模型：${period.unpricedModels.join(', ')}`
             : `Includes unpriced: ${period.unpricedModels.join(', ')}`,
@@ -901,16 +1059,31 @@ function renderSpendSection(
       </span>`
     : `<span class="section-meta mono">${escapeHtml(rangeText)}</span>`;
 
+  const moreModelsBtn =
+    !modelsCollapsed && models.length > 4
+      ? `<button type="button" class="inline-link" data-action="toggle-all-models">${escapeHtml(
+          state.showAllModels
+            ? zh
+              ? '收起'
+              : 'Less'
+            : zh
+              ? `全部 ${models.length}`
+              : `All ${models.length}`,
+        )}</button>`
+      : `<span class="section-meta mono">${models.length}</span>`;
+
   const inlineModelsBlock = includeModels
-    ? `<div class="sub-section-head">
-        <button type="button" class="sub-section-toggle" data-action="toggle-section" data-section-id="models" aria-expanded="${!modelsCollapsed}">
-          <span class="section-title">
-            <span>${escapeHtml(zh ? '按模型拆解' : 'Model Breakdown')}</span>
-            ${renderChevron(modelsCollapsed)}
-          </span>
-          <span class="section-meta mono">${models.length}</span>
-        </button>
-        ${!modelsCollapsed ? `<div style="margin-top:6px">${renderModelBreakdownList(models, currency, cnyRate, lang)}</div>` : ''}
+    ? `<div class="sub-section-head${modelsCollapsed ? ' is-collapsed' : ''}" data-section="models">
+        <div class="sub-section-bar">
+          <button type="button" class="sub-section-toggle" data-action="toggle-section" data-section-id="models" aria-expanded="${!modelsCollapsed}">
+            <span class="section-title" style="font-size:11.5px">
+              <span>${escapeHtml(zh ? '按模型拆解' : 'Model Breakdown')}</span>
+              ${renderChevron(modelsCollapsed)}
+            </span>
+          </button>
+          ${moreModelsBtn}
+        </div>
+        ${!modelsCollapsed ? renderModelBreakdownList(models, currency, cnyRate, lang, state.showAllModels) : ''}
       </div>`
     : '';
 
@@ -947,22 +1120,22 @@ function renderSpendSection(
     </div>
     <div class="metric-strip mono">
       <span class="metric-pair">
-        <span class="subtle" style="font-family:var(--font-sans)">${escapeHtml(
+        <span style="font-family:var(--font-sans)">${escapeHtml(
           zh ? '总 Tokens' : 'Tokens',
         )}</span>
-        <strong style="font-weight:500">${escapeHtml(formatCompactTokens(period.totalTokens))}</strong>
+        <strong>${escapeHtml(formatCompactTokens(period.totalTokens))}</strong>
       </span>
       <span class="metric-pair">
-        <span class="subtle" style="font-family:var(--font-sans)">${escapeHtml(
+        <span style="font-family:var(--font-sans)">${escapeHtml(
           zh ? '请求' : 'Requests',
         )}</span>
-        <strong style="font-weight:500">${Math.max(0, Math.round(safeFinite(period.requestCount)))}</strong>
+        <strong>${Math.max(0, Math.round(safeFinite(period.requestCount))).toLocaleString('en-US')}</strong>
       </span>
       <span class="metric-pair">
-        <span class="subtle" style="font-family:var(--font-sans)">${escapeHtml(
+        <span style="font-family:var(--font-sans)">${escapeHtml(
           zh ? '今日' : 'Today',
         )}</span>
-        <strong style="font-weight:500">${escapeHtml(
+        <strong>${escapeHtml(
           formatMoney(todaySummary.estimatedCostUSD, currency, cnyRate),
         )}</strong>
       </span>
@@ -1021,90 +1194,56 @@ function renderSpendSection(
   </section>`;
 }
 
-function renderStandaloneModelsSection(
+export function renderAuxPickerList(
   payload: DashboardPayload,
   state: UIState,
 ): string {
   const lang = payload.preferences.language;
   const zh = lang === 'zh';
-  const collapsed = isSectionCollapsed(state, 'models');
-  const models = payload.modelsByPeriod[state.period] ?? [];
-  const periodLabel = periodShortLabel(
-    state.period,
-    zh,
-    payload.preferences.billingDay,
+  const currency = payload.preferences.currency;
+  const cnyRate = payload.preferences.cnyRate;
+  const { session: focused, defaultSessionId } = resolveFocusedSession(
+    payload,
+    state.selectedSessionId,
   );
-  const topModel = models[0];
-  const metaHtml =
-    collapsed && topModel
-      ? `<span class="collapsed-summary tabular truncate" style="max-width:180px">${escapeHtml(
-          topModel.displayName || topModel.modelId,
-        )} · ${models.length}</span>`
-      : `<span class="section-meta tabular">${escapeHtml(periodLabel)} · ${models.length}</span>`;
+  const filtered = filterSessions(payload, state.narrowSessionQuery, false).slice(0, 12);
 
-  return `<section class="section${collapsed ? ' is-collapsed' : ''}" data-section="models">
-    <div class="section-head">
-      <button type="button" class="section-toggle section-toggle-full" data-action="toggle-section" data-section-id="models" aria-expanded="${!collapsed}">
-        <span class="section-title">
-          <span>${escapeHtml(zh ? '按模型拆解' : 'Model Breakdown')}</span>
-          ${renderChevron(collapsed)}
-        </span>
-        ${metaHtml}
-      </button>
-    </div>
-    ${
-      collapsed
-        ? ''
-        : renderModelBreakdownList(
-            models,
-            payload.preferences.currency,
-            payload.preferences.cnyRate,
-            lang,
-          )
-    }
-  </section>`;
+  if (filtered.length === 0) {
+    return `<div class="empty-note" style="padding:4px 6px">${escapeHtml(
+      zh ? '没有匹配的会话' : 'No matching sessions',
+    )}</div>`;
+  }
+
+  return filtered
+    .map((item) => {
+      const isSelected = focused !== null && item.conversationId === focused.conversationId;
+      const isDefault = defaultSessionId !== null && item.conversationId === defaultSessionId;
+      const title = item.title?.trim() || item.shortId || item.conversationId;
+      const dot = item.isRunning
+        ? `<span class="live-dot" style="width:5px;height:5px"></span>`
+        : `<span class="live-dot idle" style="width:5px;height:5px"></span>`;
+      const turns = Math.max(0, Math.round(safeFinite(item.turnCount)));
+      return `<button type="button" class="aux-picker-row${isSelected ? ' active' : ''}" data-action="select-session" data-session-id="${escapeHtml(
+        item.conversationId,
+      )}">
+        <div class="aux-picker-left">
+          ${dot}
+          <span class="aux-picker-name truncate" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+          ${isDefault ? `<span class="current-text-mark">${escapeHtml(zh ? '当前' : 'Active')}</span>` : ''}
+        </div>
+        <div class="aux-picker-right mono">
+          <span class="subtle">${turns}${escapeHtml(zh ? '轮' : 't')}</span>
+          <span style="font-weight:600;color:var(--color-text-primary)">${escapeHtml(
+            formatMoney(item.estimatedCostUSD, currency, cnyRate),
+          )}</span>
+        </div>
+      </button>`;
+    })
+    .join('');
 }
 
-function orderedSessions(payload: DashboardPayload): SessionUsagePayload[] {
-  const result: SessionUsagePayload[] = [];
-  const seen = new Set<string>();
-  if (payload.activeSession) {
-    result.push(payload.activeSession);
-    seen.add(payload.activeSession.conversationId);
-  }
-  for (const s of payload.sessions ?? []) {
-    if (!seen.has(s.conversationId)) {
-      result.push(s);
-      seen.add(s.conversationId);
-    }
-  }
-  return result;
-}
-
-export function filterSessions(
-  payload: DashboardPayload,
-  query: string,
-): SessionUsagePayload[] {
-  const all = orderedSessions(payload);
-  const q = query.trim().toLowerCase();
-  if (!q) {
-    return all;
-  }
-  return all.filter((s) => {
-    const haystack = [
-      s.title,
-      s.displayModel,
-      s.primaryModel,
-      s.shortId,
-      s.conversationId,
-    ]
-      .join(' ')
-      .toLowerCase();
-    return haystack.includes(q);
-  });
-}
-
-function renderNarrowSessionsSection(
+/** Narrow Sidebar top section: Current Session hero + inline switcher drawer */
+function renderNarrowCurrentSessionSection(
   payload: DashboardPayload,
   state: UIState,
 ): string {
@@ -1113,17 +1252,18 @@ function renderNarrowSessionsSection(
   const currency = payload.preferences.currency;
   const cnyRate = payload.preferences.cnyRate;
   const all = orderedSessions(payload);
-  const activeId = payload.activeSession?.conversationId ?? null;
-
   const collapsed = isSectionCollapsed(state, 'sessions');
-  const firstSession = all[0] ?? null;
+  const { session: s, isManualLock } = resolveFocusedSession(
+    payload,
+    state.selectedSessionId,
+  );
 
-  if (all.length === 0) {
+  if (!s || all.length === 0) {
     return `<section class="section${collapsed ? ' is-collapsed' : ''}" data-section="sessions">
       <div class="section-head">
         <button type="button" class="section-toggle section-toggle-full" data-action="toggle-section" data-section-id="sessions" aria-expanded="${!collapsed}">
           <span class="section-title">
-            <span>${escapeHtml(zh ? '近期会话' : 'Recent sessions')}</span>
+            <span>${escapeHtml(zh ? '当前会话' : 'Current session')}</span>
             ${renderChevron(collapsed)}
           </span>
           <span class="section-meta tabular">0</span>
@@ -1133,94 +1273,332 @@ function renderNarrowSessionsSection(
     </section>`;
   }
 
-  const recentLimit = 8;
-  const visible = state.sessionsExpanded ? all.slice(0, recentLimit) : all.slice(0, 1);
-  const totalRecent = Math.min(all.length, recentLimit);
+  const title = s.title?.trim() || s.shortId || s.conversationId;
+  const turns = Math.max(0, Math.round(safeFinite(s.turnCount)));
+  const subagents = Math.max(0, Math.round(safeFinite(s.subagentCount)));
+  const subMetaText = zh
+    ? `${turns} 轮${subagents > 0 ? ` · ${subagents} 子任务` : ''}`
+    : `${turns} turns${subagents > 0 ? ` · ${subagents} sub` : ''}`;
 
-  const itemsHtml = visible
-    .map((s) => {
-      const isActive = activeId !== null && s.conversationId === activeId;
-      const badge = isActive
-        ? `<span class="pill pill-info">${escapeHtml(zh ? '当前' : 'Active')}</span>`
-        : '';
-      const dot = s.isRunning ? '<span class="live-dot"></span>' : '';
-      const title = s.title?.trim() || s.shortId || s.conversationId;
-      return `<div class="session-item">
-        <div class="session-top">
-          <div class="session-title-wrap">
-            ${dot}
-            ${badge}
-            <span class="session-title truncate" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
-          </div>
-          <span class="tabular" style="font-weight:600;flex:none">${escapeHtml(
-            formatMoney(s.estimatedCostUSD, currency, cnyRate),
-          )}</span>
-        </div>
-        <div class="session-sub tabular">
-          <span class="truncate">${escapeHtml(s.displayModel || s.primaryModel)} · ${escapeHtml(
-            formatCompactTokens(s.totalTokens),
-          )} · ${escapeHtml(zh ? '命中' : 'hit')} ${escapeHtml(
-            formatPercent(s.cacheHitRate, 0),
-          )}</span>
-          <span style="flex:none">${escapeHtml(formatRelativeTime(s.lastUpdatedAt, lang))}</span>
-        </div>
-      </div>`;
-    })
-    .join('');
-
-  const toggleBtn =
-    totalRecent > 1
-      ? `<button type="button" class="expand-btn" data-action="toggle-sessions">${escapeHtml(
-          state.sessionsExpanded
-            ? zh
-              ? '收起近期会话'
-              : 'Collapse recent sessions'
-            : zh
-              ? `展开最近 ${totalRecent} 条会话明细`
-              : `Show ${totalRecent} recent sessions`,
-        )}</button>`
+  const totalInput =
+    Math.max(0, safeFinite(s.uncachedInputTokens)) +
+    Math.max(0, safeFinite(s.cacheReadTokens));
+  const cacheRateFrac = clamp01(s.cacheHitRate);
+  const cacheRateStr = totalInput > 0 ? formatPercent(cacheRateFrac, 1) : '--';
+  const cacheSavedHtml =
+    safeFinite(s.cacheSavingsUSD) > 0
+      ? `<span class="cache-rate-saved mono">${escapeHtml(
+          zh
+            ? `省 ${formatMoney(s.cacheSavingsUSD, currency, cnyRate)}`
+            : `Saved ${formatMoney(s.cacheSavingsUSD, currency, cnyRate)}`,
+        )}</span>`
       : '';
 
-  const collapsedMeta =
-    collapsed && firstSession
-      ? `<span class="collapsed-summary tabular">
-          <strong style="color:var(--color-text-primary)">${escapeHtml(
-            formatMoney(firstSession.estimatedCostUSD, currency, cnyRate),
-          )}</strong>
-          <span class="subtle">· ${all.length}</span>
-        </span>`
-      : `<span class="section-meta tabular">${all.length}</span>`;
+  const inCostHtml =
+    typeof s.uncachedInputCostUSD === 'number' && Number.isFinite(s.uncachedInputCostUSD)
+      ? `<span class="token-dot-cost mono">${escapeHtml(
+          formatMoney(s.uncachedInputCostUSD, currency, cnyRate),
+        )}</span>`
+      : '';
+  const outCostHtml =
+    typeof s.outputCostUSD === 'number' && Number.isFinite(s.outputCostUSD)
+      ? `<span class="token-dot-cost mono">${escapeHtml(
+          formatMoney(s.outputCostUSD, currency, cnyRate),
+        )}</span>`
+      : '';
+  const cacheCostHtml =
+    typeof s.cacheReadCostUSD === 'number' && Number.isFinite(s.cacheReadCostUSD)
+      ? `<span class="token-dot-cost mono">${escapeHtml(
+          formatMoney(s.cacheReadCostUSD, currency, cnyRate),
+        )}</span>`
+      : '';
+
+  const pickerOpen = state.auxPickerOpen || state.sessionsExpanded;
+  const pickerHtml = pickerOpen
+    ? `<div class="aux-picker" data-aux-picker>
+        <div class="picker-search-wrap">
+          ${SEARCH_SVG}
+          <input
+            type="search"
+            class="picker-search-input"
+            data-narrow-session-search
+            value="${escapeHtml(state.narrowSessionQuery)}"
+            placeholder="${escapeHtml(zh ? '搜索标题或粘贴会话 ID…' : 'Search title or paste session ID…')}"
+            aria-label="${escapeHtml(zh ? '搜索或粘贴会话 ID' : 'Search or paste session ID')}"
+          />
+        </div>
+        <div class="aux-picker-list scroll-y" data-aux-picker-list>${renderAuxPickerList(payload, state)}</div>
+      </div>`
+    : '';
+
+  const headRightHtml = collapsed
+    ? `<span class="collapsed-summary mono">
+        <strong style="color:var(--color-text-primary)">${escapeHtml(
+          formatMoney(s.estimatedCostUSD, currency, cnyRate),
+        )}</strong>
+        <span class="subtle">· ${all.length}</span>
+      </span>`
+    : `<div class="section-head-right">
+        ${
+          isManualLock
+            ? `<button type="button" class="inline-link" data-action="follow-latest">${escapeHtml(
+                zh ? '跟随最新' : 'Follow latest',
+              )}</button>`
+            : ''
+        }
+        ${renderCopySessionIdButton(s, state.copiedSessionId, zh)}
+        <span class="section-meta mono">· ${escapeHtml(formatRelativeTime(s.lastUpdatedAt, lang))}</span>
+      </div>`;
+
+  const bodyHtml = collapsed
+    ? ''
+    : `<button type="button" class="aux-sess-trigger" data-action="toggle-aux-picker" aria-expanded="${pickerOpen}" title="${escapeHtml(
+        zh ? '点击切换会话或粘贴会话 ID 定位' : 'Switch session or paste session ID',
+      )}">
+        <div class="aux-sess-title-group">
+          ${s.isRunning ? `<span class="live-dot"></span>` : ''}
+          <span class="aux-sess-title truncate">${escapeHtml(title)}</span>
+        </div>
+        ${renderGroupChevron(pickerOpen)}
+      </button>
+      ${pickerHtml}
+      <div class="aux-sess-amount-row">
+        <button type="button" class="aux-amount mono" data-action="toggle-currency" title="${escapeHtml(
+          zh ? '点击切换货币单位' : 'Click to toggle currency',
+        )}">${escapeHtml(formatMoney(s.estimatedCostUSD, currency, cnyRate))}</button>
+        <div class="aux-amount-meta">
+          <span class="aux-model-text truncate" title="${escapeHtml(s.primaryModel)}">${escapeHtml(
+            s.displayModel || s.primaryModel,
+          )}</span>
+          <span class="aux-sub-meta mono">${escapeHtml(subMetaText)}</span>
+        </div>
+      </div>
+      <div class="token-dots-grid">
+        <div class="token-dot-col">
+          <span class="token-dot-head"><span class="token-dot input"></span>${escapeHtml(
+            zh ? '新增输入' : 'Input',
+          )}</span>
+          <span class="token-dot-val mono">${escapeHtml(
+            formatCompactTokens(s.uncachedInputTokens),
+          )}</span>
+          ${inCostHtml}
+        </div>
+        <div class="token-dot-col">
+          <span class="token-dot-head"><span class="token-dot output"></span>${escapeHtml(
+            zh ? '输出' : 'Output',
+          )}</span>
+          <span class="token-dot-val mono">${escapeHtml(
+            formatCompactTokens(s.outputTokens),
+          )}</span>
+          ${outCostHtml}
+        </div>
+        <div class="token-dot-col">
+          <span class="token-dot-head"><span class="token-dot cache"></span>${escapeHtml(
+            zh ? '缓存命中' : 'Cache read',
+          )}</span>
+          <span class="token-dot-val mono">${escapeHtml(
+            formatCompactTokens(s.cacheReadTokens),
+          )}</span>
+          ${cacheCostHtml}
+        </div>
+      </div>
+      <div class="cache-rate-block">
+        <div class="cache-rate-head">
+          <span class="cache-rate-label">${escapeHtml(zh ? '缓存命中率' : 'Cache hit rate')}</span>
+          <span class="cache-rate-right">
+            ${cacheSavedHtml}
+            <span class="cache-rate-pct mono">${escapeHtml(cacheRateStr)}</span>
+          </span>
+        </div>
+        <div class="cache-bar-track">
+          <div class="cache-bar-fill" style="width:${(cacheRateFrac * 100).toFixed(1)}%"></div>
+        </div>
+      </div>`;
 
   return `<section class="section${collapsed ? ' is-collapsed' : ''}" data-section="sessions">
     <div class="section-head">
-      <button type="button" class="section-toggle section-toggle-full" data-action="toggle-section" data-section-id="sessions" aria-expanded="${!collapsed}">
+      <button type="button" class="section-toggle" data-action="toggle-section" data-section-id="sessions" aria-expanded="${!collapsed}">
         <span class="section-title">
-          <span>${escapeHtml(zh ? '近期会话' : 'Recent sessions')}</span>
+          <span>${escapeHtml(zh ? '当前会话' : 'Current session')}</span>
           ${renderChevron(collapsed)}
         </span>
-        ${collapsedMeta}
       </button>
+      ${headRightHtml}
     </div>
-    ${collapsed ? '' : `${itemsHtml}${toggleBtn}`}
+    ${bodyHtml}
   </section>`;
+}
+
+/** Wide right-top Focused Session Inspector (zero inner boxes) */
+export function renderWideFocusSession(
+  payload: DashboardPayload,
+  state: UIState,
+): string {
+  const lang = payload.preferences.language;
+  const zh = lang === 'zh';
+  const currency = payload.preferences.currency;
+  const cnyRate = payload.preferences.cnyRate;
+  const { session: sel, isManualLock } = resolveFocusedSession(
+    payload,
+    state.selectedSessionId,
+  );
+
+  if (!sel) {
+    return `<div class="empty-note">${escapeHtml(
+      zh ? '暂无本地会话记录' : 'No local sessions found',
+    )}</div>`;
+  }
+
+  const title = sel.title?.trim() || sel.shortId || sel.conversationId;
+  const turns = Math.max(0, Math.round(safeFinite(sel.turnCount)));
+  const subagents = Math.max(0, Math.round(safeFinite(sel.subagentCount)));
+  const noCacheOriginal =
+    safeFinite(sel.estimatedCostUSD) + Math.max(0, safeFinite(sel.cacheSavingsUSD));
+
+  const uncached = Math.max(0, safeFinite(sel.uncachedInputTokens));
+  const output = Math.max(0, safeFinite(sel.outputTokens));
+  const cacheRead = Math.max(0, safeFinite(sel.cacheReadTokens));
+  const totalTok = Math.max(1, uncached + output + cacheRead);
+  const inputPct = (uncached / totalTok) * 100;
+  const outputPct = output > 0 ? Math.max(1.2, (output / totalTok) * 100) : 0;
+  const cachePct = (cacheRead / totalTok) * 100;
+
+  const totalInput = uncached + cacheRead;
+  const cacheRateStr = totalInput > 0 ? formatPercent(clamp01(sel.cacheHitRate), 1) : '--';
+
+  const formatCostDim = (val: number | undefined): string =>
+    typeof val === 'number' && Number.isFinite(val)
+      ? `<span class="cost-dim mono">(${escapeHtml(formatMoney(val, currency, cnyRate))})</span>`
+      : '';
+
+  const savingsHtml =
+    safeFinite(sel.cacheSavingsUSD) > 0
+      ? `<span class="focus-savings">${escapeHtml(
+          zh
+            ? `省 ${formatMoney(sel.cacheSavingsUSD, currency, cnyRate)}（无缓存原价 ${formatMoney(noCacheOriginal, currency, cnyRate)}）`
+            : `Saved ${formatMoney(sel.cacheSavingsUSD, currency, cnyRate)} (no-cache ${formatMoney(noCacheOriginal, currency, cnyRate)})`,
+        )}</span>`
+      : '';
+
+  return `<div class="focus-head">
+      <div class="focus-title-group">
+        ${sel.isRunning ? `<span class="live-dot"></span>` : ''}
+        <h2 class="focus-title truncate" title="${escapeHtml(title)}">${escapeHtml(title)}</h2>
+        ${
+          isManualLock
+            ? `<button type="button" class="inline-link" data-action="follow-latest">${escapeHtml(
+                zh ? '跟随最新' : 'Follow latest',
+              )}</button>`
+            : ''
+        }
+      </div>
+      <div class="focus-meta-right mono">
+        ${renderCopySessionIdButton(sel, state.copiedSessionId, zh)}
+        <span>·</span>
+        <span>${escapeHtml(formatRelativeTime(sel.lastUpdatedAt, lang))}</span>
+        ${
+          subagents > 0
+            ? `<span>·</span><span>${escapeHtml(
+                zh ? `${subagents} 个子任务` : `${subagents} subagents`,
+              )}</span>`
+            : ''
+        }
+      </div>
+    </div>
+    <div class="focus-numbers-row">
+      <div class="focus-cost-cluster">
+        <button type="button" class="focus-amount mono" data-action="toggle-currency" title="${escapeHtml(
+          zh ? '点击切换货币单位' : 'Click to toggle currency',
+        )}">${escapeHtml(formatMoney(sel.estimatedCostUSD, currency, cnyRate))}</button>
+        ${savingsHtml}
+      </div>
+      <div class="focus-kpis">
+        <div class="focus-kpi">
+          <span class="focus-kpi-label">${escapeHtml(zh ? '总 Tokens' : 'Tokens')}</span>
+          <span class="focus-kpi-val mono">${escapeHtml(formatCompactTokens(sel.totalTokens))}</span>
+        </div>
+        <div class="focus-kpi">
+          <span class="focus-kpi-label">${escapeHtml(zh ? '轮次' : 'Turns')}</span>
+          <span class="focus-kpi-val mono">${turns}</span>
+        </div>
+        <div class="focus-kpi">
+          <span class="focus-kpi-label">${escapeHtml(zh ? '主模型' : 'Model')}</span>
+          <span class="focus-kpi-val" title="${escapeHtml(sel.primaryModel)}">${escapeHtml(
+            sel.displayModel || sel.primaryModel,
+          )}</span>
+        </div>
+      </div>
+    </div>
+    <div class="focus-breakdown">
+      <div class="stacked-thin" role="img" aria-label="${escapeHtml(
+        zh ? '输入/输出/缓存 Token 分布' : 'Input / output / cache token distribution',
+      )}">
+        ${inputPct > 0 ? `<div class="seg-in" style="width:${inputPct.toFixed(1)}%" title="${escapeHtml(`${zh ? '新增输入' : 'Input'} ${inputPct.toFixed(1)}%`)}"></div>` : ''}
+        ${outputPct > 0 ? `<div class="seg-out" style="width:${outputPct.toFixed(1)}%" title="${escapeHtml(`${zh ? '输出' : 'Output'} ${outputPct.toFixed(1)}%`)}"></div>` : ''}
+        ${cachePct > 0 ? `<div class="seg-cache" style="width:${cachePct.toFixed(1)}%" title="${escapeHtml(`${zh ? '缓存命中' : 'Cache'} ${cachePct.toFixed(1)}%`)}"></div>` : ''}
+      </div>
+      <div class="focus-dot-strip">
+        <div class="focus-dots-left">
+          <span class="inline-tok">
+            <span class="token-dot input"></span>
+            <span>${escapeHtml(zh ? '新增输入' : 'Input')}</span>
+            <strong class="mono">${escapeHtml(formatCompactTokens(uncached))}</strong>
+            ${formatCostDim(sel.uncachedInputCostUSD)}
+          </span>
+          <span class="inline-tok">
+            <span class="token-dot output"></span>
+            <span>${escapeHtml(zh ? '输出' : 'Output')}</span>
+            <strong class="mono">${escapeHtml(formatCompactTokens(output))}</strong>
+            ${formatCostDim(sel.outputCostUSD)}
+          </span>
+          <span class="inline-tok">
+            <span class="token-dot cache"></span>
+            <span>${escapeHtml(zh ? '缓存命中' : 'Cache read')}</span>
+            <strong class="mono">${escapeHtml(formatCompactTokens(cacheRead))}</strong>
+            ${formatCostDim(sel.cacheReadCostUSD)}
+          </span>
+        </div>
+        <span class="focus-hit-right">${escapeHtml(zh ? '缓存命中率' : 'Cache hit')}<strong class="mono">${escapeHtml(cacheRateStr)}</strong></span>
+      </div>
+    </div>`;
+}
+
+export interface SessionsTableBodyOptions {
+  onlyRunning?: boolean;
+  sortBy?: SessionSortKey;
+  sortDir?: SortDirection;
+  selectedSessionId?: string | null;
+  copiedSessionId?: string | null;
 }
 
 export function renderSessionsTableBody(
   payload: DashboardPayload,
   query: string,
+  options: SessionsTableBodyOptions = {},
 ): { tbodyHtml: string; countText: string } {
   const lang = payload.preferences.language;
   const zh = lang === 'zh';
   const currency = payload.preferences.currency;
   const cnyRate = payload.preferences.cnyRate;
-  const allCount = orderedSessions(payload).length;
-  const filtered = filterSessions(payload, query);
-  const activeId = payload.activeSession?.conversationId ?? null;
+  const onlyRunning = options.onlyRunning ?? false;
+  const sortBy = options.sortBy ?? 'updated';
+  const sortDir = options.sortDir ?? 'desc';
+  const copiedSessionId = options.copiedSessionId ?? null;
 
-  const countText =
-    query.trim().length > 0
-      ? `${filtered.length} / ${allCount}`
-      : `${allCount}`;
+  const allCount = orderedSessions(payload).length;
+  const filtered = sortSessions(
+    filterSessions(payload, query, onlyRunning),
+    sortBy,
+    sortDir,
+  );
+  const { session: focused, defaultSessionId } = resolveFocusedSession(
+    payload,
+    options.selectedSessionId ?? null,
+  );
+  const focusedId = focused?.conversationId ?? null;
+
+  const isFiltered = query.trim().length > 0 || onlyRunning;
+  const countText = isFiltered ? `${filtered.length} / ${allCount}` : `${allCount}`;
 
   if (filtered.length === 0) {
     const emptyMsg =
@@ -1232,49 +1610,66 @@ export function renderSessionsTableBody(
           ? '没有匹配的会话'
           : 'No matching sessions';
     return {
-      tbodyHtml: `<tr><td colspan="6" class="empty-note">${escapeHtml(emptyMsg)}</td></tr>`,
+      tbodyHtml: `<tr><td colspan="6" class="empty-note" style="text-align:center;padding:24px">${escapeHtml(emptyMsg)}</td></tr>`,
       countText,
     };
   }
 
   const rowsHtml = filtered
-    .slice(0, 40)
+    .slice(0, 60)
     .map((s) => {
-      const isActive = activeId !== null && s.conversationId === activeId;
+      const isSelected = focusedId !== null && s.conversationId === focusedId;
+      const isDefault = defaultSessionId !== null && s.conversationId === defaultSessionId;
       const title = s.title?.trim() || s.shortId || s.conversationId;
-      const subagentBadge =
-        safeFinite(s.subagentCount) > 0
-          ? `<span class="pill tabular">+${Math.round(safeFinite(s.subagentCount))}</span>`
-          : '';
-      return `<tr>
+      const turns = Math.max(0, Math.round(safeFinite(s.turnCount)));
+      const subagents = Math.max(0, Math.round(safeFinite(s.subagentCount)));
+      const subSuffix = zh
+        ? `· ${turns} 轮${subagents > 0 ? ` · ${subagents} 个子任务` : ''}`
+        : `· ${turns} turns${subagents > 0 ? ` · ${subagents} sub` : ''}`;
+      return `<tr class="${isSelected ? 'selected' : ''}" data-action="select-session" data-session-id="${escapeHtml(
+        s.conversationId,
+      )}">
         <td>
-          <div class="session-title-wrap">
-            ${s.isRunning ? '<span class="live-dot"></span>' : ''}
-            ${isActive ? `<span class="pill pill-info">${escapeHtml(zh ? '当前' : 'Active')}</span>` : ''}
-            <span class="session-title truncate" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
-            ${subagentBadge}
+          <div class="cell-sess">
+            <div class="cell-sess-top">
+              ${s.isRunning ? '<span class="live-dot" style="width:5px;height:5px"></span>' : ''}
+              <span class="cell-sess-title truncate" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+              ${isDefault ? `<span class="current-text-mark">${escapeHtml(zh ? '当前' : 'Active')}</span>` : ''}
+            </div>
+            <span class="cell-sess-sub mono">
+              ${renderCopySessionIdButton(s, copiedSessionId, zh)}
+              <span>${escapeHtml(subSuffix)}</span>
+            </span>
           </div>
-          <div class="subtle mono" style="font-size:10px">${escapeHtml(s.shortId)} · ${Math.max(
-            0,
-            Math.round(safeFinite(s.turnCount)),
-          )} ${escapeHtml(zh ? '轮' : 'turns')}</div>
         </td>
-        <td class="truncate muted" title="${escapeHtml(s.primaryModel)}">${escapeHtml(
+        <td><div class="cell-model truncate" title="${escapeHtml(s.primaryModel)}">${escapeHtml(
           s.displayModel || s.primaryModel,
-        )}</td>
-        <td class="num tabular">${escapeHtml(formatCompactTokens(s.totalTokens))}</td>
-        <td class="num tabular muted">${escapeHtml(formatPercent(s.cacheHitRate, 0))}</td>
-        <td class="num tabular" style="font-weight:600">${escapeHtml(
+        )}</div></td>
+        <td class="num mono">${escapeHtml(formatCompactTokens(s.totalTokens))}</td>
+        <td class="num mono muted">${escapeHtml(formatPercent(s.cacheHitRate, 0))}</td>
+        <td class="num mono cell-cost">${escapeHtml(
           formatMoney(s.estimatedCostUSD, currency, cnyRate),
         )}</td>
-        <td class="num tabular subtle">${escapeHtml(
-          formatRelativeTime(s.lastUpdatedAt, lang),
-        )}</td>
+        <td class="num cell-time">${escapeHtml(formatRelativeTime(s.lastUpdatedAt, lang))}</td>
       </tr>`;
     })
     .join('');
 
   return { tbodyHtml: rowsHtml, countText };
+}
+
+function renderSortHeaderButton(
+  col: SessionSortKey,
+  label: string,
+  state: UIState,
+): string {
+  const active = state.sessionSortBy === col;
+  const arrow = active
+    ? `<span class="sort-arrow">${state.sessionSortDir === 'desc' ? SORT_DESC_SVG : SORT_ASC_SVG}</span>`
+    : '';
+  return `<button type="button" class="sort-th-btn${active ? ' active' : ''}" data-action="sort-sessions" data-sort-by="${col}" aria-sort="${
+    active ? (state.sessionSortDir === 'desc' ? 'descending' : 'ascending') : 'none'
+  }">${escapeHtml(label)}${arrow}</button>`;
 }
 
 function renderWideSessionsSection(
@@ -1284,72 +1679,77 @@ function renderWideSessionsSection(
   const lang = payload.preferences.language;
   const zh = lang === 'zh';
   const collapsed = isSectionCollapsed(state, 'sessions');
-  const currency = payload.preferences.currency;
-  const cnyRate = payload.preferences.cnyRate;
   const { tbodyHtml, countText } = renderSessionsTableBody(
     payload,
     state.sessionQuery,
+    {
+      onlyRunning: state.onlyRunningSessions,
+      sortBy: state.sessionSortBy,
+      sortDir: state.sessionSortDir,
+      selectedSessionId: state.selectedSessionId,
+      copiedSessionId: state.copiedSessionId,
+    },
   );
-  const topSession = orderedSessions(payload)[0] ?? null;
-  const metaHtml =
-    collapsed && topSession
-      ? `<span class="collapsed-summary tabular">
-          <strong style="color:var(--color-text-primary)">${escapeHtml(
-            formatMoney(topSession.estimatedCostUSD, currency, cnyRate),
-          )}</strong>
-          <span class="subtle">· ${escapeHtml(countText)}</span>
-        </span>`
-      : `<span class="section-meta tabular" data-sessions-count>${escapeHtml(countText)}</span>`;
 
-  return `<section class="section${collapsed ? ' is-collapsed' : ''}" data-section="sessions-table">
-    <div class="section-head">
-      <button type="button" class="section-toggle section-toggle-full" data-action="toggle-section" data-section-id="sessions" aria-expanded="${!collapsed}">
-        <span class="section-title">
-          <span>${escapeHtml(zh ? '单会话估算明细' : 'Session Usage Breakdown')}</span>
+  return `<div class="table-zone${collapsed ? ' is-collapsed' : ''}" data-section="sessions-table">
+    <div class="table-bar">
+      <div class="table-bar-left">
+        <button type="button" class="section-toggle" data-action="toggle-section" data-section-id="sessions" aria-expanded="${!collapsed}">
+          <span class="table-title">${escapeHtml(zh ? '会话明细' : 'Sessions')}</span>
           ${renderChevron(collapsed)}
-        </span>
-        ${metaHtml}
-      </button>
+        </button>
+        <span class="table-count mono" data-sessions-count>${escapeHtml(countText)}</span>
+      </div>
+      ${
+        collapsed
+          ? ''
+          : `<div class="table-bar-right">
+        <div class="search-wrap">
+          ${SEARCH_SVG}
+          <input
+            type="search"
+            class="search-input"
+            data-session-search
+            value="${escapeHtml(state.sessionQuery)}"
+            placeholder="${escapeHtml(zh ? '搜索标题、模型或粘贴会话 ID…' : 'Search title, model, or paste session ID…')}"
+            aria-label="${escapeHtml(zh ? '搜索或粘贴会话 ID' : 'Search or paste session ID')}"
+          />
+        </div>
+        <button type="button" class="running-toggle${state.onlyRunningSessions ? ' active' : ''}" data-action="toggle-only-running" aria-pressed="${state.onlyRunningSessions}">
+          <span class="tiny-dot"></span>
+          <span>${escapeHtml(zh ? '仅看运行中' : 'Running only')}</span>
+        </button>
+      </div>`
+      }
     </div>
     ${
       collapsed
         ? ''
-        : `<div class="search-row">
-      <div class="search-wrap">
-        ${SEARCH_SVG}
-        <input
-          type="search"
-          class="search-input"
-          data-session-search
-          value="${escapeHtml(state.sessionQuery)}"
-          placeholder="${escapeHtml(zh ? '按标题、模型或会话 ID 筛选…' : 'Filter by title, model, or ID…')}"
-          aria-label="${escapeHtml(zh ? '筛选会话' : 'Filter sessions')}"
-        />
-      </div>
-    </div>
-    <table class="session-table">
-      <colgroup>
-        <col style="width:36%" />
-        <col style="width:20%" />
-        <col style="width:11%" />
-        <col style="width:10%" />
-        <col style="width:12%" />
-        <col style="width:11%" />
-      </colgroup>
-      <thead>
-        <tr>
-          <th>${escapeHtml(zh ? '会话' : 'Session')}</th>
-          <th>${escapeHtml(zh ? '主模型' : 'Model')}</th>
-          <th class="num">Tokens</th>
-          <th class="num">${escapeHtml(zh ? '缓存' : 'Cache')}</th>
-          <th class="num">${escapeHtml(zh ? '估算费用' : 'Est. Cost')}</th>
-          <th class="num">${escapeHtml(zh ? '更新' : 'Updated')}</th>
-        </tr>
-      </thead>
-      <tbody data-sessions-table-body>${tbodyHtml}</tbody>
-    </table>`
+        : `<div class="table-scroll scroll-y">
+      <table class="session-table">
+        <colgroup>
+          <col style="width:39%" />
+          <col style="width:23%" />
+          <col style="width:11%" />
+          <col style="width:8%" />
+          <col style="width:10%" />
+          <col style="width:9%" />
+        </colgroup>
+        <thead>
+          <tr>
+            <th>${escapeHtml(zh ? '会话' : 'Session')}</th>
+            <th>${escapeHtml(zh ? '主模型' : 'Model')}</th>
+            <th class="num">${renderSortHeaderButton('tokens', 'Tokens', state)}</th>
+            <th class="num">${renderSortHeaderButton('cache', zh ? '缓存' : 'Cache', state)}</th>
+            <th class="num">${renderSortHeaderButton('cost', zh ? '估算费用' : 'Est. Cost', state)}</th>
+            <th class="num">${renderSortHeaderButton('updated', zh ? '更新' : 'Updated', state)}</th>
+          </tr>
+        </thead>
+        <tbody data-sessions-table-body>${tbodyHtml}</tbody>
+      </table>
+    </div>`
     }
-  </section>`;
+  </div>`;
 }
 
 function renderTopBar(payload: DashboardPayload, state: UIState, isWide: boolean): string {
@@ -1381,7 +1781,7 @@ function renderTopBar(payload: DashboardPayload, state: UIState, isWide: boolean
 
   const emailHtml =
     isWide && quota.email
-      ? `<span class="subtle truncate" style="font-size:11px;max-width:180px" title="${escapeHtml(
+      ? `<span class="subtle truncate" style="font-size:11px;max-width:180px;margin-left:4px" title="${escapeHtml(
           quota.email,
         )}">${escapeHtml(quota.email)}</span>`
       : '';
@@ -1404,18 +1804,17 @@ function renderTopBar(payload: DashboardPayload, state: UIState, isWide: boolean
       <span class="sync-age tabular${quota.hasSnapshot && quota.isStale ? ' stale' : ''}">${escapeHtml(
         syncedAge,
       )}</span>
-      <button type="button" class="mini-btn${state.isRefreshing ? ' spinning' : ''}" data-action="refresh" ${
+      <button type="button" class="tool-btn mono" data-action="toggle-currency" ${
+        state.isSavingPref ? 'disabled' : ''
+      } title="${escapeHtml(zh ? '切换币种' : 'Switch currency')}">${currency === 'USD' ? '$' : '¥'}</button>
+      <button type="button" class="tool-btn" data-action="toggle-language" ${
+        state.isSavingPref ? 'disabled' : ''
+      } title="${escapeHtml(zh ? '切换语言' : 'Switch language')}">${lang === 'zh' ? 'EN' : '中'}</button>
+      <button type="button" class="tool-btn${state.isRefreshing ? ' spinning' : ''}" data-action="refresh" ${
         state.isRefreshing ? 'disabled' : ''
-      } title="${escapeHtml(zh ? '立即刷新' : 'Refresh')}">
-        ${REFRESH_SVG}
-        <span>${escapeHtml(zh ? '刷新' : 'Refresh')}</span>
-      </button>
-      <button type="button" class="mini-btn" data-action="toggle-language" ${
-        state.isSavingPref ? 'disabled' : ''
-      }>${lang === 'zh' ? 'EN' : '中'}</button>
-      <button type="button" class="mini-btn mono" data-action="toggle-currency" ${
-        state.isSavingPref ? 'disabled' : ''
-      }>${currency === 'USD' ? '$ → ¥' : '¥ → $'}</button>
+      } title="${escapeHtml(zh ? '立即刷新' : 'Refresh')}" aria-label="${escapeHtml(
+        zh ? '立即刷新' : 'Refresh',
+      )}">${REFRESH_SVG}</button>
     </div>
   </header>`;
 }
@@ -1423,19 +1822,41 @@ function renderTopBar(payload: DashboardPayload, state: UIState, isWide: boolean
 function renderFooter(payload: DashboardPayload, state: UIState): string {
   const lang = payload.preferences.language;
   const zh = lang === 'zh';
+  const prefs = payload.preferences;
   const billingDay = Math.max(
     0,
-    Math.min(28, Math.round(safeFinite(payload.preferences.billingDay, 0))),
+    Math.min(31, Math.round(safeFinite(prefs.billingDay, 0))),
   );
+  const hasMacBillingDay =
+    typeof prefs.macAppBillingDay === 'number' && Number.isFinite(prefs.macAppBillingDay);
+  const followsMac = hasMacBillingDay && prefs.billingDaySource === 'mac_app';
 
-  const options: string[] = [
-    `<option value="0"${billingDay === 0 ? ' selected' : ''}>${escapeHtml(
+  const options: string[] = [];
+  if (hasMacBillingDay) {
+    const macDay = Math.max(0, Math.min(31, Math.round(prefs.macAppBillingDay as number)));
+    const macDayLabel =
+      macDay > 0
+        ? zh
+          ? `每月 ${macDay} 日`
+          : `Day ${macDay}`
+        : zh
+          ? '自然月'
+          : 'Calendar month';
+    options.push(
+      `<option value="-1"${followsMac ? ' selected' : ''}>${escapeHtml(
+        zh ? `跟随客户端（${macDayLabel}）` : `Follow app (${macDayLabel})`,
+      )}</option>`,
+    );
+  }
+
+  options.push(
+    `<option value="0"${!followsMac && billingDay === 0 ? ' selected' : ''}>${escapeHtml(
       zh ? '自然月' : 'Calendar month',
     )}</option>`,
-  ];
-  for (let d = 1; d <= 28; d += 1) {
+  );
+  for (let d = 1; d <= 31; d += 1) {
     options.push(
-      `<option value="${d}"${billingDay === d ? ' selected' : ''}>${escapeHtml(
+      `<option value="${d}"${!followsMac && billingDay === d ? ' selected' : ''}>${escapeHtml(
         zh ? `每月 ${d} 日` : `Day ${d}`,
       )}</option>`,
     );
@@ -1449,11 +1870,7 @@ function renderFooter(payload: DashboardPayload, state: UIState): string {
         state.isSavingPref ? 'disabled' : ''
       }>${options.join('')}</select>
     </label>
-    <span>${escapeHtml(
-      zh
-        ? '估算等值 API 费用 · 纯本地只读'
-        : 'Estimated API-equivalent cost · Local read-only',
-    )}</span>
+    <span class="mono">v${escapeHtml(payload.pluginVersion)}</span>
   </footer>`;
 }
 
@@ -1499,7 +1916,7 @@ function renderInlineView(payload: DashboardPayload, state: UIState): string {
   const col3Title = zh ? '官方配额 / 审查倍率' : 'Quota / Audit Burn';
   let col3Value = zh ? '未配置快照' : 'No snapshot';
   let col3Class = 'inline-big muted';
-    if (quota.hasSnapshot && primaryBucket) {
+  if (quota.hasSnapshot && primaryBucket) {
     const pct = Math.max(
       0,
       Math.min(100, Math.round(safeFinite(primaryBucket.usedPercentageInt))),
@@ -1592,12 +2009,11 @@ function renderInlineView(payload: DashboardPayload, state: UIState): string {
         <span class="brand-title">${escapeHtml(zh ? 'Antigravity 用量' : 'Antigravity usage')}</span>
         ${renderPlanTag(quota.planTier)}
       </div>
-      <button type="button" class="mini-btn${state.isRefreshing ? ' spinning' : ''}" data-action="refresh" ${
+      <button type="button" class="tool-btn${state.isRefreshing ? ' spinning' : ''}" data-action="refresh" ${
         state.isRefreshing ? 'disabled' : ''
-      }>
-        ${REFRESH_SVG}
-        <span>${escapeHtml(zh ? '刷新' : 'Refresh')}</span>
-      </button>
+      } title="${escapeHtml(zh ? '立即刷新' : 'Refresh')}" aria-label="${escapeHtml(
+        zh ? '立即刷新' : 'Refresh',
+      )}">${REFRESH_SVG}</button>
     </div>
     ${
       state.errorMessage
@@ -1623,9 +2039,7 @@ function renderInlineView(payload: DashboardPayload, state: UIState): string {
     </div>
     ${middleStrip}
     <div class="inline-foot">
-      <span>${escapeHtml(
-        zh ? '估算等值 API 费用 · 纯本地只读' : 'Estimated API-equivalent cost · Local read-only',
-      )}</span>
+      <span class="mono">v${escapeHtml(payload.pluginVersion)}</span>
       <span class="tabular">${escapeHtml(
         formatRelativeTime(payload.generatedAt, lang),
       )}</span>
@@ -1647,32 +2061,36 @@ export function renderDashboard(
     : '';
 
   if (isWide) {
-    return `<div class="shell" data-view="dashboard-wide">
+    return `<div class="shell shell-wide" data-view="dashboard-wide">
       ${renderTopBar(payload, state, true)}
       ${errorHtml}
       <main class="wide-grid">
-        <div class="wide-col-left">
-          ${renderQuotaSection(payload, state)}
-          ${renderSafetyAuditSection(payload, state)}
-          ${renderStandaloneModelsSection(payload, state)}
-        </div>
-        <div class="wide-col-right">
-          ${renderSpendSection(payload, state, false)}
+        <aside class="wide-col-left">
+          <div class="rail-scroll scroll-y">
+            ${renderQuotaSection(payload, state)}
+            ${renderSafetyAuditSection(payload, state)}
+            ${renderSpendSection(payload, state, true)}
+          </div>
+          ${renderFooter(payload, state)}
+        </aside>
+        <section class="wide-col-right">
+          <div class="focus-zone" data-section="focus-session" data-focus-zone>
+            ${renderWideFocusSession(payload, state)}
+          </div>
           ${renderWideSessionsSection(payload, state)}
-        </div>
+        </section>
       </main>
-      ${renderFooter(payload, state)}
     </div>`;
   }
 
-  return `<div class="shell" data-view="dashboard-narrow">
+  return `<div class="shell shell-narrow" data-view="dashboard-narrow">
     ${renderTopBar(payload, state, false)}
     ${errorHtml}
-    <main>
+    <main class="aux-stream">
+      ${renderNarrowCurrentSessionSection(payload, state)}
       ${renderQuotaSection(payload, state)}
       ${renderSafetyAuditSection(payload, state)}
       ${renderSpendSection(payload, state, true)}
-      ${renderNarrowSessionsSection(payload, state)}
     </main>
     ${renderFooter(payload, state)}
   </div>`;

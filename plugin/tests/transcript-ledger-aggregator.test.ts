@@ -208,6 +208,8 @@ test('aggregateUsage computes 5h/today/week/month/all, 14-day trend, models, and
           isRunning: true,
           subagentCount: 2,
           lastModifiedMs: Date.parse('2026-11-30T14:00:00Z'),
+          nestingDepth: 0,
+          parentConversationId: '',
         },
       ],
     ]),
@@ -229,6 +231,76 @@ test('aggregateUsage computes 5h/today/week/month/all, 14-day trend, models, and
   assert.equal(agg.activeSession?.subagentCount, 2);
   assert.equal(agg.sessions[1].title, 'conv-old'); // fallback to shortId when not in DB
   assert.ok(agg.modelsByPeriod.week.length === 2);
+
+  // Per-category session costs sum accurately to estimatedCostUSD
+  const active = agg.activeSession!;
+  assert.ok(typeof active.uncachedInputCostUSD === 'number' && active.uncachedInputCostUSD > 0);
+  assert.ok(typeof active.outputCostUSD === 'number' && active.outputCostUSD > 0);
+  assert.ok(typeof active.cacheReadCostUSD === 'number' && active.cacheReadCostUSD > 0);
+  const sum = active.uncachedInputCostUSD + active.outputCostUSD + active.cacheReadCostUSD;
+  assert.ok(Math.abs(sum - active.estimatedCostUSD) < 1e-9);
+});
+
+test('aggregateUsage prefers top-level (nestingDepth=0) session over newer background subagent and strips conversation:// focus URI', () => {
+  const now = new Date('2026-11-30T15:00:00Z');
+  const records = [
+    {
+      timestampMs: Date.parse('2026-11-30T14:55:00Z'),
+      model: 'gemini-4-neon-high',
+      inputTokens: 10_000,
+      cacheReadTokens: 40_000,
+      outputTokens: 2_000,
+      conversationId: 'subagent-9999-aaaa',
+    },
+    {
+      timestampMs: Date.parse('2026-11-30T14:50:00Z'),
+      model: 'gemini-4-neon-high',
+      inputTokens: 50_000,
+      cacheReadTokens: 200_000,
+      outputTokens: 8_000,
+      conversationId: 'top-level-1111-bbbb',
+    },
+  ];
+  const conversationsById = new Map([
+    [
+      'subagent-9999-aaaa',
+      {
+        conversationId: 'subagent-9999-aaaa',
+        title: 'subagent',
+        isRunning: false,
+        subagentCount: 0,
+        lastModifiedMs: Date.parse('2026-11-30T14:55:00Z'),
+        nestingDepth: 1,
+        parentConversationId: 'top-level-1111-bbbb',
+      },
+    ],
+    [
+      'top-level-1111-bbbb',
+      {
+        conversationId: 'top-level-1111-bbbb',
+        title: 'Main User Session',
+        isRunning: true,
+        subagentCount: 1,
+        lastModifiedMs: Date.parse('2026-11-30T14:50:00Z'),
+        nestingDepth: 0,
+        parentConversationId: '',
+      },
+    ],
+  ]);
+
+  const agg = aggregateUsage({ records, now, billingDay: 0, conversationsById });
+  assert.equal(agg.activeSession?.conversationId, 'top-level-1111-bbbb');
+  assert.equal(agg.activeSession?.title, 'Main User Session');
+
+  // Explicit conversation:// URI focus resolves accurately even to subagent
+  const focused = aggregateUsage({
+    records,
+    now,
+    billingDay: 0,
+    conversationsById,
+    focusConversationId: 'conversation://subagent-9999-aaaa',
+  });
+  assert.equal(focused.activeSession?.conversationId, 'subagent-9999-aaaa');
 });
 
 test('ensurePrivateDir and savePrivateFileAtomic reject dangling symlinks in target and parent chain', () => {

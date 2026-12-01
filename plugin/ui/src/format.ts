@@ -273,3 +273,19 @@ export function normalizeStage1Reason(
   }
   return { reason: '', count: null };
 }
+
+/**
+ * Normalizes a user-typed or pasted session reference by stripping whitespace and
+ * `conversation://` URI wrappers (including markdown link syntax like `[chat](conversation://<uuid>)`).
+ */
+export function extractSessionNeedle(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return '';
+  }
+  const uriMatch = /conversation:\/\/([^\s)\]"'<>#?/]+)/i.exec(trimmed);
+  if (uriMatch && uriMatch[1]) {
+    return uriMatch[1].trim();
+  }
+  return trimmed.replace(/^conversation:\/\//i, '').trim();
+}

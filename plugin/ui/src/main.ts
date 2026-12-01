@@ -7,10 +7,15 @@ import type { McpUiHostContext } from '@modelcontextprotocol/ext-apps';
 import {
   WIDE_BREAKPOINT_PX,
   createInitialUIState,
+  filterSessions,
+  findUniqueSessionByIdNeedle,
+  orderedSessions,
+  renderAuxPickerList,
   renderDashboard,
   renderErrorState,
   renderLoading,
   renderSessionsTableBody,
+  renderWideFocusSession,
 } from './render';
 import type {
   AuditWindowKey,
@@ -19,10 +24,14 @@ import type {
   DashboardPayload,
   Language,
   PeriodKey,
+  SessionSortKey,
   UIState,
 } from './types';
 
 const FALLBACK_FETCH_DELAY_MS = 600;
+const AUTO_REFRESH_INTERVAL_MS = 30_000;
+const VISIBILITY_REFRESH_MIN_AGE_MS = 15_000;
+
 const COLLAPSIBLE_IDS = new Set<CollapsibleSectionId>([
   'quota',
   'safety-audit',
@@ -31,8 +40,19 @@ const COLLAPSIBLE_IDS = new Set<CollapsibleSectionId>([
   'sessions',
 ]);
 
+const SESSION_SORT_KEYS = new Set<SessionSortKey>([
+  'updated',
+  'cost',
+  'tokens',
+  'cache',
+]);
+
 function isCollapsibleSectionId(v: unknown): v is CollapsibleSectionId {
   return typeof v === 'string' && COLLAPSIBLE_IDS.has(v as CollapsibleSectionId);
+}
+
+function isSessionSortKey(v: unknown): v is SessionSortKey {
+  return typeof v === 'string' && SESSION_SORT_KEYS.has(v as SessionSortKey);
 }
 
 function isDashboardPayload(value: unknown): value is DashboardPayload {
@@ -144,10 +164,13 @@ function mount(): void {
   let fallbackLang: Language = inferLanguageFromLocale(navigator.language);
   let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  let copySessionTimer: ReturnType<typeof setTimeout> | null = null;
   let resizeRaf: number | null = null;
   let connected = false;
   let hasServerTools = true;
   let inFlightToolCalls = 0;
+  let isSilentRefreshing = false;
+  let lastRefreshAtMs = 0;
 
   const state: UIState = createInitialUIState(window.innerWidth || 400);
 
@@ -163,19 +186,59 @@ function mount(): void {
   }
 
   function render(): void {
+    // Preserve scroll positions and active search input focus across re-renders (e.g. 30s auto-refresh)
+    const railScrollTop = root.querySelector<HTMLElement>('.rail-scroll')?.scrollTop ?? 0;
+    const tableScrollTop = root.querySelector<HTMLElement>('.table-scroll')?.scrollTop ?? 0;
+    const activeEl = document.activeElement as HTMLInputElement | null;
+    let activeSearchSelector: string | null = null;
+    let selStart: number | null = null;
+    let selEnd: number | null = null;
+    if (activeEl && activeEl.tagName === 'INPUT') {
+      if (activeEl.hasAttribute('data-session-search')) {
+        activeSearchSelector = '[data-session-search]';
+      } else if (activeEl.hasAttribute('data-narrow-session-search')) {
+        activeSearchSelector = '[data-narrow-session-search]';
+      }
+      if (activeSearchSelector) {
+        selStart = activeEl.selectionStart;
+        selEnd = activeEl.selectionEnd;
+      }
+    }
+
     if (payload) {
       root.innerHTML = renderDashboard(payload, state);
-      return;
-    }
-    if (state.errorMessage) {
+    } else if (state.errorMessage) {
       root.innerHTML = renderErrorState(state.errorMessage, currentLanguage());
-      return;
+    } else {
+      root.innerHTML = renderLoading(currentLanguage());
     }
-    root.innerHTML = renderLoading(currentLanguage());
+
+    const nextRail = root.querySelector<HTMLElement>('.rail-scroll');
+    if (nextRail && railScrollTop > 0) {
+      nextRail.scrollTop = railScrollTop;
+    }
+    const nextTable = root.querySelector<HTMLElement>('.table-scroll');
+    if (nextTable && tableScrollTop > 0) {
+      nextTable.scrollTop = tableScrollTop;
+    }
+    if (activeSearchSelector) {
+      const nextInput = root.querySelector<HTMLInputElement>(activeSearchSelector);
+      if (nextInput) {
+        nextInput.focus();
+        if (selStart !== null && selEnd !== null) {
+          try {
+            nextInput.setSelectionRange(selStart, selEnd);
+          } catch {
+            // ignore on non-selectable input types
+          }
+        }
+      }
+    }
   }
 
   function applyPayload(next: DashboardPayload, preserveLocalTabs: boolean): void {
     clearFallbackTimer();
+    lastRefreshAtMs = Date.now();
     payload =
       preserveLocalTabs && payload
         ? { ...next, viewMode: payload.viewMode }
@@ -284,6 +347,42 @@ function mount(): void {
     } finally {
       state.isRefreshing = false;
       render();
+    }
+  }
+
+  async function silentRefresh(): Promise<void> {
+    if (
+      !connected ||
+      !hasServerTools ||
+      payload?.viewMode !== 'dashboard' ||
+      document.hidden ||
+      state.isRefreshing ||
+      state.isSavingPref ||
+      isSilentRefreshing ||
+      inFlightToolCalls > 0
+    ) {
+      return;
+    }
+    isSilentRefreshing = true;
+    inFlightToolCalls += 1;
+    try {
+      const result = await app.callServerTool({
+        name: 'app_refresh_data',
+        arguments: {
+          period: state.period,
+          auditWindow: state.auditWindow,
+          forceRescan: false,
+          viewMode: 'dashboard',
+        },
+      });
+      if (!result.isError && isDashboardPayload(result.structuredContent)) {
+        applyPayload(result.structuredContent, true);
+      }
+    } catch {
+      // Ignore transient background refresh errors without disrupting the UI
+    } finally {
+      inFlightToolCalls = Math.max(0, inFlightToolCalls - 1);
+      isSilentRefreshing = false;
     }
   }
 
@@ -407,8 +506,83 @@ function mount(): void {
         }
         break;
       }
-      case 'toggle-sessions': {
-        state.sessionsExpanded = !state.sessionsExpanded;
+      case 'toggle-sessions':
+      case 'toggle-aux-picker': {
+        const nextOpen = !(state.auxPickerOpen || state.sessionsExpanded);
+        state.auxPickerOpen = nextOpen;
+        state.sessionsExpanded = nextOpen;
+        if (!nextOpen) {
+          state.narrowSessionQuery = '';
+        }
+        render();
+        if (nextOpen) {
+          const input = root.querySelector<HTMLInputElement>('[data-narrow-session-search]');
+          if (input) {
+            input.focus();
+          }
+        }
+        break;
+      }
+      case 'select-session': {
+        const sessionId = actionEl.dataset.sessionId;
+        if (sessionId) {
+          state.selectedSessionId = sessionId;
+          state.auxPickerOpen = false;
+          state.sessionsExpanded = false;
+          state.narrowSessionQuery = '';
+          render();
+        }
+        break;
+      }
+      case 'follow-latest': {
+        state.selectedSessionId = null;
+        state.auxPickerOpen = false;
+        state.sessionsExpanded = false;
+        state.narrowSessionQuery = '';
+        render();
+        break;
+      }
+      case 'copy-session-id': {
+        event.stopPropagation();
+        const sessionId = actionEl.dataset.sessionId ?? '';
+        if (sessionId) {
+          void copyText(sessionId).then((ok) => {
+            if (!ok) {
+              return;
+            }
+            state.copiedSessionId = sessionId;
+            render();
+            if (copySessionTimer !== null) {
+              clearTimeout(copySessionTimer);
+            }
+            copySessionTimer = setTimeout(() => {
+              state.copiedSessionId = null;
+              render();
+            }, 1800);
+          });
+        }
+        break;
+      }
+      case 'toggle-only-running': {
+        state.onlyRunningSessions = !state.onlyRunningSessions;
+        render();
+        break;
+      }
+      case 'sort-sessions': {
+        const col = actionEl.dataset.sortBy;
+        if (isSessionSortKey(col)) {
+          if (state.sessionSortBy === col) {
+            state.sessionSortDir = state.sessionSortDir === 'desc' ? 'asc' : 'desc';
+          } else {
+            state.sessionSortBy = col;
+            state.sessionSortDir = 'desc';
+          }
+          render();
+        }
+        break;
+      }
+      case 'toggle-all-models': {
+        state.showAllModels = !state.showAllModels;
         render();
         break;
       }
@@ -478,7 +652,7 @@ function mount(): void {
     const target = event.target as HTMLSelectElement | null;
     if (target?.dataset.action === 'set-billing-day') {
       const parsed = Number.parseInt(target.value, 10);
-      if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 28) {
+      if (Number.isInteger(parsed) && parsed >= -1 && parsed <= 31) {
         void savePreferences({ billingDay: parsed });
       }
     }
@@ -486,24 +660,72 @@ function mount(): void {
 
   root.addEventListener('input', (event) => {
     const target = event.target as HTMLInputElement | null;
-    if (!target || !target.hasAttribute('data-session-search')) {
+    if (!target || !payload) {
       return;
     }
-    state.sessionQuery = target.value;
-    if (!payload) {
+    if (target.hasAttribute('data-session-search')) {
+      state.sessionQuery = target.value;
+      const matched = findUniqueSessionByIdNeedle(
+        orderedSessions(payload),
+        target.value,
+      );
+      if (matched && state.selectedSessionId !== matched.conversationId) {
+        state.selectedSessionId = matched.conversationId;
+        const focusEl = root.querySelector<HTMLElement>('[data-focus-zone]');
+        if (focusEl) {
+          focusEl.innerHTML = renderWideFocusSession(payload, state);
+        }
+      }
+      const { tbodyHtml, countText } = renderSessionsTableBody(
+        payload,
+        state.sessionQuery,
+        {
+          onlyRunning: state.onlyRunningSessions,
+          sortBy: state.sessionSortBy,
+          sortDir: state.sessionSortDir,
+          selectedSessionId: state.selectedSessionId,
+          copiedSessionId: state.copiedSessionId,
+        },
+      );
+      const tbody = root.querySelector<HTMLElement>('[data-sessions-table-body]');
+      if (tbody) {
+        tbody.innerHTML = tbodyHtml;
+      }
+      const countEl = root.querySelector<HTMLElement>('[data-sessions-count]');
+      if (countEl) {
+        countEl.textContent = countText;
+      }
       return;
     }
-    const { tbodyHtml, countText } = renderSessionsTableBody(
-      payload,
-      state.sessionQuery,
-    );
-    const tbody = root.querySelector<HTMLElement>('[data-sessions-table-body]');
-    if (tbody) {
-      tbody.innerHTML = tbodyHtml;
+
+    if (target.hasAttribute('data-narrow-session-search')) {
+      state.narrowSessionQuery = target.value;
+      const listEl = root.querySelector<HTMLElement>('[data-aux-picker-list]');
+      if (listEl) {
+        listEl.innerHTML = renderAuxPickerList(payload, state);
+      }
     }
-    const countEl = root.querySelector<HTMLElement>('[data-sessions-count]');
-    if (countEl) {
-      countEl.textContent = countText;
+  });
+
+  root.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' || !payload) {
+      return;
+    }
+    const target = event.target as HTMLInputElement | null;
+    if (!target || !target.hasAttribute('data-narrow-session-search')) {
+      return;
+    }
+    event.preventDefault();
+    const all = orderedSessions(payload);
+    const exactMatch = findUniqueSessionByIdNeedle(all, target.value);
+    const filtered = exactMatch ? [exactMatch] : filterSessions(payload, target.value, false);
+    const chosen = exactMatch ?? (filtered.length === 1 ? filtered[0] : null);
+    if (chosen) {
+      state.selectedSessionId = chosen.conversationId;
+      state.auxPickerOpen = false;
+      state.sessionsExpanded = false;
+      state.narrowSessionQuery = '';
+      render();
     }
   });
 
@@ -521,6 +743,23 @@ function mount(): void {
         render();
       }
     });
+  });
+
+  // Visible 30-second silent auto-refresh & foreground resume refresh
+  setInterval(() => {
+    void silentRefresh();
+  }, AUTO_REFRESH_INTERVAL_MS);
+
+  document.addEventListener('visibilitychange', () => {
+    if (
+      !document.hidden &&
+      connected &&
+      hasServerTools &&
+      payload?.viewMode === 'dashboard' &&
+      Date.now() - lastRefreshAtMs >= VISIBILITY_REFRESH_MIN_AGE_MS
+    ) {
+      void silentRefresh();
+    }
   });
 
   // Initial lightweight loading render before connect completes

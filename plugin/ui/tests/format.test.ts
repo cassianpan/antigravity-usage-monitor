@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   clamp01,
   escapeHtml,
+  extractSessionNeedle,
   formatCompactTokens,
   formatCountdown,
   formatDuration,
@@ -18,10 +19,13 @@ import {
 import {
   createInitialUIState,
   filterSessions,
+  findUniqueSessionByIdNeedle,
+  orderedSessions,
   renderDashboard,
   renderErrorState,
   renderLoading,
   renderSessionsTableBody,
+  sortSessions,
 } from '../src/render';
 import type { DashboardPayload, PeriodSummaryPayload } from '../src/types';
 
@@ -152,12 +156,15 @@ function makePayload(overrides: Partial<DashboardPayload> = {}): DashboardPayloa
       { dayKey: '2026-12-01', costUSD: 4.5, totalTokens: 980_000, requestCount: 42 },
     ],
     activeSession: {
-      conversationId: 'conv-active-1',
-      shortId: 'conv-act',
+      conversationId: '370705ab-91c2-4f08-9e12-77b10c92a401',
+      shortId: '370705ab',
       title: 'Refactor MCP App UI',
       primaryModel: 'gemini-3-pro',
       displayModel: 'Gemini 3 Pro',
       estimatedCostUSD: 1.25,
+      uncachedInputCostUSD: 0.3,
+      outputCostUSD: 0.55,
+      cacheReadCostUSD: 0.4,
       cacheSavingsUSD: 0.48,
       uncachedInputTokens: 120_000,
       cacheReadTokens: 200_000,
@@ -171,12 +178,15 @@ function makePayload(overrides: Partial<DashboardPayload> = {}): DashboardPayloa
     },
     sessions: [
       {
-        conversationId: 'conv-active-1',
-        shortId: 'conv-act',
+        conversationId: '370705ab-91c2-4f08-9e12-77b10c92a401',
+        shortId: '370705ab',
         title: 'Refactor MCP App UI',
         primaryModel: 'gemini-3-pro',
         displayModel: 'Gemini 3 Pro',
         estimatedCostUSD: 1.25,
+        uncachedInputCostUSD: 0.3,
+        outputCostUSD: 0.55,
+        cacheReadCostUSD: 0.4,
         cacheSavingsUSD: 0.48,
         uncachedInputTokens: 120_000,
         cacheReadTokens: 200_000,
@@ -189,12 +199,15 @@ function makePayload(overrides: Partial<DashboardPayload> = {}): DashboardPayloa
         subagentCount: 2,
       },
       {
-        conversationId: 'conv-older-2',
-        shortId: 'conv-old',
+        conversationId: '2875c74e-1433-45ac-b26f-71a2a8ead014',
+        shortId: '2875c74e',
         title: 'Fix SQLite read-only path',
         primaryModel: 'claude-sonnet-4-5',
         displayModel: 'Claude Sonnet 4.5',
         estimatedCostUSD: 0.85,
+        uncachedInputCostUSD: 0.25,
+        outputCostUSD: 0.35,
+        cacheReadCostUSD: 0.25,
         cacheSavingsUSD: 0.2,
         uncachedInputTokens: 80_000,
         cacheReadTokens: 90_000,
@@ -452,35 +465,65 @@ test('renders all three responsive states cleanly (inline, narrow side pane, wid
   assert.match(inlineSessionHtml, /Refactor MCP App UI/);
   assert.match(inlineSessionHtml, /Fix SQLite read-only path/);
 
-  // 3. Narrow side pane (< 680px)
+  // 3. Narrow side pane (< 680px): Current session pinned FIRST above quota/audit/spend
   const narrowState = { ...createInitialUIState(420), isLoading: false };
   const narrowHtml = renderDashboard(payload, narrowState);
   assert.match(narrowHtml, /data-view="dashboard-narrow"/);
+  assert.match(narrowHtml, /data-section="sessions"/);
   assert.match(narrowHtml, /data-section="quota"/);
   assert.match(narrowHtml, /data-section="safety-audit"/);
   assert.match(narrowHtml, /429×3/);
   assert.match(narrowHtml, /data-section="spend"/);
-  assert.match(narrowHtml, /data-section="sessions"/);
-  assert.match(narrowHtml, /展开最近 2 条会话明细/);
+  assert.match(narrowHtml, /data-section="models"/);
   assert.match(narrowHtml, /2 运行中/);
+  assert.ok(
+    narrowHtml.indexOf('data-section="sessions"') < narrowHtml.indexOf('data-section="quota"'),
+    'Narrow sidebar must pin Current Session above Quota',
+  );
+  // Per-category session costs & copyable session ID button
+  assert.match(narrowHtml, /\$0\.30/);
+  assert.match(narrowHtml, /\$0\.55/);
+  assert.match(narrowHtml, /\$0\.40/);
+  assert.match(narrowHtml, /data-action="copy-session-id"/);
+  // Pure 3-column model breakdown without blue progress bars and with 1-decimal share
+  assert.match(narrowHtml, /69\.0%/);
+  assert.doesNotMatch(narrowHtml, /model-bar-fill/);
+  // Safety audit single-line muted reasons (no chip pills)
+  assert.match(narrowHtml, /class="audit-reasons-line"/);
+  assert.match(narrowHtml, /高频触发：shell_pipe \(11\) · network_fetch \(4\)/);
+  assert.doesNotMatch(narrowHtml, /class="reason-list"/);
+  // Footer drops "纯本地只读" and shows version
+  assert.doesNotMatch(narrowHtml, /纯本地只读/);
+  assert.doesNotMatch(narrowHtml, /Local read-only/i);
+  assert.match(narrowHtml, /v0\.2\.0/);
   assert.doesNotMatch(narrowHtml, /Fix SQLite read-only path/);
 
-  // Expanded narrow sessions reveals second session
+  // Opening narrow inline session switcher reveals picker search & second session
   const narrowExpandedHtml = renderDashboard(payload, {
     ...narrowState,
-    sessionsExpanded: true,
+    auxPickerOpen: true,
   });
+  assert.match(narrowExpandedHtml, /data-narrow-session-search/);
   assert.match(narrowExpandedHtml, /Fix SQLite read-only path/);
 
-  // 4. Wide full screen (>= 680px)
+  // 4. Wide full screen (>= 680px): 356px left rail + right focus session & sortable table
   const wideState = { ...createInitialUIState(1080), isLoading: false };
   const wideHtml = renderDashboard(payload, wideState);
   assert.match(wideHtml, /data-view="dashboard-wide"/);
   assert.match(wideHtml, /wide-grid/);
+  assert.match(wideHtml, /wide-col-left/);
+  assert.match(wideHtml, /wide-col-right/);
+  assert.match(wideHtml, /data-section="focus-session"/);
+  assert.match(wideHtml, /stacked-thin/);
   assert.match(wideHtml, /data-section="models"/);
   assert.match(wideHtml, /data-section="sessions-table"/);
   assert.match(wideHtml, /data-session-search/);
+  assert.match(wideHtml, /data-action="toggle-only-running"/);
+  assert.match(wideHtml, /data-action="sort-sessions" data-sort-by="cost"/);
   assert.match(wideHtml, /dev@example\.com/);
+  assert.doesNotMatch(wideHtml, /纯本地只读/);
+  assert.doesNotMatch(inlineSummaryHtml, /纯本地只读/);
+  assert.doesNotMatch(inlineSummaryHtml, /Local read-only/i);
 
   // Live session filtering
   assert.equal(filterSessions(payload, 'sqlite').length, 1);
@@ -653,7 +696,7 @@ test('collapsible sections hide body and render compact inline summaries when co
   assert.doesNotMatch(narrowCollapsed, /class="quota-list"/);
   assert.doesNotMatch(narrowCollapsed, /class="audit-hero"/);
   assert.doesNotMatch(narrowCollapsed, /class="spend-hero-row"/);
-  assert.doesNotMatch(narrowCollapsed, /class="session-item"/);
+  assert.doesNotMatch(narrowCollapsed, /class="aux-sess-trigger"/);
   // Safety audit window switcher stays visible even when collapsed
   assert.match(narrowCollapsed, /data-action="set-audit-window"/);
   assert.match(narrowCollapsed, /429×3/);
@@ -723,4 +766,96 @@ test('aligns macOS app palette levels, PlanTagView capsules, +30deg brand mark, 
   assert.match(html, /class="token-dot output"/);
   assert.match(html, /class="token-dot cache"/);
   assert.match(html, /class="cache-bar-fill"/);
+});
+
+test('supports bidirectional session ID copy/paste, table sorting, only-running filter, and macOS billing day inheritance', () => {
+  const payload = makePayload({
+    preferences: {
+      language: 'zh',
+      currency: 'USD',
+      billingDay: 23,
+      cnyRate: 7.2,
+      billingDaySource: 'mac_app',
+      macAppBillingDay: 23,
+    },
+  });
+
+  // 1. extractSessionNeedle strips conversation:// URI, markdown link, and whitespace
+  assert.equal(
+    extractSessionNeedle('  conversation://370705ab-91c2-4f08-9e12-77b10c92a401  '),
+    '370705ab-91c2-4f08-9e12-77b10c92a401',
+  );
+  assert.equal(
+    extractSessionNeedle('[Ref](conversation://2875c74e-1433-45ac-b26f-71a2a8ead014)'),
+    '2875c74e-1433-45ac-b26f-71a2a8ead014',
+  );
+  assert.equal(extractSessionNeedle('  2875c74e  '), '2875c74e');
+  assert.equal(extractSessionNeedle('   '), '');
+
+  // 2. findUniqueSessionByIdNeedle matches UUID, 8-char prefix, and conversation:// URI, ignores < 8 chars
+  const all = orderedSessions(payload);
+  assert.equal(findUniqueSessionByIdNeedle(all, '2875c74')?.conversationId ?? null, null);
+  assert.equal(
+    findUniqueSessionByIdNeedle(all, '2875c74e')?.conversationId,
+    '2875c74e-1433-45ac-b26f-71a2a8ead014',
+  );
+  assert.equal(
+    findUniqueSessionByIdNeedle(all, 'conversation://2875c74e-1433-45ac-b26f-71a2a8ead014')?.conversationId,
+    '2875c74e-1433-45ac-b26f-71a2a8ead014',
+  );
+
+  // 3. Selecting non-default session locks focus session, highlights selected row, and shows "跟随最新"
+  const lockedWideHtml = renderDashboard(payload, {
+    ...createInitialUIState(1080),
+    isLoading: false,
+    selectedSessionId: '2875c74e-1433-45ac-b26f-71a2a8ead014',
+    copiedSessionId: '2875c74e-1433-45ac-b26f-71a2a8ead014',
+  });
+  assert.match(lockedWideHtml, /<h2 class="focus-title truncate"[^>]*>Fix SQLite read-only path<\/h2>/);
+  assert.match(lockedWideHtml, /data-action="follow-latest">跟随最新<\/button>/);
+  assert.match(lockedWideHtml, /✓ 已复制/);
+  assert.match(
+    lockedWideHtml,
+    /class="selected" data-action="select-session" data-session-id="2875c74e-1433-45ac-b26f-71a2a8ead014"/,
+  );
+
+  // Narrow manual lock also shows "跟随最新"
+  const lockedNarrowHtml = renderDashboard(payload, {
+    ...createInitialUIState(400),
+    isLoading: false,
+    selectedSessionId: '2875c74e-1433-45ac-b26f-71a2a8ead014',
+  });
+  assert.match(lockedNarrowHtml, /data-action="follow-latest">跟随最新<\/button>/);
+  assert.match(lockedNarrowHtml, /Fix SQLite read-only path/);
+
+  // 4. Table sorting (asc/desc) and onlyRunning filter
+  const ascByCost = sortSessions(all, 'cost', 'asc');
+  assert.equal(ascByCost[0]?.shortId, '2875c74e');
+  const descByTokens = sortSessions(all, 'tokens', 'desc');
+  assert.equal(descByTokens[0]?.shortId, '370705ab');
+  const ascByCache = sortSessions(all, 'cache', 'asc');
+  assert.equal(ascByCache[0]?.shortId, '2875c74e');
+
+  const runningOnly = renderSessionsTableBody(payload, '', { onlyRunning: true });
+  assert.equal(runningOnly.countText, '1 / 2');
+  assert.match(runningOnly.tbodyHtml, /Refactor MCP App UI/);
+  assert.doesNotMatch(runningOnly.tbodyHtml, /Fix SQLite read-only path/);
+
+  // 5. Billing day dropdown shows macOS app follow option selected when billingDaySource === 'mac_app'
+  assert.match(lockedWideHtml, /<option value="-1" selected>跟随客户端（每月 23 日）<\/option>/);
+  const pluginOverrideHtml = renderDashboard(
+    makePayload({
+      preferences: {
+        language: 'zh',
+        currency: 'USD',
+        billingDay: 10,
+        cnyRate: 7.2,
+        billingDaySource: 'plugin',
+        macAppBillingDay: 0,
+      },
+    }),
+    { ...createInitialUIState(420), isLoading: false },
+  );
+  assert.match(pluginOverrideHtml, /<option value="-1">跟随客户端（自然月）<\/option>/);
+  assert.match(pluginOverrideHtml, /<option value="10" selected>每月 10 日<\/option>/);
 });

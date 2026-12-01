@@ -108,6 +108,9 @@ export interface SessionUsageItem {
   primaryModel: string;
   displayModel: string;
   estimatedCostUSD: number;
+  uncachedInputCostUSD?: number;
+  outputCostUSD?: number;
+  cacheReadCostUSD?: number;
   cacheSavingsUSD: number;
   uncachedInputTokens: number;
   cacheReadTokens: number;

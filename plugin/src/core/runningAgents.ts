@@ -7,6 +7,8 @@ export interface ConversationMeta {
   isRunning: boolean;
   subagentCount: number;
   lastModifiedMs: number | null;
+  nestingDepth: number;
+  parentConversationId: string;
 }
 
 export interface AgentInspectionResult {
@@ -166,6 +168,8 @@ function queryDatabase(
         isRunning,
         subagentCount: subagentCountByTopId.get(r.id) ?? 0,
         lastModifiedMs: r.lastModifiedMs,
+        nestingDepth: r.nestingDepth,
+        parentConversationId: r.parentId,
       });
     }
 

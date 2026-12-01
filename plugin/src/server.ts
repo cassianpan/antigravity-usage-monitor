@@ -21,8 +21,11 @@ import {
 } from './core/engine.ts';
 import type { PathResolverOptions } from './core/paths.ts';
 
-export const DASHBOARD_RESOURCE_URI = 'ui://antigravity-usage-monitor/dashboard-v2.html';
-const LEGACY_DASHBOARD_RESOURCE_URI = 'ui://antigravity-usage-monitor/dashboard.html';
+export const DASHBOARD_RESOURCE_URI = 'ui://antigravity-usage-monitor/dashboard-v3.html';
+const LEGACY_DASHBOARD_RESOURCE_URIS = new Set([
+  'ui://antigravity-usage-monitor/dashboard-v2.html',
+  'ui://antigravity-usage-monitor/dashboard.html',
+]);
 export const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
 
 const PeriodEnum = z.enum(['5h', 'today', 'week', 'month', 'all']);
@@ -338,7 +341,7 @@ export function createUsageMonitorServer(options?: {
 
   server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
     const reqUri = request.params.uri;
-    if (reqUri !== DASHBOARD_RESOURCE_URI && reqUri !== LEGACY_DASHBOARD_RESOURCE_URI) {
+    if (reqUri !== DASHBOARD_RESOURCE_URI && !LEGACY_DASHBOARD_RESOURCE_URIS.has(reqUri)) {
       throw new Error(`Unknown resource URI: ${reqUri}`);
     }
     const html = loadAppHtml(serverDir, env);

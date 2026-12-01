@@ -7,7 +7,7 @@ import type {
   TranscriptRecord,
 } from '../shared/types.ts';
 import { formatDayKey, formatMonthDay, formatPeriodDateTime } from './formatting.ts';
-import { cacheSavingsUSD, costUSD, displayName, priceFor } from './pricing.ts';
+import { cacheSavingsUSD, costUSD, displayName, effectiveRates, priceFor } from './pricing.ts';
 import type { ConversationMeta } from './runningAgents.ts';
 
 export interface AggregationInput {
@@ -266,6 +266,9 @@ function buildSessions(
     cacheRead: number;
     output: number;
     costUSD: number;
+    uncachedInputCostUSD: number;
+    outputCostUSD: number;
+    cacheReadCostUSD: number;
     savingsUSD: number;
     turnCount: number;
     lastUpdatedMs: number;
@@ -282,6 +285,9 @@ function buildSessions(
         cacheRead: 0,
         output: 0,
         costUSD: 0,
+        uncachedInputCostUSD: 0,
+        outputCostUSD: 0,
+        cacheReadCostUSD: 0,
         savingsUSD: 0,
         turnCount: 0,
         lastUpdatedMs: 0,
@@ -302,8 +308,15 @@ function buildSessions(
     const price = priceFor(rec.model, rec.timestampMs);
     let weight = rec.inputTokens + rec.cacheReadTokens + rec.outputTokens;
     if (price) {
-      const c = costUSD(price, rec.inputTokens, rec.cacheReadTokens, rec.outputTokens);
+      const rates = effectiveRates(price, rec.inputTokens + rec.cacheReadTokens);
+      const inCost = (rec.inputTokens * rates.input) / 1_000_000;
+      const cacheCost = (rec.cacheReadTokens * rates.cacheRead) / 1_000_000;
+      const outCost = (rec.outputTokens * rates.output) / 1_000_000;
+      const c = inCost + cacheCost + outCost;
       const s = cacheSavingsUSD(price, rec.cacheReadTokens, rec.inputTokens);
+      acc.uncachedInputCostUSD += inCost;
+      acc.cacheReadCostUSD += cacheCost;
+      acc.outputCostUSD += outCost;
       acc.costUSD += c;
       acc.savingsUSD += s;
       weight = c > 0 ? c * 1_000_000 : weight;
@@ -339,6 +352,9 @@ function buildSessions(
       primaryModel,
       displayModel: displayName(primaryModel),
       estimatedCostUSD: acc.costUSD,
+      uncachedInputCostUSD: acc.uncachedInputCostUSD,
+      outputCostUSD: acc.outputCostUSD,
+      cacheReadCostUSD: acc.cacheReadCostUSD,
       cacheSavingsUSD: acc.savingsUSD,
       uncachedInputTokens: acc.uncached,
       cacheReadTokens: acc.cacheRead,
@@ -360,19 +376,33 @@ function buildSessions(
 
   let activeSession: SessionUsageItem | null = null;
   if (focusConversationId) {
-    const needle = focusConversationId.trim().toLowerCase();
-    activeSession =
-      allSessions.find((s) => s.conversationId.toLowerCase() === needle) ??
-      allSessions.find((s) => s.conversationId.toLowerCase().startsWith(needle)) ??
-      allSessions.find((s) => s.title.toLowerCase().includes(needle)) ??
-      null;
+    const needle = focusConversationId
+      .trim()
+      .replace(/^conversation:\/\//i, '')
+      .toLowerCase();
+    if (needle) {
+      activeSession =
+        allSessions.find((s) => s.conversationId.toLowerCase() === needle) ??
+        allSessions.find((s) => s.conversationId.toLowerCase().startsWith(needle)) ??
+        allSessions.find((s) => s.title.toLowerCase().includes(needle)) ??
+        null;
+    }
   }
   if (!activeSession && snapshotConversationId) {
     activeSession =
       allSessions.find((s) => s.conversationId === snapshotConversationId) ?? null;
   }
   if (!activeSession) {
-    activeSession = allSessions.find((s) => s.isRunning) ?? allSessions[0] ?? null;
+    const topLevelSessions = allSessions.filter((s) => {
+      const meta = conversationsById.get(s.conversationId);
+      return (meta?.nestingDepth ?? 0) === 0;
+    });
+    activeSession =
+      topLevelSessions.find((s) => s.isRunning) ??
+      topLevelSessions[0] ??
+      allSessions.find((s) => s.isRunning) ??
+      allSessions[0] ??
+      null;
   }
 
   const limited = allSessions.slice(0, Math.max(1, sessionLimit));

@@ -231,6 +231,10 @@ test('inspectRunningAgents degrades gracefully without sqlite and queries sqlite
       assert.equal(res.conversationsById.get('top-1')?.title, 'Main Refactor');
       assert.equal(res.conversationsById.get('top-1')?.isRunning, true);
       assert.equal(res.conversationsById.get('top-1')?.subagentCount, 1);
+      assert.equal(res.conversationsById.get('top-1')?.nestingDepth, 0);
+      assert.equal(res.conversationsById.get('top-1')?.parentConversationId, '');
+      assert.equal(res.conversationsById.get('sub-1')?.nestingDepth, 1);
+      assert.equal(res.conversationsById.get('sub-1')?.parentConversationId, 'top-1');
       assert.equal(res.conversationsById.get('done-1')?.isRunning, false);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
