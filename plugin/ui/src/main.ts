@@ -14,6 +14,7 @@ import {
 } from './render';
 import type {
   AuditWindowKey,
+  CollapsibleSectionId,
   Currency,
   DashboardPayload,
   Language,
@@ -22,6 +23,17 @@ import type {
 } from './types';
 
 const FALLBACK_FETCH_DELAY_MS = 600;
+const COLLAPSIBLE_IDS = new Set<CollapsibleSectionId>([
+  'quota',
+  'safety-audit',
+  'spend',
+  'models',
+  'sessions',
+]);
+
+function isCollapsibleSectionId(v: unknown): v is CollapsibleSectionId {
+  return typeof v === 'string' && COLLAPSIBLE_IDS.has(v as CollapsibleSectionId);
+}
 
 function isDashboardPayload(value: unknown): value is DashboardPayload {
   if (!value || typeof value !== 'object') {
@@ -176,6 +188,11 @@ function mount(): void {
       }
       if (isAuditWindowKey(next.safetyAudit.selectedWindow)) {
         state.auditWindow = next.safetyAudit.selectedWindow;
+      }
+      if (Array.isArray(next.preferences.collapsedSections)) {
+        state.collapsedSections = new Set(
+          next.preferences.collapsedSections.filter(isCollapsibleSectionId),
+        );
       }
     }
     render();
@@ -393,6 +410,45 @@ function mount(): void {
       case 'toggle-sessions': {
         state.sessionsExpanded = !state.sessionsExpanded;
         render();
+        break;
+      }
+      case 'toggle-section': {
+        const secId = actionEl.dataset.sectionId;
+        if (isCollapsibleSectionId(secId)) {
+          if (state.collapsedSections.has(secId)) {
+            state.collapsedSections.delete(secId);
+          } else {
+            state.collapsedSections.add(secId);
+          }
+          render();
+          // Persist silently in background without locking controls
+          const currentViewMode = payload?.viewMode ?? 'dashboard';
+          const persistArgs: Record<string, unknown> = {
+            collapsedSections: Array.from(state.collapsedSections),
+            period: state.period,
+            auditWindow: state.auditWindow,
+            viewMode: currentViewMode,
+          };
+          if (
+            currentViewMode === 'inline_session' &&
+            payload?.activeSession?.conversationId
+          ) {
+            persistArgs.conversationId = payload.activeSession.conversationId;
+          }
+          void callAppTool('app_set_preferences', persistArgs, true);
+        }
+        break;
+      }
+      case 'toggle-quota-group': {
+        const groupId = actionEl.dataset.groupId;
+        if (groupId) {
+          if (state.expandedUnusedQuotaGroups.has(groupId)) {
+            state.expandedUnusedQuotaGroups.delete(groupId);
+          } else {
+            state.expandedUnusedQuotaGroups.add(groupId);
+          }
+          render();
+        }
         break;
       }
       case 'copy-hint': {

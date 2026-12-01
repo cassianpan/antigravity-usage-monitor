@@ -15,6 +15,7 @@ import {
 } from './format';
 import type {
   AuditWindowKey,
+  CollapsibleSectionId,
   Currency,
   DailyTrendPointPayload,
   DashboardPayload,
@@ -34,6 +35,14 @@ const STAR_SVG = `<svg class="brand-icon" viewBox="0 0 24 24" fill="currentColor
 
 const REFRESH_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.65"/><path d="M13.5 2.5v2.6h-2.6"/></svg>`;
 
+function renderChevron(collapsed: boolean): string {
+  return `<svg class="chevron${collapsed ? ' is-collapsed' : ''}" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5L6 8l3.5-3.5"/></svg>`;
+}
+
+function isSectionCollapsed(state: UIState, id: CollapsibleSectionId): boolean {
+  return state.collapsedSections.has(id);
+}
+
 const PERIOD_ORDER: PeriodKey[] = ['5h', 'today', 'week', 'month', 'all'];
 const AUDIT_WINDOW_ORDER: AuditWindowKey[] = ['5h', 'today', 'week'];
 
@@ -43,6 +52,8 @@ export function createInitialUIState(viewportWidth = 400): UIState {
     auditWindow: 'today',
     sessionQuery: '',
     sessionsExpanded: false,
+    collapsedSections: new Set<CollapsibleSectionId>(),
+    expandedUnusedQuotaGroups: new Set<string>(),
     isLoading: true,
     isRefreshing: false,
     isSavingPref: false,
@@ -157,9 +168,84 @@ function formatBucketReset(
   return zh ? `${countdown} 后重置` : `Resets in ${countdown}`;
 }
 
-function renderQuotaBucketRow(bucket: QuotaBucketPayload, lang: Language): string {
+interface QuotaGroup {
+  id: string;
+  title: string;
+  isPrimary: boolean;
+  buckets: QuotaBucketPayload[];
+  isAllUnused: boolean;
+}
+
+function quotaGroupKey(bucketId: string): string {
+  const lower = bucketId.toLowerCase();
+  if (lower.includes('gemini')) return 'gemini';
+  if (lower.includes('3p') || lower.includes('third')) return '3p';
+  if (lower.includes('claude')) return 'claude';
+  if (lower.includes('gpt')) return 'gpt';
+  return lower.replace(/-5h|-weekly/g, '').trim() || 'other';
+}
+
+function groupQuotaBuckets(buckets: QuotaBucketPayload[], zh: boolean): QuotaGroup[] {
+  const map = new Map<string, QuotaBucketPayload[]>();
+  for (const b of buckets) {
+    const key = quotaGroupKey(b.bucketId);
+    const list = map.get(key) ?? [];
+    list.push(b);
+    map.set(key, list);
+  }
+  const orderRank = (k: string): number => (k === 'gemini' ? 0 : k === '3p' ? 1 : 2);
+  const winRank = (w: string): number => (w === 'fiveHour' ? 0 : w === 'weekly' ? 1 : 2);
+
+  return Array.from(map.keys())
+    .sort((a, b) => (orderRank(a) !== orderRank(b) ? orderRank(a) - orderRank(b) : a.localeCompare(b)))
+    .map((key) => {
+      const sorted = (map.get(key) ?? []).slice().sort((a, b) =>
+        winRank(a.windowKind) !== winRank(b.windowKind)
+          ? winRank(a.windowKind) - winRank(b.windowKind)
+          : a.bucketId.localeCompare(b.bucketId),
+      );
+      const title =
+        key === 'gemini'
+          ? 'Gemini'
+          : key === '3p'
+            ? zh
+              ? '第三方模型'
+              : 'Third-Party'
+            : key.charAt(0).toUpperCase() + key.slice(1);
+      const isAllUnused = sorted.every(
+        (b) =>
+          Math.round(safeFinite(b.usedPercentageInt)) === 0 &&
+          b.remainingSecondsUntilReset === null &&
+          !b.isResetElapsed,
+      );
+      return {
+        id: key,
+        title,
+        isPrimary: key === 'gemini',
+        buckets: sorted,
+        isAllUnused,
+      };
+    });
+}
+
+function quotaBucketShortRowLabel(bucket: QuotaBucketPayload, lang: Language): string {
   const zh = lang === 'zh';
-  const name = zh ? bucket.displayNameZh : bucket.displayNameEn;
+  if (bucket.windowKind === 'fiveHour') return zh ? '5 小时' : '5-hour';
+  if (bucket.windowKind === 'weekly') return zh ? '本周' : 'Weekly';
+  return zh ? bucket.displayNameZh : bucket.displayNameEn;
+}
+
+function renderQuotaBucketRow(
+  bucket: QuotaBucketPayload,
+  lang: Language,
+  useShortWindowLabel = false,
+): string {
+  const zh = lang === 'zh';
+  const name = useShortWindowLabel
+    ? quotaBucketShortRowLabel(bucket, lang)
+    : zh
+      ? bucket.displayNameZh
+      : bucket.displayNameEn;
   const usedFrac = clamp01(bucket.usedFraction);
   const hasSafeLine =
     bucket.safeLineFraction !== null && Number.isFinite(bucket.safeLineFraction);
@@ -232,44 +318,115 @@ function renderQuotaSection(
   const lang = payload.preferences.language;
   const zh = lang === 'zh';
   const quota = payload.officialQuota;
+  const collapsed = isSectionCollapsed(state, 'quota');
   const syncedText = zh ? quota.syncedAgeZh : quota.syncedAgeEn;
 
-  const metaHtml = quota.hasSnapshot
-    ? `<span class="section-meta ${quota.isStale ? 'text-warning' : ''}">${escapeHtml(
-        syncedText
-          ? zh
-            ? `${syncedText}同步${quota.isStale ? ' · 建议刷新' : ''}`
-            : `Synced ${syncedText}${quota.isStale ? ' · stale' : ''}`
-          : '',
-      )}</span>`
-    : `<span class="section-meta">${escapeHtml(zh ? '未检测到快照' : 'No snapshot')}</span>`;
-
-  let bodyHtml = '';
-  if (quota.hasSnapshot && quota.buckets.length > 0) {
-    bodyHtml = `<div class="quota-list">${quota.buckets
-      .map((b) => renderQuotaBucketRow(b, lang))
-      .join('')}</div>`;
+  let rightMetaHtml = '';
+  if (collapsed && quota.hasSnapshot && quota.buckets.length > 0) {
+    const primaryBuckets = quota.buckets.slice(0, 2);
+    const summaryParts = primaryBuckets.map((b) => {
+      const pct = Math.max(0, Math.min(100, Math.round(safeFinite(b.usedPercentageInt))));
+      const shortLbl =
+        b.windowKind === 'fiveHour'
+          ? '5h'
+          : b.windowKind === 'weekly'
+            ? zh
+              ? '周'
+              : 'Wk'
+            : b.bucketId;
+      return `<span class="${b.isOverPace ? 'text-danger' : ''}">${escapeHtml(shortLbl)} ${pct}%</span>`;
+    });
+    rightMetaHtml = `<span class="collapsed-summary tabular">${summaryParts.join('<span class="subtle">·</span>')}</span>`;
   } else {
-    const cmd = quota.setupHintCommand || 'agy statusline';
-    bodyHtml = `<div class="setup-hint">
-      <p class="setup-desc">${escapeHtml(
-        zh
-          ? '本插件严格纯只读，不会修改 agy CLI 配置。若需展示官方 5h / 周配额与安全配速线，请先在终端启用官方 statusLine 快照桥接：'
-          : 'This plugin is strictly read-only and never modifies agy CLI settings. To view official 5h/weekly quotas and safe pace lines, enable the statusLine snapshot bridge in your terminal:',
-      )}</p>
-      <div class="cmd-row">
-        <code class="cmd-code" title="${escapeHtml(cmd)}">${escapeHtml(cmd)}</code>
-        <button type="button" class="mini-btn" data-action="copy-hint">${escapeHtml(
-          state.copiedHint ? (zh ? '已复制' : 'Copied') : zh ? '复制命令' : 'Copy',
-        )}</button>
-      </div>
-    </div>`;
+    rightMetaHtml = quota.hasSnapshot
+      ? `<span class="section-meta ${quota.isStale ? 'text-warning' : ''}">${escapeHtml(
+          syncedText
+            ? zh
+              ? `${syncedText}同步${quota.isStale ? ' · 建议刷新' : ''}`
+              : `Synced ${syncedText}${quota.isStale ? ' · stale' : ''}`
+            : '',
+        )}</span>`
+      : `<span class="section-meta">${escapeHtml(zh ? '未检测到快照' : 'No snapshot')}</span>`;
   }
 
-  return `<section class="section" data-section="quota">
+  let bodyHtml = '';
+  if (!collapsed) {
+    if (quota.hasSnapshot && quota.buckets.length > 0) {
+      const groups = groupQuotaBuckets(quota.buckets, zh);
+      const showGroupHeaders = groups.length > 1 || (groups[0] && groups[0].buckets.length > 1);
+      bodyHtml = groups
+        .map((group) => {
+          const canAutoCollapse = !group.isPrimary && group.isAllUnused;
+          const isGroupExpanded =
+            !canAutoCollapse || state.expandedUnusedQuotaGroups.has(group.id);
+          if (canAutoCollapse) {
+            const groupRows = isGroupExpanded
+              ? `<div class="quota-list" style="margin-top:6px">${group.buckets
+                  .map((b) => renderQuotaBucketRow(b, lang, true))
+                  .join('')}</div>`
+              : '';
+            return `<div class="quota-group">
+              <button type="button" class="quota-group-toggle" data-action="toggle-quota-group" data-group-id="${escapeHtml(
+                group.id,
+              )}" aria-expanded="${isGroupExpanded}">
+                <span class="section-title">
+                  <span class="quota-group-label third-party">${escapeHtml(group.title)}</span>
+                  ${
+                    !isGroupExpanded
+                      ? `<span class="subtle" style="font-weight:400;font-size:10.5px">${escapeHtml(
+                          zh ? '本周期未使用' : 'Not used yet',
+                        )}</span>`
+                      : ''
+                  }
+                </span>
+                <span class="collapsed-summary tabular subtle">
+                  <span>${escapeHtml(isGroupExpanded ? (zh ? '收起' : 'Hide') : '0%')}</span>
+                  ${renderChevron(!isGroupExpanded)}
+                </span>
+              </button>
+              ${groupRows}
+            </div>`;
+          }
+          const groupTitleHtml = showGroupHeaders
+            ? `<div class="quota-group-label${group.isPrimary ? '' : ' third-party'}">${escapeHtml(
+                group.title,
+              )}</div>`
+            : '';
+          return `<div class="quota-group">
+            ${groupTitleHtml}
+            <div class="quota-list">${group.buckets
+              .map((b) => renderQuotaBucketRow(b, lang, showGroupHeaders))
+              .join('')}</div>
+          </div>`;
+        })
+        .join('');
+    } else {
+      const cmd = quota.setupHintCommand || 'agy statusline';
+      bodyHtml = `<div class="setup-hint">
+        <p class="setup-desc">${escapeHtml(
+          zh
+            ? '本插件严格纯只读，不会修改 agy CLI 配置。若需展示官方 5h / 周配额与安全配速线，请先在终端启用官方 statusLine 快照桥接：'
+            : 'This plugin is strictly read-only and never modifies agy CLI settings. To view official 5h/weekly quotas and safe pace lines, enable the statusLine snapshot bridge in your terminal:',
+        )}</p>
+        <div class="cmd-row">
+          <code class="cmd-code" title="${escapeHtml(cmd)}">${escapeHtml(cmd)}</code>
+          <button type="button" class="mini-btn" data-action="copy-hint">${escapeHtml(
+            state.copiedHint ? (zh ? '已复制' : 'Copied') : zh ? '复制命令' : 'Copy',
+          )}</button>
+        </div>
+      </div>`;
+    }
+  }
+
+  return `<section class="section${collapsed ? ' is-collapsed' : ''}" data-section="quota">
     <div class="section-head">
-      <span class="section-title">${escapeHtml(zh ? '官方配额与安全配速' : 'Official Quota & Safe Pace')}</span>
-      ${metaHtml}
+      <button type="button" class="section-toggle section-toggle-full" data-action="toggle-section" data-section-id="quota" aria-expanded="${!collapsed}">
+        <span class="section-title">
+          ${renderChevron(collapsed)}
+          <span>${escapeHtml(zh ? '官方配额与安全配速' : 'Official Quota & Safe Pace')}</span>
+        </span>
+        ${rightMetaHtml}
+      </button>
     </div>
     ${bodyHtml}
   </section>`;
@@ -344,15 +501,28 @@ function renderSafetyAuditSection(
           .join('')}</div>`
       : '';
 
-  return `<section class="section" data-section="safety-audit">
-    <div class="section-head">
-      <span class="section-title">
-        <span>${escapeHtml(zh ? '后台安全审查损耗' : 'Background Safety Audit')}</span>
-        ${alert429}
-      </span>
-      ${switcherHtml}
-    </div>
-    <div class="audit-hero">
+  const collapsed = isSectionCollapsed(state, 'safety-audit');
+  const rate429Count = Math.max(0, Math.round(safeFinite(win.rateLimit429Count)));
+  const collapsedInlineSummary = collapsed
+    ? `<span class="collapsed-summary tabular">
+        <span class="live-dot${rate429Count > 0 ? ' live-dot-danger' : ''}"></span>
+        <span class="${rate429Count > 0 ? 'text-danger' : multClass}" style="font-weight:600">${escapeHtml(
+          formatMultiplier(win.burnMultiplier),
+        )}</span>
+        <span class="subtle">·</span>
+        <span class="${rate429Count > 0 ? 'text-danger' : 'subtle'}">${escapeHtml(
+          rate429Count > 0
+            ? `429×${rate429Count}`
+            : zh
+              ? `${s3Calls}次`
+              : `${s3Calls}x`,
+        )}</span>
+      </span>`
+    : '';
+
+  const expandedBody = collapsed
+    ? ''
+    : `<div class="audit-hero">
       <div>
         <span class="audit-cost tabular">${escapeHtml(
           formatMoney(win.estimatedExtraCostUSD, currency, cnyRate),
@@ -391,7 +561,23 @@ function renderSafetyAuditSection(
         <span class="kv-val">${escapeHtml(blocked)}</span>
       </div>
     </div>
-    ${reasonsHtml}
+    ${reasonsHtml}`;
+
+  return `<section class="section${collapsed ? ' is-collapsed' : ''}" data-section="safety-audit">
+    <div class="section-head">
+      <button type="button" class="section-toggle" data-action="toggle-section" data-section-id="safety-audit" aria-expanded="${!collapsed}">
+        <span class="section-title">
+          ${renderChevron(collapsed)}
+          <span>${escapeHtml(zh ? '后台安全审查损耗' : 'Background Safety Audit')}</span>
+          ${!collapsed ? alert429 : ''}
+        </span>
+      </button>
+      <div class="section-head-right">
+        ${collapsedInlineSummary}
+        ${switcherHtml}
+      </div>
+    </div>
+    ${expandedBody}
   </section>`;
 }
 
@@ -518,12 +704,35 @@ function renderSpendSection(
         )}</div>`
       : '';
 
-  return `<section class="section" data-section="spend">
-    <div class="section-head">
-      <span class="section-title">${escapeHtml(zh ? '周期估算花费' : 'Estimated Spend')}</span>
-      <span class="section-meta tabular">${escapeHtml(rangeText)}</span>
-    </div>
-    ${switcherHtml}
+  const spendCollapsed = isSectionCollapsed(state, 'spend');
+  const modelsCollapsed = isSectionCollapsed(state, 'models');
+  const periodLabel = periodShortLabel(state.period, zh, billingDay);
+  const spendRightMetaHtml = spendCollapsed
+    ? `<span class="collapsed-summary tabular">
+        <span class="subtle">${escapeHtml(periodLabel)}</span>
+        <strong style="color:var(--color-text-primary)">${escapeHtml(
+          formatMoney(period.estimatedCostUSD, currency, cnyRate),
+        )}</strong>
+        <span class="subtle">· ${escapeHtml(formatPercent(period.cacheHitRate, 1))}</span>
+      </span>`
+    : `<span class="section-meta tabular">${escapeHtml(rangeText)}</span>`;
+
+  const inlineModelsBlock = includeModels
+    ? `<div class="sub-section-head">
+        <button type="button" class="sub-section-toggle" data-action="toggle-section" data-section-id="models" aria-expanded="${!modelsCollapsed}">
+          <span class="section-title">
+            ${renderChevron(modelsCollapsed)}
+            <span>${escapeHtml(zh ? '按模型拆解' : 'Model Breakdown')}</span>
+          </span>
+          <span class="section-meta tabular">${models.length}</span>
+        </button>
+        ${!modelsCollapsed ? `<div style="margin-top:8px">${renderModelBreakdownList(models, currency, cnyRate, lang)}</div>` : ''}
+      </div>`
+    : '';
+
+  const spendBodyHtml = spendCollapsed
+    ? ''
+    : `${switcherHtml}
     <div class="spend-hero-row">
       <div class="hero-amount tabular">${escapeHtml(
         formatMoney(period.estimatedCostUSD, currency, cnyRate),
@@ -554,7 +763,19 @@ function renderSpendSection(
       </span>
     </div>
     ${unpricedHtml}
-    ${includeModels ? renderModelBreakdownList(models, currency, cnyRate, lang) : ''}
+    ${inlineModelsBlock}`;
+
+  return `<section class="section${spendCollapsed ? ' is-collapsed' : ''}" data-section="spend">
+    <div class="section-head">
+      <button type="button" class="section-toggle section-toggle-full" data-action="toggle-section" data-section-id="spend" aria-expanded="${!spendCollapsed}">
+        <span class="section-title">
+          ${renderChevron(spendCollapsed)}
+          <span>${escapeHtml(zh ? '周期估算花费' : 'Estimated Spend')}</span>
+        </span>
+        ${spendRightMetaHtml}
+      </button>
+    </div>
+    ${spendBodyHtml}
   </section>`;
 }
 
@@ -564,23 +785,41 @@ function renderStandaloneModelsSection(
 ): string {
   const lang = payload.preferences.language;
   const zh = lang === 'zh';
+  const collapsed = isSectionCollapsed(state, 'models');
   const models = payload.modelsByPeriod[state.period] ?? [];
   const periodLabel = periodShortLabel(
     state.period,
     zh,
     payload.preferences.billingDay,
   );
-  return `<section class="section" data-section="models">
+  const topModel = models[0];
+  const metaHtml =
+    collapsed && topModel
+      ? `<span class="collapsed-summary tabular truncate" style="max-width:180px">${escapeHtml(
+          topModel.displayName || topModel.modelId,
+        )} · ${models.length}</span>`
+      : `<span class="section-meta tabular">${escapeHtml(periodLabel)} · ${models.length}</span>`;
+
+  return `<section class="section${collapsed ? ' is-collapsed' : ''}" data-section="models">
     <div class="section-head">
-      <span class="section-title">${escapeHtml(zh ? '按模型拆解' : 'Model Breakdown')}</span>
-      <span class="section-meta">${escapeHtml(periodLabel)} · ${models.length}</span>
+      <button type="button" class="section-toggle section-toggle-full" data-action="toggle-section" data-section-id="models" aria-expanded="${!collapsed}">
+        <span class="section-title">
+          ${renderChevron(collapsed)}
+          <span>${escapeHtml(zh ? '按模型拆解' : 'Model Breakdown')}</span>
+        </span>
+        ${metaHtml}
+      </button>
     </div>
-    ${renderModelBreakdownList(
-      models,
-      payload.preferences.currency,
-      payload.preferences.cnyRate,
-      lang,
-    )}
+    ${
+      collapsed
+        ? ''
+        : renderModelBreakdownList(
+            models,
+            payload.preferences.currency,
+            payload.preferences.cnyRate,
+            lang,
+          )
+    }
   </section>`;
 }
 
@@ -634,12 +873,21 @@ function renderNarrowSessionsSection(
   const all = orderedSessions(payload);
   const activeId = payload.activeSession?.conversationId ?? null;
 
+  const collapsed = isSectionCollapsed(state, 'sessions');
+  const firstSession = all[0] ?? null;
+
   if (all.length === 0) {
-    return `<section class="section" data-section="sessions">
+    return `<section class="section${collapsed ? ' is-collapsed' : ''}" data-section="sessions">
       <div class="section-head">
-        <span class="section-title">${escapeHtml(zh ? '当前与近期会话估算' : 'Session Estimates')}</span>
+        <button type="button" class="section-toggle section-toggle-full" data-action="toggle-section" data-section-id="sessions" aria-expanded="${!collapsed}">
+          <span class="section-title">
+            ${renderChevron(collapsed)}
+            <span>${escapeHtml(zh ? '当前与近期会话估算' : 'Session Estimates')}</span>
+          </span>
+          <span class="section-meta tabular">0</span>
+        </button>
       </div>
-      <div class="empty-note">${escapeHtml(zh ? '暂无本地会话记录' : 'No local sessions found')}</div>
+      ${collapsed ? '' : `<div class="empty-note">${escapeHtml(zh ? '暂无本地会话记录' : 'No local sessions found')}</div>`}
     </section>`;
   }
 
@@ -691,13 +939,27 @@ function renderNarrowSessionsSection(
         )}</button>`
       : '';
 
-  return `<section class="section" data-section="sessions">
+  const collapsedMeta =
+    collapsed && firstSession
+      ? `<span class="collapsed-summary tabular">
+          <strong style="color:var(--color-text-primary)">${escapeHtml(
+            formatMoney(firstSession.estimatedCostUSD, currency, cnyRate),
+          )}</strong>
+          <span class="subtle">· ${all.length}</span>
+        </span>`
+      : `<span class="section-meta tabular">${all.length}</span>`;
+
+  return `<section class="section${collapsed ? ' is-collapsed' : ''}" data-section="sessions">
     <div class="section-head">
-      <span class="section-title">${escapeHtml(zh ? '当前与近期会话估算' : 'Active & Recent Sessions')}</span>
-      <span class="section-meta tabular">${all.length}</span>
+      <button type="button" class="section-toggle section-toggle-full" data-action="toggle-section" data-section-id="sessions" aria-expanded="${!collapsed}">
+        <span class="section-title">
+          ${renderChevron(collapsed)}
+          <span>${escapeHtml(zh ? '当前与近期会话估算' : 'Active & Recent Sessions')}</span>
+        </span>
+        ${collapsedMeta}
+      </button>
     </div>
-    ${itemsHtml}
-    ${toggleBtn}
+    ${collapsed ? '' : `${itemsHtml}${toggleBtn}`}
   </section>`;
 }
 
@@ -779,17 +1041,38 @@ function renderWideSessionsSection(
 ): string {
   const lang = payload.preferences.language;
   const zh = lang === 'zh';
+  const collapsed = isSectionCollapsed(state, 'sessions');
+  const currency = payload.preferences.currency;
+  const cnyRate = payload.preferences.cnyRate;
   const { tbodyHtml, countText } = renderSessionsTableBody(
     payload,
     state.sessionQuery,
   );
+  const topSession = orderedSessions(payload)[0] ?? null;
+  const metaHtml =
+    collapsed && topSession
+      ? `<span class="collapsed-summary tabular">
+          <strong style="color:var(--color-text-primary)">${escapeHtml(
+            formatMoney(topSession.estimatedCostUSD, currency, cnyRate),
+          )}</strong>
+          <span class="subtle">· ${escapeHtml(countText)}</span>
+        </span>`
+      : `<span class="section-meta tabular" data-sessions-count>${escapeHtml(countText)}</span>`;
 
-  return `<section class="section" data-section="sessions-table">
+  return `<section class="section${collapsed ? ' is-collapsed' : ''}" data-section="sessions-table">
     <div class="section-head">
-      <span class="section-title">${escapeHtml(zh ? '单会话估算明细' : 'Session Usage Breakdown')}</span>
-      <span class="section-meta tabular" data-sessions-count>${escapeHtml(countText)}</span>
+      <button type="button" class="section-toggle section-toggle-full" data-action="toggle-section" data-section-id="sessions" aria-expanded="${!collapsed}">
+        <span class="section-title">
+          ${renderChevron(collapsed)}
+          <span>${escapeHtml(zh ? '单会话估算明细' : 'Session Usage Breakdown')}</span>
+        </span>
+        ${metaHtml}
+      </button>
     </div>
-    <div class="search-row">
+    ${
+      collapsed
+        ? ''
+        : `<div class="search-row">
       <input
         type="search"
         class="search-input"
@@ -819,7 +1102,8 @@ function renderWideSessionsSection(
         </tr>
       </thead>
       <tbody data-sessions-table-body>${tbodyHtml}</tbody>
-    </table>
+    </table>`
+    }
   </section>`;
 }
 

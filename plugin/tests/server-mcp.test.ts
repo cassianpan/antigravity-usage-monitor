@@ -195,6 +195,7 @@ test('MCP server exposes required tools, _meta entrypoints/visibility, resource,
         currency: 'CNY',
         billingDay: 12,
         cnyRate: 7.3,
+        collapsedSections: ['quota', 'sessions'],
         viewMode: 'inline_session',
         conversationId: 'session-older999',
       },
@@ -205,6 +206,7 @@ test('MCP server exposes required tools, _meta entrypoints/visibility, resource,
       currency: 'CNY',
       billingDay: 12,
       cnyRate: 7.3,
+      collapsedSections: ['quota', 'sessions'],
     });
     assert.equal(prefPayload.viewMode, 'inline_session');
     assert.equal(prefPayload.activeSession?.conversationId, 'session-older999');
@@ -223,6 +225,7 @@ test('MCP server exposes required tools, _meta entrypoints/visibility, resource,
       currency: 'CNY',
       billingDay: 12,
       cnyRate: 7.3,
+      collapsedSections: ['quota', 'sessions'],
     });
     assert.equal(refreshPayload.viewMode, 'inline_session');
     assert.equal(refreshPayload.activeSession?.conversationId, 'session-older999');

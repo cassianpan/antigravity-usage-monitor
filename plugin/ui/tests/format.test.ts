@@ -588,8 +588,16 @@ test('handles nullable safeLineFraction, inactive/elapsed quota buckets, and nul
     },
   });
 
-  // Narrow dashboard (zh)
-  const zhHtml = renderDashboard(payload, { ...createInitialUIState(420), isLoading: false });
+  // Narrow dashboard (zh) — unused 3p group auto-collapses by default, expands when toggled
+  const zhCollapsedGroupHtml = renderDashboard(payload, { ...createInitialUIState(420), isLoading: false });
+  assert.match(zhCollapsedGroupHtml, /第三方模型/);
+  assert.match(zhCollapsedGroupHtml, /本周期未使用/);
+
+  const zhHtml = renderDashboard(payload, {
+    ...createInitialUIState(420),
+    isLoading: false,
+    expandedUnusedQuotaGroups: new Set(['3p']),
+  });
   assert.doesNotMatch(zhHtml, /class="safe-marker"/);
   assert.doesNotMatch(zhHtml, /安全配速线 0%/);
   assert.doesNotMatch(zhHtml, /- 后重置/);
@@ -604,7 +612,11 @@ test('handles nullable safeLineFraction, inactive/elapsed quota buckets, and nul
     ...payload,
     preferences: { ...payload.preferences, language: 'en' },
   };
-  const enHtml = renderDashboard(enPayload, { ...createInitialUIState(420), isLoading: false });
+  const enHtml = renderDashboard(enPayload, {
+    ...createInitialUIState(420),
+    isLoading: false,
+    expandedUnusedQuotaGroups: new Set(['3p']),
+  });
   assert.doesNotMatch(enHtml, /class="safe-marker"/);
   assert.doesNotMatch(enHtml, /Safe pace 0%/);
   assert.doesNotMatch(enHtml, /Resets in -/);
@@ -622,4 +634,36 @@ test('handles nullable safeLineFraction, inactive/elapsed quota buckets, and nul
   assert.match(inlineHtml, /0% · 未激活/);
   assert.match(inlineHtml, /60% · 已到重置/);
   assert.match(inlineHtml, /审查倍率 —/);
+});
+
+test('collapsible sections hide body and render compact inline summaries when collapsed', () => {
+  const payload = makePayload();
+  const collapsedState = {
+    ...createInitialUIState(420),
+    isLoading: false,
+    collapsedSections: new Set<'quota' | 'safety-audit' | 'spend' | 'models' | 'sessions'>([
+      'quota',
+      'safety-audit',
+      'spend',
+      'sessions',
+    ]),
+  };
+  const narrowCollapsed = renderDashboard(payload, collapsedState);
+  assert.match(narrowCollapsed, /data-section="quota"[^>]*is-collapsed|section is-collapsed" data-section="quota"/);
+  assert.doesNotMatch(narrowCollapsed, /class="quota-list"/);
+  assert.doesNotMatch(narrowCollapsed, /class="audit-hero"/);
+  assert.doesNotMatch(narrowCollapsed, /class="spend-hero-row"/);
+  assert.doesNotMatch(narrowCollapsed, /class="session-item"/);
+  // Safety audit window switcher stays visible even when collapsed
+  assert.match(narrowCollapsed, /data-action="set-audit-window"/);
+  assert.match(narrowCollapsed, /429×3/);
+
+  // Wide mode models & sessions collapse
+  const wideCollapsed = renderDashboard(payload, {
+    ...collapsedState,
+    viewportWidth: 960,
+    collapsedSections: new Set(['models', 'sessions']),
+  });
+  assert.doesNotMatch(wideCollapsed, /class="model-list"/);
+  assert.doesNotMatch(wideCollapsed, /class="session-table"/);
 });

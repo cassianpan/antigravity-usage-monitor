@@ -62,6 +62,7 @@ const SetPreferencesArgs = z.object({
   currency: CurrencyEnum.optional(),
   billingDay: z.number().int().min(0).max(31).optional(),
   cnyRate: z.number().finite().positive().max(1000).optional(),
+  collapsedSections: z.array(z.string().max(40)).max(16).optional(),
   period: PeriodEnum.optional(),
   auditWindow: AuditWindowEnum.optional(),
   viewMode: ViewModeEnum.optional(),
@@ -261,6 +262,13 @@ export function getToolDefinitions(): Tool[] {
           currency: { type: 'string', enum: ['USD', 'CNY'] },
           billingDay: { type: 'integer', minimum: 0, maximum: 31 },
           cnyRate: { type: 'number', exclusiveMinimum: 0, maximum: 1000 },
+          collapsedSections: {
+            type: 'array',
+            items: {
+              type: 'string',
+              enum: ['quota', 'safety-audit', 'spend', 'models', 'sessions'],
+            },
+          },
           period: { type: 'string', enum: ['5h', 'today', 'week', 'month', 'all'] },
           auditWindow: { type: 'string', enum: ['5h', 'today', 'week'] },
           viewMode: {
@@ -426,6 +434,7 @@ export function createUsageMonitorServer(options?: {
         currency: args.currency,
         billingDay: args.billingDay,
         cnyRate: args.cnyRate,
+        collapsedSections: args.collapsedSections,
       });
       const payload = await engine.buildPayload({
         viewMode: (args.viewMode as ViewMode | undefined) ?? 'dashboard',

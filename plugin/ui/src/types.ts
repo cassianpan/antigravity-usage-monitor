@@ -12,11 +12,19 @@ export type Language = 'zh' | 'en';
 
 export type Currency = 'USD' | 'CNY';
 
+export type CollapsibleSectionId =
+  | 'quota'
+  | 'safety-audit'
+  | 'spend'
+  | 'models'
+  | 'sessions';
+
 export interface PreferencesPayload {
   language: Language;
   currency: Currency;
   billingDay: number;
   cnyRate: number;
+  collapsedSections?: CollapsibleSectionId[];
 }
 
 export interface QuotaBucketPayload {
@@ -167,6 +175,8 @@ export interface UIState {
   auditWindow: AuditWindowKey;
   sessionQuery: string;
   sessionsExpanded: boolean;
+  collapsedSections: Set<CollapsibleSectionId>;
+  expandedUnusedQuotaGroups: Set<string>;
   isLoading: boolean;
   isRefreshing: boolean;
   isSavingPref: boolean;

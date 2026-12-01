@@ -14,11 +14,19 @@ export type Currency = 'USD' | 'CNY';
 
 export type QuotaWindowKind = 'fiveHour' | 'weekly' | 'other';
 
+export type CollapsibleSectionId =
+  | 'quota'
+  | 'safety-audit'
+  | 'spend'
+  | 'models'
+  | 'sessions';
+
 export interface Preferences {
   language: Language;
   currency: Currency;
   billingDay: number;
   cnyRate: number;
+  collapsedSections?: CollapsibleSectionId[];
 }
 
 export interface QuotaBucketItem {
