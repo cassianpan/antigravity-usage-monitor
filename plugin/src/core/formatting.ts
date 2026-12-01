@@ -114,6 +114,21 @@ export function formatMonthDay(date: Date, zh: boolean): string {
   return `${months[date.getMonth()] ?? 'Jan'} ${day}`;
 }
 
+/**
+ * Formats a period boundary with HH:mm:ss precision matching Swift
+ * `CachedFormatters.zhPeriodDateTime` ("M月d日 HH:mm:ss") and
+ * `CachedFormatters.enPeriodDateTime` ("MMM d, HH:mm:ss").
+ */
+export function formatPeriodDateTime(date: Date, zh: boolean): string {
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  const ss = String(date.getSeconds()).padStart(2, '0');
+  if (zh) {
+    return `${formatMonthDay(date, true)} ${hh}:${mm}:${ss}`;
+  }
+  return `${formatMonthDay(date, false)}, ${hh}:${mm}:${ss}`;
+}
+
 export function formatDayKey(date: Date): string {
   const y = String(Math.max(0, date.getFullYear())).padStart(4, '0');
   const m = String(date.getMonth() + 1).padStart(2, '0');

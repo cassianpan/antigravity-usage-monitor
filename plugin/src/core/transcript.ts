@@ -23,7 +23,18 @@ export function parseISO8601Ms(raw: string): number | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   const parsed = Date.parse(trimmed);
-  return Number.isFinite(parsed) ? parsed : null;
+  if (!Number.isFinite(parsed)) return null;
+
+  // JS Date.parse truncates sub-millisecond fractional seconds, whereas Swift
+  // UsageLedger rounds epoch seconds to the nearest millisecond (`(raw * 1000).rounded()`).
+  const fracMatch = /\.(\d{4,})(?=[Zz+-]|$)/.exec(trimmed);
+  if (fracMatch) {
+    const fourthDigit = fracMatch[1].charCodeAt(3) - 48;
+    if (fourthDigit >= 5) {
+      return parsed + (parsed >= 0 ? 1 : -1);
+    }
+  }
+  return parsed;
 }
 
 /**

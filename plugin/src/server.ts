@@ -61,7 +61,7 @@ const RefreshDataArgs = z.object({
 const SetPreferencesArgs = z.object({
   language: LanguageEnum.optional(),
   currency: CurrencyEnum.optional(),
-  billingDay: z.number().int().min(0).max(31).optional(),
+  billingDay: z.number().int().min(-1).max(31).optional(),
   cnyRate: z.number().finite().positive().max(1000).optional(),
   collapsedSections: z.array(z.string().max(40)).max(16).optional(),
   period: PeriodEnum.optional(),
@@ -261,7 +261,12 @@ export function getToolDefinitions(): Tool[] {
         properties: {
           language: { type: 'string', enum: ['zh', 'en'] },
           currency: { type: 'string', enum: ['USD', 'CNY'] },
-          billingDay: { type: 'integer', minimum: 0, maximum: 31 },
+          billingDay: {
+            type: 'integer',
+            minimum: -1,
+            maximum: 31,
+            description: 'Billing day (1-31), 0 for rolling 30 days, or -1 to follow the macOS app setting.',
+          },
           cnyRate: { type: 'number', exclusiveMinimum: 0, maximum: 1000 },
           collapsedSections: {
             type: 'array',

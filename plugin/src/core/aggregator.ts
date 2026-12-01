@@ -6,7 +6,7 @@ import type {
   SessionUsageItem,
   TranscriptRecord,
 } from '../shared/types.ts';
-import { formatDayKey, formatMonthDay } from './formatting.ts';
+import { formatDayKey, formatMonthDay, formatPeriodDateTime } from './formatting.ts';
 import { cacheSavingsUSD, costUSD, displayName, priceFor } from './pricing.ts';
 import type { ConversationMeta } from './runningAgents.ts';
 
@@ -16,6 +16,7 @@ export interface AggregationInput {
   officialFiveHourResetMs?: number | null;
   officialWeeklyResetMs?: number | null;
   billingDay: number;
+  savedFullWeekCostUSD?: number | null;
   conversationsById?: Map<string, ConversationMeta>;
   snapshotConversationId?: string | null;
   snapshotConversationTitle?: string | null;
@@ -39,16 +40,15 @@ function resolveBillingMonthBounds(
   now: Date,
   billingDay: number,
   clockReferenceMs?: number | null,
-): { start: Date; end: Date } {
+): { start: Date; end: Date } | null {
+  // Match Swift UsageAggregator.resolveBillingMonthBounds: billingDay outside 1...31
+  // means unset (rolling 30-day window).
+  if (!Number.isInteger(billingDay) || billingDay <= 0 || billingDay > 31) {
+    return null;
+  }
+
   const year = now.getFullYear();
   const month = now.getMonth(); // 0..11
-
-  // billingDay === 0 means calendar month (1st 00:00:00 to last day 23:59:59).
-  if (!Number.isInteger(billingDay) || billingDay <= 0 || billingDay > 31) {
-    const start = new Date(year, month, 1, 0, 0, 0, 0);
-    const nextStart = new Date(year, month + 1, 1, 0, 0, 0, 0);
-    return { start, end: new Date(nextStart.getTime() - 1000) };
-  }
 
   const clock = clockReferenceMs ? new Date(clockReferenceMs) : null;
   const hour = clock ? clock.getHours() : 0;
@@ -95,7 +95,7 @@ function summarizeRecords(
     periodRangeEn: string;
     elapsedDays: number;
     totalDays: number;
-    projectedFraction?: number | null;
+    computeProjectedCostUSD?: (estimatedCostUSD: number) => number | null;
   },
 ): PeriodSummary {
   let uncached = 0;
@@ -122,16 +122,11 @@ function summarizeRecords(
   const totalTokens = totalInput + output;
   const cacheHitRate = totalInput > 0 ? cacheRead / totalInput : 0;
 
-  let projectedCostUSD: number | null = null;
-  if (
-    meta.projectedFraction !== null &&
-    meta.projectedFraction !== undefined &&
-    meta.projectedFraction > 0.05 &&
-    meta.projectedFraction < 1 &&
-    cost > 0
-  ) {
-    projectedCostUSD = cost / meta.projectedFraction;
-  }
+  const rawProjected = meta.computeProjectedCostUSD ? meta.computeProjectedCostUSD(cost) : null;
+  const projectedCostUSD =
+    typeof rawProjected === 'number' && Number.isFinite(rawProjected) && rawProjected > 0
+      ? rawProjected
+      : null;
 
   return {
     key,
@@ -203,7 +198,7 @@ function summarizeByModel(records: TranscriptRecord[]): ModelBreakdownItem[] {
     const cb = b.isUnpriced ? -1 : b.costUSD;
     if (Math.abs(ca - cb) > 1e-9) return cb - ca;
     if (a.totalTokens !== b.totalTokens) return b.totalTokens - a.totalTokens;
-    return a.modelId.localeCompare(b.modelId);
+    return a.modelId < b.modelId ? -1 : a.modelId > b.modelId ? 1 : 0;
   });
 
   const totalCost = rows.reduce((s, r) => s + r.costUSD, 0);
@@ -417,6 +412,10 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
     input.billingDay,
     input.officialWeeklyResetMs,
   );
+  const monthStartMs = monthBounds
+    ? monthBounds.start.getTime()
+    : nowMs - 30 * 86400 * 1000;
+  const monthEndMs = monthBounds ? monthBounds.end.getTime() : nowMs;
 
   const records5h: TranscriptRecord[] = [];
   const recordsToday: TranscriptRecord[] = [];
@@ -432,16 +431,13 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
     if (rec.timestampMs >= fiveHourStartMs) records5h.push(rec);
     if (rec.timestampMs >= startOfTodayMs) recordsToday.push(rec);
     if (rec.timestampMs >= weekStartMs) recordsWeek.push(rec);
-    if (rec.timestampMs >= monthBounds.start.getTime()) recordsMonth.push(rec);
+    if (rec.timestampMs >= monthStartMs) recordsMonth.push(rec);
   }
 
   const weekDays = computeElapsedAndTotalDays(weekStartMs, weekEndMs, nowMs, 7);
-  const monthDays = computeElapsedAndTotalDays(
-    monthBounds.start.getTime(),
-    monthBounds.end.getTime(),
-    nowMs,
-    30,
-  );
+  const monthDays = monthBounds
+    ? computeElapsedAndTotalDays(monthStartMs, monthEndMs, nowMs, 30)
+    : { elapsedDays: 30, totalDays: 30 };
   const allDays = earliestMs !== null
     ? computeElapsedAndTotalDays(earliestMs, nowMs, nowMs, 1)
     : { elapsedDays: 1, totalDays: 1 };
@@ -450,12 +446,17 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
     input.officialFiveHourResetMs && input.officialFiveHourResetMs > nowMs
       ? Math.max(0, Math.min(1, (nowMs - fiveHourStartMs) / (5 * 3600 * 1000)))
       : null;
-  const weekFraction =
-    input.officialWeeklyResetMs && input.officialWeeklyResetMs > nowMs
-      ? Math.max(0, Math.min(1, (nowMs - weekStartMs) / (7 * 86400 * 1000)))
+
+  // Match Swift SpendSectionView.computeProjection (lines 557-591):
+  // Prefer calibrated full-week capacity (`savedFullWeekCostUSD`), scaling by `totalDays / 7` for month;
+  // otherwise fall back to `cost * (totalDays / currentDay)` for active billing periods.
+  const fullWeekCostUSD =
+    typeof input.savedFullWeekCostUSD === 'number' &&
+    Number.isFinite(input.savedFullWeekCostUSD) &&
+    input.savedFullWeekCostUSD > 0
+      ? input.savedFullWeekCostUSD
       : null;
-  const monthTotalMs = Math.max(86400_000, monthBounds.end.getTime() - monthBounds.start.getTime() + 1000);
-  const monthFraction = Math.max(0, Math.min(1, (nowMs - monthBounds.start.getTime()) / monthTotalMs));
+  const weeksInMonth = monthDays.totalDays / 7;
 
   const periods: Record<PeriodKey, PeriodSummary> = {
     '5h': summarizeRecords('5h', records5h, {
@@ -471,7 +472,10 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
           : 'Last 5 hours',
       elapsedDays: 1,
       totalDays: 1,
-      projectedFraction: fiveHourFraction,
+      computeProjectedCostUSD: (cost) =>
+        fiveHourFraction !== null && fiveHourFraction > 0.05 && fiveHourFraction < 1 && cost > 0
+          ? cost / fiveHourFraction
+          : null,
     }),
     today: summarizeRecords('today', recordsToday, {
       labelZh: '今日',
@@ -480,25 +484,36 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
       periodRangeEn: formatMonthDay(now, false),
       elapsedDays: 1,
       totalDays: 1,
-      projectedFraction: null,
     }),
     week: summarizeRecords('week', recordsWeek, {
       labelZh: '本周',
       labelEn: 'This Week',
-      periodRangeZh: `${formatMonthDay(new Date(weekStartMs), true)} – ${formatMonthDay(new Date(weekEndMs), true)}`,
-      periodRangeEn: `${formatMonthDay(new Date(weekStartMs), false)} – ${formatMonthDay(new Date(weekEndMs), false)}`,
+      periodRangeZh: `${formatPeriodDateTime(new Date(weekStartMs), true)} – ${formatPeriodDateTime(new Date(weekEndMs), true)}`,
+      periodRangeEn: `${formatPeriodDateTime(new Date(weekStartMs), false)} – ${formatPeriodDateTime(new Date(weekEndMs), false)}`,
       elapsedDays: weekDays.elapsedDays,
       totalDays: weekDays.totalDays,
-      projectedFraction: weekFraction,
+      computeProjectedCostUSD: (cost) => {
+        if (fullWeekCostUSD !== null) return fullWeekCostUSD;
+        if (weekDays.elapsedDays >= 1 && cost > 0) {
+          return cost * (weekDays.totalDays / weekDays.elapsedDays);
+        }
+        return null;
+      },
     }),
     month: summarizeRecords('month', recordsMonth, {
-      labelZh: input.billingDay > 0 ? '账单周期' : '本月',
-      labelEn: input.billingDay > 0 ? 'Billing Cycle' : 'This Month',
-      periodRangeZh: `${formatMonthDay(monthBounds.start, true)} – ${formatMonthDay(monthBounds.end, true)}`,
-      periodRangeEn: `${formatMonthDay(monthBounds.start, false)} – ${formatMonthDay(monthBounds.end, false)}`,
+      labelZh: monthBounds ? '本月周期' : '近 30 天',
+      labelEn: monthBounds ? 'Billing Cycle' : 'Last 30 Days',
+      periodRangeZh: `${formatPeriodDateTime(new Date(monthStartMs), true)} – ${formatPeriodDateTime(new Date(monthEndMs), true)}`,
+      periodRangeEn: `${formatPeriodDateTime(new Date(monthStartMs), false)} – ${formatPeriodDateTime(new Date(monthEndMs), false)}`,
       elapsedDays: monthDays.elapsedDays,
       totalDays: monthDays.totalDays,
-      projectedFraction: monthFraction,
+      computeProjectedCostUSD: (cost) => {
+        if (fullWeekCostUSD !== null) return fullWeekCostUSD * weeksInMonth;
+        if (monthBounds !== null && monthDays.elapsedDays >= 1 && cost > 0) {
+          return cost * (monthDays.totalDays / monthDays.elapsedDays);
+        }
+        return null;
+      },
     }),
     all: summarizeRecords('all', input.records, {
       labelZh: '全部历史',
@@ -513,7 +528,6 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
           : formatDayKey(now),
       elapsedDays: allDays.elapsedDays,
       totalDays: allDays.totalDays,
-      projectedFraction: null,
     }),
   };
 

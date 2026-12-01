@@ -19,12 +19,16 @@ export type CollapsibleSectionId =
   | 'models'
   | 'sessions';
 
+export type BillingDaySource = 'mac_app' | 'plugin';
+
 export interface PreferencesPayload {
   language: Language;
   currency: Currency;
   billingDay: number;
   cnyRate: number;
   collapsedSections?: CollapsibleSectionId[];
+  billingDaySource?: BillingDaySource;
+  macAppBillingDay?: number;
 }
 
 export interface QuotaBucketPayload {

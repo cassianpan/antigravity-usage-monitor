@@ -13,6 +13,8 @@ export interface ResolvedPaths {
   cliLogDir: string;
   legacyMacLedgerPath: string | null;
   legacyMacSafetyAuditPath: string | null;
+  legacyMacQuotaCalibrationPath: string | null;
+  legacyMacPlistPath: string | null;
   pluginLedgerPath: string;
   pluginSafetyAuditPath: string;
   preferencesPath: string;
@@ -115,10 +117,18 @@ export function resolvePaths(options: PathResolverOptions = {}): ResolvedPaths {
     ? dedupePaths([env.AUM_DESKTOP_LOG_PATH])
     : dedupePaths(defaultDesktopLogs);
 
+  const explicitLegacyMacDir = env.AUM_LEGACY_MAC_DIR?.trim() || null;
   const legacyMacDir =
-    env.AUM_LEGACY_MAC_DIR?.trim() ||
+    explicitLegacyMacDir ||
     (platform === 'darwin'
       ? join(homeDir, 'Library', 'Application Support', 'AntigravityUsageMonitor')
+      : null);
+
+  const explicitPlistPath = env.AUM_LEGACY_MAC_PLIST_PATH?.trim() || null;
+  const legacyMacPlistPath =
+    explicitPlistPath ||
+    (platform === 'darwin' && !explicitLegacyMacDir
+      ? join(homeDir, 'Library', 'Preferences', 'com.cassian.antigravity-usage-monitor.plist')
       : null);
 
   return {
@@ -137,6 +147,10 @@ export function resolvePaths(options: PathResolverOptions = {}): ResolvedPaths {
     legacyMacSafetyAuditPath: legacyMacDir
       ? join(legacyMacDir, 'usage-monitor-safety-audit-v1.json')
       : null,
+    legacyMacQuotaCalibrationPath: legacyMacDir
+      ? join(legacyMacDir, 'usage-monitor-quota-calibration-v1.json')
+      : null,
+    legacyMacPlistPath,
     pluginLedgerPath: join(dataDir, 'usage-monitor-ledger-v1.json'),
     pluginSafetyAuditPath: join(dataDir, 'usage-monitor-safety-audit-v1.json'),
     preferencesPath: join(dataDir, 'preferences.json'),

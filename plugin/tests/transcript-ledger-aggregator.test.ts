@@ -19,6 +19,8 @@ test('resolvePaths resolves darwin, win32, and linux candidates accurately', () 
   assert.equal(mac.snapshotPath, '/Users/alice/.gemini/antigravity-cli/usage-monitor-snapshot.json');
   assert.ok(mac.desktopDbCandidates[0].includes('Library/Application Support/Antigravity/conversation_summaries.db'));
   assert.ok(mac.legacyMacLedgerPath?.includes('AntigravityUsageMonitor/usage-monitor-ledger-v1.json'));
+  assert.ok(mac.legacyMacPlistPath?.includes('Library/Preferences/com.cassian.antigravity-usage-monitor.plist'));
+  assert.ok(mac.legacyMacQuotaCalibrationPath?.includes('AntigravityUsageMonitor/usage-monitor-quota-calibration-v1.json'));
 
   const win = resolvePaths({
     platform: 'win32',
@@ -28,6 +30,7 @@ test('resolvePaths resolves darwin, win32, and linux candidates accurately', () 
   assert.ok(win.brainDir.includes('.gemini'));
   assert.ok(win.desktopDbCandidates[0].includes('Antigravity'));
   assert.equal(win.legacyMacLedgerPath, null);
+  assert.equal(win.legacyMacPlistPath, null);
 
   const linux = resolvePaths({
     platform: 'linux',
@@ -36,6 +39,7 @@ test('resolvePaths resolves darwin, win32, and linux candidates accurately', () 
   });
   assert.ok(linux.desktopDbCandidates[0].includes('.config/Antigravity/conversation_summaries.db'));
   assert.equal(linux.legacyMacLedgerPath, null);
+  assert.equal(linux.legacyMacPlistPath, null);
 });
 
 test('TranscriptIndex parses incrementally, backfills leading unknown model, refuses symlinks, and strips prompts', () => {

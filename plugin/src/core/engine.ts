@@ -7,6 +7,7 @@ import type {
 } from '../shared/types.ts';
 import { aggregateUsage } from './aggregator.ts';
 import { compactTokens, formatMoney, formatPercentage } from './formatting.ts';
+import { readRegularFileLimited } from './fsSafe.ts';
 import { UsageLedger } from './ledger.ts';
 import { resolvePaths, type PathResolverOptions, type ResolvedPaths } from './paths.ts';
 import { PreferencesStore, type PreferencesPatch } from './preferences.ts';
@@ -16,6 +17,35 @@ import { SafetyAuditMonitor } from './safetyAudit.ts';
 import { TranscriptIndex } from './transcript.ts';
 
 export const PLUGIN_VERSION = '0.2.0';
+
+function readLegacyCalibrationPriorCostUSD(
+  calibrationPath: string | null,
+  email: string | null,
+): number | null {
+  if (!calibrationPath) return null;
+  const read = readRegularFileLimited(calibrationPath, 2 * 1024 * 1024);
+  if (!read) return null;
+  try {
+    const parsed: unknown = JSON.parse(read.data.toString('utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const obj = parsed as Record<string, unknown>;
+    if (obj.version !== 1 || !obj.windows || typeof obj.windows !== 'object' || Array.isArray(obj.windows)) {
+      return null;
+    }
+    const windows = obj.windows as Record<string, unknown>;
+    const normalized = (email ?? '').trim().toLowerCase() || 'default';
+    const preferredKey = `${normalized}|weekly`;
+    const candidate =
+      windows[preferredKey] ??
+      windows['default|weekly'] ??
+      (Object.keys(windows).length === 1 ? Object.values(windows)[0] : null);
+    if (!candidate || typeof candidate !== 'object') return null;
+    const prior = (candidate as Record<string, unknown>).priorCostUSD;
+    return typeof prior === 'number' && Number.isFinite(prior) && prior > 0 ? prior : null;
+  } catch {
+    return null;
+  }
+}
 
 export interface BuildDashboardOptions {
   viewMode: ViewMode;
@@ -49,7 +79,10 @@ export class UsageMonitorEngine {
       ledgerPath: this.paths.pluginSafetyAuditPath,
       legacyReadOnlyPath: this.paths.legacyMacSafetyAuditPath,
     });
-    this.preferencesStore = new PreferencesStore(this.paths.preferencesPath);
+    this.preferencesStore = new PreferencesStore(this.paths.preferencesPath, {
+      macPlistPath: this.paths.legacyMacPlistPath,
+      platform: this.paths.platform,
+    });
   }
 
   public getPreferences(now?: Date): Preferences {
@@ -77,12 +110,21 @@ export class UsageMonitorEngine {
       now,
     });
 
+    const macDefaults = this.preferencesStore.getMacAppDefaults();
+    const savedFullWeekCostUSD =
+      macDefaults?.savedFullWeekCostUSD ??
+      readLegacyCalibrationPriorCostUSD(
+        this.paths.legacyMacQuotaCalibrationPath,
+        quotaCtx.payload.email,
+      );
+
     const agg = aggregateUsage({
       records: scanResult.records,
       now,
       officialFiveHourResetMs: quotaCtx.primaryFiveHourResetMs,
       officialWeeklyResetMs: quotaCtx.primaryWeeklyResetMs,
       billingDay: prefs.billingDay,
+      savedFullWeekCostUSD,
       conversationsById: agentInfo.conversationsById,
       snapshotConversationId: quotaCtx.snapshotConversationId,
       snapshotConversationTitle: quotaCtx.snapshotConversationTitle,
