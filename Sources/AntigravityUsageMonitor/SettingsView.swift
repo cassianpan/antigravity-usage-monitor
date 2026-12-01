@@ -45,6 +45,7 @@ struct SettingsView: View {
         .onAppear {
             preferences.syncLaunchAtLoginStatus()
             NotificationManager.shared.refreshAuthorizationStatus()
+            store.refreshPluginStatus()
         }
     }
 
@@ -66,6 +67,9 @@ struct SettingsView: View {
         let active = preferences.selectedSettingsTab == tab
         return Button {
             guard preferences.selectedSettingsTab != tab else { return }
+            if tab == .general {
+                store.refreshPluginStatus()
+            }
             if reduceMotion {
                 preferences.selectedSettingsTab = tab
             } else {
@@ -753,6 +757,10 @@ struct SettingsView: View {
 
             Hairline()
 
+            antigravityPluginSection(zh: zh)
+
+            Hairline()
+
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
@@ -924,6 +932,153 @@ struct SettingsView: View {
                         .controlSize(.small)
                         .tint(Palette.accent)
                 }
+            }
+        }
+    }
+
+    private func antigravityPluginSection(zh: Bool) -> some View {
+        let status = store.pluginStatus
+        let statusText: String = {
+            if !status.isInstalled {
+                if status.isBundledAvailable, let bundled = status.bundledVersion, !bundled.isEmpty {
+                    return zh ? "未安装（内置 v\(bundled)）" : "Not installed (bundled v\(bundled))"
+                }
+                return zh ? "未安装（当前构建未内置插件包）" : "Not installed (plugin bundle not included in this build)"
+            }
+            if status.needsUpdate, let bundled = status.bundledVersion, !bundled.isEmpty {
+                let currentText = status.installedVersion.map { "v\($0)" } ?? (zh ? "旧版本" : "older")
+                return zh
+                    ? "已安装 \(currentText) · 发现内置新版本 v\(bundled) 可更新"
+                    : "Installed \(currentText) · Bundled v\(bundled) update available"
+            }
+            if let installed = status.installedVersion, !installed.isEmpty {
+                return zh ? "已安装 v\(installed)" : "Installed v\(installed)"
+            }
+            return zh ? "已安装" : "Installed"
+        }()
+
+        let statusColor: Color = {
+            if status.needsUpdate {
+                return Palette.accent
+            }
+            if status.isInstalled {
+                return Palette.safeGreen
+            }
+            return Palette.tertiary
+        }()
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(zh ? "Antigravity 插件" : "Antigravity plugin")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Palette.text)
+
+                    Text(statusText)
+                        .font(.system(size: 11))
+                        .foregroundStyle(statusColor)
+
+                    Text(zh
+                         ? "侧边栏全屏看板与对话查询，安装后 Antigravity 自动热加载，无需重启"
+                         : "Sidebar dashboard and in-chat queries. Hot-loads in Antigravity without restart.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Palette.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 10)
+
+                HStack(spacing: 8) {
+                    if status.isInstalled {
+                        Button {
+                            store.uninstallPlugin()
+                        } label: {
+                            Text(zh ? "卸载" : "Uninstall")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(Palette.secondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Palette.controlSurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.isManagingPlugin)
+                    }
+
+                    if !status.isInstalled || status.needsUpdate {
+                        let primaryTitle: String = {
+                            if store.isManagingPlugin {
+                                return status.isInstalled
+                                    ? (zh ? "更新中…" : "Updating…")
+                                    : (zh ? "安装中…" : "Installing…")
+                            }
+                            return status.isInstalled
+                                ? (zh ? "更新插件" : "Update plugin")
+                                : (zh ? "一键安装插件" : "Install plugin")
+                        }()
+                        Button {
+                            store.installOrUpdatePlugin()
+                        } label: {
+                            Text(primaryTitle)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(status.isBundledAvailable ? Color(hex: 0x0A1930) : Palette.tertiary)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 5)
+                                .background(
+                                    status.isBundledAvailable ? Palette.accent : Palette.controlSurface,
+                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!status.isBundledAvailable || store.isManagingPlugin)
+                    } else if status.isBundledAvailable {
+                        Button {
+                            store.installOrUpdatePlugin()
+                        } label: {
+                            Text(store.isManagingPlugin ? (zh ? "更新中…" : "Updating…") : (zh ? "重新安装" : "Reinstall"))
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(Palette.text)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Palette.controlSurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.75)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.isManagingPlugin)
+                    }
+                }
+            }
+
+            if !status.nodeAvailable {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Palette.warning)
+                        .padding(.top, 1)
+                    Text(zh
+                         ? "未检测到 Node.js，仍可先安装插件；在 Antigravity 中运行插件需要 Node.js 20+。"
+                         : "Node.js was not detected. You can still install now; running the plugin in Antigravity requires Node.js 20+.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Palette.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Palette.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+
+            if let feedback = store.pluginFeedback, !feedback.isEmpty {
+                Text(feedback)
+                    .font(.system(size: 11))
+                    .foregroundStyle(store.pluginFeedbackIsError ? Palette.critical : Palette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }

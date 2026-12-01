@@ -71,6 +71,7 @@ final class UsageMonitorStore {
     private let silentSyncer: SilentCLISyncer
     private let updateChecker: UpdateChecker
     let bridgeInstaller: StatusLineBridgeInstaller
+    let pluginInstaller: AntigravityPluginInstaller
     let preferences: AppPreferences
 
     var localReport: LocalUsageReport = LocalUsageReport()
@@ -78,6 +79,10 @@ final class UsageMonitorStore {
     var officialReport: OfficialQuotaReport = OfficialQuotaReport()
     var weeklyCapacityEstimate: QuotaCapacityEstimate? = nil
     var bridgeStatus: BridgeStatus = .notInstalled(existingCommand: nil)
+    var pluginStatus: AntigravityPluginStatus
+    var isManagingPlugin: Bool = false
+    var pluginFeedback: String? = nil
+    var pluginFeedbackIsError: Bool = false
     var runningProcesses: [RunningProcessInfo] = []
     var runningAgents: RunningAgentSummary = .empty
     var terminatingProcessIds: Set<Int32> = []
@@ -147,6 +152,8 @@ final class UsageMonitorStore {
     @ObservationIgnored private var agentPollTick: Int = 0
     @ObservationIgnored private var loginTerminalWatchTask: Task<Void, Never>?
     @ObservationIgnored private var uninstallBridgeTask: Task<Void, Never>?
+    @ObservationIgnored private var pluginActionTask: Task<Void, Never>?
+    @ObservationIgnored private var pluginStatusTask: Task<Void, Never>?
     @ObservationIgnored private var directoryWatcher: (any DispatchSourceFileSystemObject)?
     @ObservationIgnored private var lastObservedSnapshotSignature: String? = nil
     @ObservationIgnored private var watcherProbeTask: Task<Void, Never>?
@@ -175,7 +182,8 @@ final class UsageMonitorStore {
     init(
         preferences: AppPreferences,
         brainDirectory: URL = TranscriptIndex.defaultBrainDirectory,
-        cliConfigDirectory: URL = StatusLineBridgeInstaller.defaultCLIConfigDirectory
+        cliConfigDirectory: URL = StatusLineBridgeInstaller.defaultCLIConfigDirectory,
+        pluginInstaller: AntigravityPluginInstaller = AntigravityPluginInstaller()
     ) {
         self.preferences = preferences
         // Store durable ledger & quota calibration under ~/Library/Application Support/AntigravityUsageMonitor/
@@ -190,11 +198,22 @@ final class UsageMonitorStore {
         self.safetyAuditMonitor = SafetyAuditMonitor()
         self.runningAgentDetector = RunningAgentDetector()
         self.bridgeInstaller = StatusLineBridgeInstaller(cliConfigDirectory: cliConfigDirectory)
+        self.pluginInstaller = pluginInstaller
+        self.pluginStatus = AntigravityPluginStatus(
+            isInstalled: false,
+            installedVersion: nil,
+            bundledVersion: nil,
+            isBundledAvailable: false,
+            needsUpdate: false,
+            nodeAvailable: true,
+            installPath: pluginInstaller.installDirectory.path
+        )
         self.silentSyncer = SilentCLISyncer(snapshotURL: bridgeInstaller.snapshotURL, evaluator: quotaEvaluator)
         self.updateChecker = UpdateChecker()
 
         ExchangeRates.shared.refreshIfStale()
         refreshNow()
+        refreshPluginStatus()
         startTimer()
         startAgentPollTimer()
         startSnapshotWatcher()
@@ -613,6 +632,10 @@ final class UsageMonitorStore {
         loginTerminalWatchTask = nil
         uninstallBridgeTask?.cancel()
         uninstallBridgeTask = nil
+        pluginActionTask?.cancel()
+        pluginActionTask = nil
+        pluginStatusTask?.cancel()
+        pluginStatusTask = nil
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil
@@ -916,6 +939,112 @@ final class UsageMonitorStore {
                 self.bridgeFeedback = zh
                     ? "卸载失败：\(error.localizedDescription)"
                     : "Uninstall failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func refreshPluginStatus() {
+        let installer = pluginInstaller
+        pluginStatusTask?.cancel()
+        pluginStatusTask = Task { [weak self] in
+            let status = await Task.detached(priority: .utility) {
+                installer.status()
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.pluginStatus = status
+        }
+    }
+
+    func installOrUpdatePlugin() {
+        guard !isManagingPlugin else { return }
+        isManagingPlugin = true
+        pluginFeedback = nil
+        pluginFeedbackIsError = false
+        let installer = pluginInstaller
+        let zh = preferences.language.isChinese
+        let wasInstalled = pluginStatus.isInstalled
+
+        pluginActionTask?.cancel()
+        pluginActionTask = Task { [weak self] in
+            let outcome: Result<AntigravityPluginStatus, any Error> = await Task.detached(priority: .userInitiated) {
+                do {
+                    try installer.installOrUpdate()
+                    return .success(installer.status())
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+
+            guard !Task.isCancelled, let self else { return }
+            self.isManagingPlugin = false
+            switch outcome {
+            case .success(let updated):
+                self.pluginStatus = updated
+                self.pluginFeedbackIsError = false
+                let versionSuffix = updated.installedVersion.map { " v\($0)" } ?? ""
+                if wasInstalled {
+                    self.pluginFeedback = zh
+                        ? "插件已更新至\(versionSuffix)，Antigravity 将自动热加载，无需重启。"
+                        : "Plugin updated to\(versionSuffix). Antigravity will hot-reload automatically."
+                } else {
+                    self.pluginFeedback = zh
+                        ? "插件\(versionSuffix) 已安装，Antigravity 将自动热加载，无需重启。"
+                        : "Plugin\(versionSuffix) installed. Antigravity will hot-reload automatically."
+                }
+            case .failure(let error):
+                self.pluginFeedbackIsError = true
+                let detail: String
+                if let pluginError = error as? AntigravityPluginInstallerError {
+                    detail = pluginError.localizedMessage(zh: zh)
+                } else {
+                    detail = error.localizedDescription
+                }
+                self.pluginFeedback = zh
+                    ? "安装失败：\(detail)"
+                    : "Installation failed: \(detail)"
+            }
+        }
+    }
+
+    func uninstallPlugin() {
+        guard !isManagingPlugin else { return }
+        isManagingPlugin = true
+        pluginFeedback = nil
+        pluginFeedbackIsError = false
+        let installer = pluginInstaller
+        let zh = preferences.language.isChinese
+
+        pluginActionTask?.cancel()
+        pluginActionTask = Task { [weak self] in
+            let outcome: Result<AntigravityPluginStatus, any Error> = await Task.detached(priority: .userInitiated) {
+                do {
+                    try installer.uninstall()
+                    return .success(installer.status())
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+
+            guard !Task.isCancelled, let self else { return }
+            self.isManagingPlugin = false
+            switch outcome {
+            case .success(let updated):
+                self.pluginStatus = updated
+                self.pluginFeedbackIsError = false
+                self.pluginFeedback = zh
+                    ? "已卸载 Antigravity 插件（用户偏好与历史账本已保留）。"
+                    : "Uninstalled Antigravity plugin (plugin data preserved)."
+            case .failure(let error):
+                self.pluginFeedbackIsError = true
+                let detail: String
+                if let pluginError = error as? AntigravityPluginInstallerError {
+                    detail = pluginError.localizedMessage(zh: zh)
+                } else {
+                    detail = error.localizedDescription
+                }
+                self.pluginFeedback = zh
+                    ? "卸载失败：\(detail)"
+                    : "Uninstall failed: \(detail)"
             }
         }
     }

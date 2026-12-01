@@ -24,3 +24,74 @@ jobs:
 
       - name: Build and verify self-signed .app
         run: make app
+
+  plugin-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install plugin server dependencies
+        working-directory: plugin
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Install plugin UI dependencies
+        working-directory: plugin/ui
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Typecheck and test plugin server
+        working-directory: plugin
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Typecheck and test plugin UI
+        working-directory: plugin/ui
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Build plugin server and UI bundles
+        run: |
+          npm --prefix plugin run build:server
+          npm --prefix plugin/ui run build
+
+      - name: Verify built plugin artifacts and CSP compliance
+        run: |
+          test -s plugin/dist/server.mjs
+          test -s plugin/dist/app.html
+          node --check plugin/dist/server.mjs
+          node <<'NODE'
+          const fs = require("node:fs");
+          const manifest = JSON.parse(fs.readFileSync("plugin/plugin.json", "utf8"));
+          const mcp = JSON.parse(fs.readFileSync("plugin/mcp_config.json", "utf8"));
+          if (!manifest.name || !manifest.version) {
+            throw new Error("plugin.json missing name or version");
+          }
+          if (!mcp.mcpServers || Object.keys(mcp.mcpServers).length === 0) {
+            throw new Error("mcp_config.json missing mcpServers");
+          }
+          const html = fs.readFileSync("plugin/dist/app.html", "utf8");
+          if (Buffer.byteLength(html, "utf8") >= 512 * 1024) {
+            throw new Error("plugin/dist/app.html exceeds 500KB limit");
+          }
+          if (/<(?:script|link)\b[^>]*\b(?:src|href)\s*=\s*["']https?:\/\//i.test(html)) {
+            throw new Error("plugin/dist/app.html must not contain external script/link URLs");
+          }
+          console.log("Plugin artifacts verified:", manifest.name, manifest.version, "app.html bytes:", Buffer.byteLength(html, "utf8"));
+          NODE

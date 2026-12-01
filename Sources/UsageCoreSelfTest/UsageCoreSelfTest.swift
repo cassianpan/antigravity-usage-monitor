@@ -1035,6 +1035,143 @@ struct UsageCoreSelfTest {
             check(files.contains(where: { $0.hasPrefix("corrupt.json.corrupt-") }), "Corrupt backup file created")
         }
 
+        runner.runCase("S6: PricingCatalog matches all parityCases in shared/pricing-catalog.json") {
+            struct SharedCatalog: Decodable {
+                struct ParityCase: Decodable {
+                    let model: String
+                    let at: String
+                    let unpriced: Bool?
+                    let input: Double?
+                    let cacheRead: Double?
+                    let output: Double?
+                    let longContextThreshold: Int?
+                    let longInput: Double?
+                    let longCacheRead: Double?
+                    let longOutput: Double?
+                }
+                let version: Int
+                let parityCases: [ParityCase]
+            }
+
+            let fileBased = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("shared/pricing-catalog.json", isDirectory: false)
+            let catalogURL = FileManager.default.fileExists(atPath: fileBased.path)
+                ? fileBased
+                : URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+                    .appendingPathComponent("shared/pricing-catalog.json", isDirectory: false)
+
+            check(FileManager.default.fileExists(atPath: catalogURL.path), "shared/pricing-catalog.json must exist at \(catalogURL.path)")
+            let data = try Data(contentsOf: catalogURL)
+            let shared = try JSONDecoder().decode(SharedCatalog.self, from: data)
+            check(shared.version == 1 && shared.parityCases.count >= 25, "Expected >= 25 parity cases in shared/pricing-catalog.json")
+
+            let catalog = PricingCatalog.default
+            for (idx, item) in shared.parityCases.enumerated() {
+                guard let date = ISO8601DateParser.parse(item.at) else {
+                    check(false, "Parity case #\(idx) has invalid ISO8601 date \(item.at)")
+                    continue
+                }
+                let actual = catalog.price(for: item.model, at: date)
+                if item.unpriced == true {
+                    check(actual == nil, "Parity case #\(idx) (\(item.model)) must be unpriced")
+                    continue
+                }
+                guard let price = actual else {
+                    check(false, "Parity case #\(idx) (\(item.model) @ \(item.at)) returned nil")
+                    continue
+                }
+                check(abs(price.inputPerMillion - (item.input ?? -1)) < 1e-9, "Parity #\(idx) (\(item.model)) input mismatch")
+                check(abs(price.cacheReadPerMillion - (item.cacheRead ?? -1)) < 1e-9, "Parity #\(idx) (\(item.model)) cacheRead mismatch")
+                check(abs(price.outputPerMillion - (item.output ?? -1)) < 1e-9, "Parity #\(idx) (\(item.model)) output mismatch")
+                check(price.longContextThreshold == item.longContextThreshold, "Parity #\(idx) (\(item.model)) longContextThreshold mismatch")
+                if item.longContextThreshold != nil {
+                    check(abs((price.longInputPerMillion ?? -1) - (item.longInput ?? -2)) < 1e-9, "Parity #\(idx) (\(item.model)) longInput mismatch")
+                    check(abs((price.longCacheReadPerMillion ?? -1) - (item.longCacheRead ?? -2)) < 1e-9, "Parity #\(idx) (\(item.model)) longCacheRead mismatch")
+                    check(abs((price.longOutputPerMillion ?? -1) - (item.longOutput ?? -2)) < 1e-9, "Parity #\(idx) (\(item.model)) longOutput mismatch")
+                } else {
+                    check(price.longInputPerMillion == nil && price.longCacheReadPerMillion == nil && price.longOutputPerMillion == nil, "Parity #\(idx) (\(item.model)) unexpected long rates")
+                }
+            }
+        }
+
+        runner.runCase("S7: AntigravityPluginInstaller install, atomic update, permissions, symlink guard, and uninstall") {
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory.appendingPathComponent("aum-selftest-plugin-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tmp) }
+
+            func buildMockBundle(at root: URL, version: String, marker: String) throws {
+                try fm.createDirectory(at: root.appendingPathComponent("dist", isDirectory: true), withIntermediateDirectories: true)
+                try fm.createDirectory(at: root.appendingPathComponent("assets", isDirectory: true), withIntermediateDirectories: true)
+                try fm.createDirectory(at: root.appendingPathComponent("skills/usage-monitor", isDirectory: true), withIntermediateDirectories: true)
+                try "{\"name\":\"antigravity-usage-monitor\",\"version\":\"\(version)\"}\n"
+                    .write(to: root.appendingPathComponent("plugin.json"), atomically: true, encoding: .utf8)
+                try "{\"mcpServers\":{\"usage\":{\"command\":\"node\",\"args\":[\"${PLUGIN_ROOT}/dist/server.mjs\"]}}}\n"
+                    .write(to: root.appendingPathComponent("mcp_config.json"), atomically: true, encoding: .utf8)
+                try marker.write(to: root.appendingPathComponent("dist/server.mjs"), atomically: true, encoding: .utf8)
+                try "<!doctype html><html></html>\n".write(to: root.appendingPathComponent("dist/app.html"), atomically: true, encoding: .utf8)
+                try "<svg></svg>\n".write(to: root.appendingPathComponent("assets/logo.svg"), atomically: true, encoding: .utf8)
+                try "# Skill\n".write(to: root.appendingPathComponent("skills/usage-monitor/SKILL.md"), atomically: true, encoding: .utf8)
+            }
+
+            let pluginsDir = tmp.appendingPathComponent(".gemini/config/plugins", isDirectory: true)
+            let targetDir = pluginsDir.appendingPathComponent("antigravity-usage-monitor", isDirectory: true)
+            let bundleV1 = tmp.appendingPathComponent("bundle-v1", isDirectory: true)
+            let bundleV2 = tmp.appendingPathComponent("bundle-v2", isDirectory: true)
+            try buildMockBundle(at: bundleV1, version: "0.2.0", marker: "// v0.2.0")
+            try buildMockBundle(at: bundleV2, version: "0.2.1", marker: "// v0.2.1")
+
+            let inst1 = AntigravityPluginInstaller(installDirectory: targetDir, bundledSourceDirectory: bundleV1)
+            let s0 = inst1.status()
+            check(!s0.isInstalled && s0.isBundledAvailable && s0.bundledVersion == "0.2.0" && !s0.needsUpdate, "Initial plugin status mismatch")
+
+            try inst1.installOrUpdate()
+            let s1 = inst1.status()
+            check(s1.isInstalled && s1.installedVersion == "0.2.0" && !s1.needsUpdate, "Post-install status mismatch")
+
+            let parentPerms = (try fm.attributesOfItem(atPath: pluginsDir.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0
+            let targetPerms = (try fm.attributesOfItem(atPath: targetDir.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0
+            check((parentPerms & 0o777) == 0o700 && (targetPerms & 0o777) == 0o700, "Plugin parent & target directories must be 0700")
+
+            let inst2 = AntigravityPluginInstaller(installDirectory: targetDir, bundledSourceDirectory: bundleV2)
+            let s2Before = inst2.status()
+            check(s2Before.isInstalled && s2Before.needsUpdate && s2Before.bundledVersion == "0.2.1", "Should detect bundled update 0.2.0 -> 0.2.1")
+            try inst2.installOrUpdate()
+            let s2After = inst2.status()
+            check(s2After.isInstalled && s2After.installedVersion == "0.2.1" && !s2After.needsUpdate, "Post-update status mismatch")
+            let updatedServer = try String(contentsOf: targetDir.appendingPathComponent("dist/server.mjs"), encoding: .utf8)
+            check(updatedServer == "// v0.2.1", "Updated server.mjs content mismatch")
+
+            // Sibling plugin must survive uninstall
+            let sibling = pluginsDir.appendingPathComponent("other-plugin", isDirectory: true)
+            try fm.createDirectory(at: sibling, withIntermediateDirectories: true)
+            try inst2.uninstall()
+            check(!inst2.status().isInstalled && fm.fileExists(atPath: sibling.path), "Uninstall must remove only target plugin")
+
+            // Symlink attack rejection
+            let decoy = tmp.appendingPathComponent("decoy", isDirectory: true)
+            try fm.createDirectory(at: decoy, withIntermediateDirectories: true)
+            try fm.createSymbolicLink(at: targetDir, withDestinationURL: decoy)
+            var rejectedInstall = false
+            do {
+                try inst2.installOrUpdate()
+            } catch AntigravityPluginInstallerError.symlinkRejected {
+                rejectedInstall = true
+            }
+            check(rejectedInstall, "installOrUpdate must reject symlink target")
+
+            var rejectedUninstall = false
+            do {
+                try inst2.uninstall()
+            } catch AntigravityPluginInstallerError.symlinkRejected {
+                rejectedUninstall = true
+            }
+            check(rejectedUninstall && fm.fileExists(atPath: decoy.path), "uninstall must reject symlink target without touching decoy")
+        }
+
         print("Summary: \(runner.passed) assertions passed, \(runner.failed) failed.")
         if runner.failed > 0 {
             exit(1)
