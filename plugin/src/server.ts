@@ -21,8 +21,9 @@ import {
 } from './core/engine.ts';
 import type { PathResolverOptions } from './core/paths.ts';
 
-export const DASHBOARD_RESOURCE_URI = 'ui://antigravity-usage-monitor/dashboard-v5.html';
+export const DASHBOARD_RESOURCE_URI = 'ui://antigravity-usage-monitor/dashboard-v6.html';
 const LEGACY_DASHBOARD_RESOURCE_URIS = new Set([
+  'ui://antigravity-usage-monitor/dashboard-v5.html',
   'ui://antigravity-usage-monitor/dashboard-v4.html',
   'ui://antigravity-usage-monitor/dashboard-v3.html',
   'ui://antigravity-usage-monitor/dashboard-v2.html',
@@ -87,7 +88,7 @@ const FALLBACK_APP_HTML = `<!doctype html>
       margin: 0;
       padding: 16px;
       font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
-      background: var(--color-background-primary, #ffffff);
+      background: transparent;
       color: var(--color-text-primary, #1f1f1f);
       font-size: 13px;
       line-height: 1.5;
