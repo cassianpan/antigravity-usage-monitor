@@ -71,6 +71,8 @@ Built with pure Swift 6 + SwiftUI + AppKit for macOS 15+ (Apple Silicon). Zero t
 
 ## Screenshots
 
+### macOS Menu Bar App
+
 <table>
 <tr>
 <td width="44%" align="center" valign="top">
@@ -80,6 +82,21 @@ Built with pure Swift 6 + SwiftUI + AppKit for macOS 15+ (Apple Silicon). Zero t
 <td width="56%" align="center" valign="top">
 <img src="docs/images/en/settings.png" alt="Antigravity Usage Monitor settings"><br>
 <sub><b>Settings › Menu Bar</b> · live preview and one-click column toggles</sub>
+</td>
+</tr>
+</table>
+
+### Antigravity Plugin (MCP App · Cross-Platform)
+
+<table>
+<tr>
+<td width="34%" align="center" valign="top">
+<img src="docs/images/en/plugin-sidebar.png" alt="Antigravity Plugin side pane"><br>
+<sub><b>Auxiliary Side Pane (aux_pane)</b> · current session cost split, safe lines & frosted hover tips</sub>
+</td>
+<td width="66%" align="center" valign="top">
+<img src="docs/images/en/plugin-dashboard.png" alt="Antigravity Plugin full-page dashboard"><br>
+<sub><b>Full-Page Dashboard (global)</b> · fixed 356px rail + focused session inspector & sortable session table</sub>
 </td>
 </tr>
 </table>

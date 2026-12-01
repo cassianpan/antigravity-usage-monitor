@@ -71,6 +71,8 @@
 
 ## 界面预览
 
+### macOS 菜单栏客户端
+
 <table>
 <tr>
 <td width="44%" align="center" valign="top">
@@ -80,6 +82,21 @@
 <td width="56%" align="center" valign="top">
 <img src="docs/images/zh/settings.png" alt="Antigravity Usage Monitor 设置窗口"><br>
 <sub><b>设置 › 菜单栏</b> · 实时菜单栏预览与一键点击开关列</sub>
+</td>
+</tr>
+</table>
+
+### Antigravity 插件（MCP App · 跨平台）
+
+<table>
+<tr>
+<td width="34%" align="center" valign="top">
+<img src="docs/images/zh/plugin-sidebar.png" alt="Antigravity 插件右侧辅助面板"><br>
+<sub><b>右侧辅助面板（aux_pane）</b> · 当前会话三项拆解、安全线与半透明毛玻璃气泡</sub>
+</td>
+<td width="66%" align="center" valign="top">
+<img src="docs/images/zh/plugin-dashboard.png" alt="Antigravity 插件全屏双栏看板"><br>
+<sub><b>全屏双栏看板（global）</b> · 左侧 356px 原生轨道 + 右侧焦点会话与可排序会话明细表</sub>
 </td>
 </tr>
 </table>

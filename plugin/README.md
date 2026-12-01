@@ -5,7 +5,22 @@
 - **纯本地只读**：不修改 `~/.gemini/antigravity-cli/settings.json`，不调用私有接口，不做网络请求。
 - **隐私安全**：仅处理时间戳、模型名、Token 数量、会话标题与白名单规则标签，不读取也不持久化任何对话正文或命令原文。
 - **费用口径**：所有金额均为按公开模型单价折算的**估算等值 API 费用（Estimated API-equivalent cost）**。
-- **数据隔离**：插件账本与偏好设置仅保存在 Antigravity 分配的 `${PLUGIN_DATA}` 目录；在 macOS 上若检测到菜单栏 App 的历史账本，仅以**只读合并**方式兼容历史数据。
+- **数据隔离**：插件账本与偏好设置保存在 Antigravity 分配的 `${PLUGIN_DATA}` 目录；在 macOS 上自动只读合并菜单栏客户端的历史账本，并实时继承客户端的账单日、语言、币种、汇率与周配额校准基准。
+
+## 界面预览
+
+<table>
+<tr>
+<td width="34%" align="center" valign="top">
+<img src="../docs/images/zh/plugin-sidebar.png" alt="Antigravity 插件右侧辅助面板"><br>
+<sub><b>右侧辅助面板（aux_pane）</b> · 当前会话三项拆解与毛玻璃悬停气泡</sub>
+</td>
+<td width="66%" align="center" valign="top">
+<img src="../docs/images/zh/plugin-dashboard.png" alt="Antigravity 插件全屏双栏看板"><br>
+<sub><b>全屏双栏看板（global）</b> · 左侧 356px 轨道 + 右侧焦点会话与可排序会话表</sub>
+</td>
+</tr>
+</table>
 
 ## 前置要求
 
@@ -65,7 +80,9 @@ npm run install:local
 antigravity-usage-monitor/
 ├── plugin.json
 ├── mcp_config.json
-├── assets/logo.svg
+├── assets/
+│   ├── brand-logo.svg
+│   └── logo.svg
 ├── skills/usage-monitor/SKILL.md
 └── dist/
     ├── server.mjs

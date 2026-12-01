@@ -11,9 +11,18 @@
 
 ### 新增
 
-- **跨平台 Antigravity 插件与 MCP App（`plugin/`，支持 macOS / Windows / Linux）**：新增基于 TypeScript / Node.js 单文件打包的零运行时依赖插件（`dist/server.mjs` + 自包含单文件 `dist/app.html`），在 Antigravity 内同时提供**左侧栏全屏双栏看板（`global`）**、**右侧辅助面板（`aux_pane`）**与**对话内联卡片 + `usage-monitor` Skill**（支持 `open_usage_dashboard`、`get_usage_summary`、`get_session_usage`、`get_quota_and_audit`）。界面采用延续 macOS 面板的极简分隔流风格并自动跟随宿主明暗主题，支持单会话估算开销排行与实时搜索、周期花费与 14 天趋势、模型拆解，并在检测到本地数据时自动展示官方 `statusLine` 配额安全线、后台审查损耗与运行中 Agent（100% 纯本地只读，绝不改写 `settings.json`、绝不回传对话正文）。
-- **macOS 客户端离线一键安装与第三方客户端对接规范**：将零依赖插件包内置于 `.app/Contents/Resources/AntigravityPlugin/`，在「**设置 › 通用 › Antigravity 插件**」新增状态检测、`node` 环境提示与离线一键安装 / 更新 / 卸载（防符号链接 + 同目录原子替换写入 `~/.gemini/config/plugins/antigravity-usage-monitor/`，安装即热加载）；GitHub Release 同步产出独立 `AntigravityUsageMonitor-Plugin-<version>.zip` 与校验和，并在 `plugin/README.md` 提供社区 Windows 客户端一键安装对接规范。
-- **共享模型价目表与双端一致性门禁**：新增 `shared/pricing-catalog.json` 作为唯一价目源，CI 自动逐条核验 Swift `PricingCatalog` 与插件 TS 引擎的费率、日期生效节点与长上下文阶梯价完全一致。
+- **跨平台 Antigravity 原生插件与 MCP App（`plugin/`，支持 macOS / Windows / Linux）**
+  - 单文件零运行时依赖构建（`dist/server.mjs` + 单文件内联 `dist/app.html`），同时挂载 **左侧栏全屏双栏看板（`global`）**、**右侧辅助面板（`aux_pane`）**、**对话内联卡片**与 **`usage-monitor` Skill**（暴露 `open_usage_dashboard`、`get_usage_summary`、`get_session_usage`、`get_quota_and_audit` 4 个只读工具）。
+  - **双形态原生界面与透明底色**：面板透明融入 Antigravity 宿主侧边栏与页签底色，吸顶栏与表头采用半透明毛玻璃；窄侧边栏顶部直出**当前会话**（三色圆点 Token 与分项费用拆解、缓存省费进度条），宽屏采用**左侧固定 `356px` 原生比例轨道 + 右侧焦点会话拆解与多列可排序会话明细表**，打开期间每 30 秒静默增量刷新。
+  - **顶层会话自动识别与双向会话 ID 定位**：自动优先锁定顶层主会话（`nestingDepth = 0`），点击任意短 ID 一键复制完整 `conversationId`，支持在窄栏切换抽屉或宽屏搜索框直接粘贴完整 UUID、8 位短 ID 或 `conversation://` 链接跳转锁定。
+  - **自适应半透明毛玻璃数据气泡**：对齐 macOS 客户端 `TipBubble` 交互（`140ms` 延迟、`600ms` 连续扫动瞬时切换与视口防贴边裁剪），覆盖 **近 14 天单日柱图**、**后台审查 `S1/S2/S3` 完整明细**、**按模型分项拆解**与**满额预计推算口径** 4 处高信息密度位置。
+- **macOS 客户端口径与偏好实时对齐**
+  - 插件在 macOS 下自动只读继承菜单栏客户端 `UserDefaults`（`cfprefsd` 实时同步账单日、跟随系统语言、展示币种、实时牌价、默认周期页签与周配额满额校准基准）；`本期消耗` 统一为 **`本月周期 / 本周期 / 每日`** 三栏与 **前 2 名模型 + `其他`** 100% 归并口径，`billingDay = 0` 对齐滚动近 30 天窗口。
+- **客户端离线一键安装、彻底卸载与第三方对接契约**
+  - macOS 应用包内置零依赖插件产物，在「**设置 › 通用 › Antigravity 插件**」提供 Node.js 环境检测、原子替换安装 / 更新与连带清理 `plugin_data` 缓存目录的彻底卸载；`server.mjs` 内置卸载自退守卫，适配 Antigravity 2.0 `⌘R（View → Reload）` 刷新提示。
+  - GitHub Release 同步发布独立跨平台插件包 `AntigravityUsageMonitor-Plugin-<version>.zip` 与 `SHA256SUMS.txt`，并在 `plugin/README.md` 附上 Windows / 第三方客户端一键安装对接规范。
+- **双端共享模型价目表与一致性门禁**
+  - 新增 `shared/pricing-catalog.json` 作为唯一价目源，CI 自动核验 Swift `PricingCatalog` 与插件 TypeScript 引擎的全部模型费率、生效日期切点与长上下文阶梯计价一致。
 
 ## [0.1.14] - 2026-11-30
 
