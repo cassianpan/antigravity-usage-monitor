@@ -986,16 +986,16 @@ final class UsageMonitorStore {
                 if wasInstalled {
                     self.pluginFeedback = isAntigravityOpen
                         ? (zh
-                            ? "插件已更新至\(versionSuffix)。请在 Antigravity 中执行 Developer: Reload Window 加载最新版本。"
-                            : "Plugin updated to\(versionSuffix). Run Developer: Reload Window in Antigravity to load the update.")
+                            ? "插件已更新至\(versionSuffix)。在 Antigravity 中按 ⌘R（View → Reload）或在 MCP Servers 点 ⋮ → Restart 加载最新版本。"
+                            : "Plugin updated to\(versionSuffix). Press ⌘R (View → Reload) or choose ⋮ → Restart in MCP Servers.")
                         : (zh
                             ? "插件已更新至\(versionSuffix)。"
                             : "Plugin updated to\(versionSuffix).")
                 } else {
                     self.pluginFeedback = isAntigravityOpen
                         ? (zh
-                            ? "插件\(versionSuffix) 已安装。对话工具下一轮生效；执行一次 Developer: Reload Window 即可显示侧边栏入口。"
-                            : "Plugin\(versionSuffix) installed. Tools activate next turn; run Developer: Reload Window to show the sidebar entry.")
+                            ? "插件\(versionSuffix) 已安装。对话工具下一轮生效；在 Antigravity 中按 ⌘R（View → Reload）即可显示侧边栏入口。"
+                            : "Plugin\(versionSuffix) installed. Tools activate next turn; press ⌘R (View → Reload) in Antigravity to show the sidebar entry.")
                         : (zh
                             ? "插件\(versionSuffix) 已安装，下次启动 Antigravity 自动生效。"
                             : "Plugin\(versionSuffix) installed and ready for Antigravity.")
@@ -1043,8 +1043,8 @@ final class UsageMonitorStore {
                 let isAntigravityOpen = self.runningProcesses.contains(where: { $0.name == "Antigravity" })
                 if isAntigravityOpen {
                     self.pluginFeedback = zh
-                        ? "已卸载插件并清空本地缓存。检测到 Antigravity 正在运行，在 IDE 中执行一次 Developer: Reload Window（或重启 Antigravity）即可清除侧边栏残留图标。"
-                        : "Uninstalled plugin and cleared local cache. Since Antigravity is running, run Developer: Reload Window (or restart Antigravity) to clear the cached sidebar icon."
+                        ? "已卸载插件并清空本地缓存。检测到 Antigravity 正在运行，在窗口内按 ⌘R（View → Reload）或重启 Antigravity 即可清除侧边栏残留图标。"
+                        : "Uninstalled plugin and cleared local cache. Press ⌘R (View → Reload) or restart Antigravity to clear the cached sidebar icon."
                 } else {
                     self.pluginFeedback = zh
                         ? "已卸载插件并清空本地缓存。"

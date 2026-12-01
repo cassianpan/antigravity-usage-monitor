@@ -54,7 +54,7 @@
 
 ### D6：客户端一键安装与社区 Windows 对接契约
 - 决定：
-  - **macOS 客户端离线一键安装**：构建 `.app`（`Scripts/build-app.sh` 与 `release.yml`）时将构建好的零依赖插件包内置到 `Antigravity Usage Monitor.app/Contents/Resources/AntigravityPlugin/`；在 App「设置 › 通用」新增 **Antigravity 插件** 区块，展示当前状态（未安装 / 已安装版本 / 可更新）并提供一键安装、一键更新与一键卸载（防符号链接校验 + 原子替换写入 `~/.gemini/config/plugins/antigravity-usage-monitor/`；卸载时同步清空 `~/.gemini/antigravity/plugin_data/antigravity-usage-monitor/` 缓存、终止残留 `server.mjs` 进程，并在检测到 Antigravity 运行时提示 `Developer: Reload Window` 清除宿主前端缓存图标；`server.mjs` 同时内置 `plugin.json` 监听自退机制）。
+  - **macOS 客户端离线一键安装**：构建 `.app`（`Scripts/build-app.sh` 与 `release.yml`）时将构建好的零依赖插件包内置到 `Antigravity Usage Monitor.app/Contents/Resources/AntigravityPlugin/`；在 App「设置 › 通用」新增 **Antigravity 插件** 区块，展示当前状态（未安装 / 已安装版本 / 可更新）并提供一键安装、一键更新与一键卸载（防符号链接校验 + 原子替换写入 `~/.gemini/config/plugins/antigravity-usage-monitor/`；卸载时同步清空 `plugin_data` 缓存、终止残留 `server.mjs` 进程，并在检测到 Antigravity 运行时提示 `⌘R`（`View → Reload`）或重启应用以清除宿主前端缓存图标；`server.mjs` 同时内置 `plugin.json` 监听自退机制）。
   - **社区 Windows / 第三方客户端对接契约**：在 `plugin/README.md` 明确记录标准安装目录（`~/.gemini/config/plugins/antigravity-usage-monitor/` / `%USERPROFILE%\.gemini\config\plugins\antigravity-usage-monitor\`）、`plugin.json` 版本号比对方式、GitHub Release `AntigravityUsageMonitor-Plugin-<version>.zip` 命名与 `SHA256SUMS.txt` 校验约定，便于社区 Windows 项目直接实现一键安装与更新。
 - 来源：用户确认
 

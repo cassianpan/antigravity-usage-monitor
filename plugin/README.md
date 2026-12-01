@@ -89,7 +89,7 @@ antigravity-usage-monitor/
 
 - **防符号链接**：安装、更新、卸载前检查插件父目录与目标目录均不为符号链接 / Junction。
 - **原子替换**：先解压到同父目录下的临时目录，验证 `plugin.json`、`mcp_config.json`、`dist/server.mjs`、`dist/app.html` 完整存在后再与旧目录原子交换，失败时回滚旧版本。
-- **卸载边界**：卸载时一并清理插件安装目录与插件专属数据目录（`~/.gemini/antigravity/plugin_data/antigravity-usage-monitor/` 及 `plugin-data/antigravity-usage-monitor/`），不得触碰其他插件目录或 macOS 客户端自有数据目录；运行中的 `dist/server.mjs` 监测到 `plugin.json` 被移除后自动退出，若卸载时 Antigravity IDE 正在运行，提示用户执行 `Developer: Reload Window` 清除前端缓存的侧边栏图标。
+- **卸载边界**：卸载时一并清理插件安装目录与插件专属数据目录（`~/.gemini/antigravity/plugin_data/antigravity-usage-monitor/`、`plugin-data/` 及 `~/.gemini/antigravity-cli/plugin_data/antigravity-usage-monitor/`），不得触碰其他插件目录或 macOS 客户端自有数据目录；运行中的 `dist/server.mjs` 监测到 `plugin.json` 被移除后自动退出，若卸载时 Antigravity 正在运行，提示用户按 `Cmd/Ctrl+R`（`View → Reload`）或重启 Antigravity 清除前端缓存的侧边栏图标。
 - **运行时检测**：安装界面可检测 `PATH` 中是否存在可执行 `node`（建议 20+），缺失时提示用户安装 Node.js LTS。
 
 ---

@@ -87,6 +87,6 @@ if (removedCount === 0) {
   console.log('Antigravity Usage Monitor plugin is already uninstalled.');
 } else {
   console.log(
-    'Note: If Antigravity IDE is currently open, run "Developer: Reload Window" (or restart Antigravity) to clear any cached sidebar icon.',
+    'Note: If Antigravity is currently open, reload the window (Cmd/Ctrl+R, View -> Reload) or restart Antigravity to clear any cached sidebar icon.',
   );
 }
