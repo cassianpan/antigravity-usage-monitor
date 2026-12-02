@@ -1,7 +1,7 @@
 {
   "name": "antigravity-usage-monitor",
   "displayName": "Antigravity Usage Monitor",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Local read-only Antigravity usage monitor for official 5h/weekly quota safe-pace lines, estimated API-equivalent spend, cache savings, per-session costs, and background safety audit overhead.",
   "logo": "assets/brand-logo.svg",
   "homepage": "https://github.com/cassianpan/antigravity-usage-monitor",

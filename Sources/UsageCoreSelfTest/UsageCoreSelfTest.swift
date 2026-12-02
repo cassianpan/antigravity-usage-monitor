@@ -1281,6 +1281,69 @@ struct UsageCoreSelfTest {
                 rejectedUninstall = true
             }
             check(rejectedUninstall && fm.fileExists(atPath: decoy.path), "uninstall must reject symlink target without touching decoy")
+            try fm.removeItem(at: targetDir)
+
+            // Deterministic fnm/mise SemVer descending detection, v18 rejection, ephemeral fnm_multishells skip, mcp_config injection & stale path check
+            let fakeHome = tmp.appendingPathComponent("fake-home", isDirectory: true)
+            let fnmV9 = fakeHome.appendingPathComponent(".local/share/fnm/node-versions/v9.11.2/installation/bin/node")
+            let fnmV18 = fakeHome.appendingPathComponent(".local/share/fnm/node-versions/v18.20.4/installation/bin/node")
+            let fnmV26 = fakeHome.appendingPathComponent(".local/share/fnm/node-versions/v26.8.2/installation/bin/node")
+            let ephemeralDir = fakeHome.appendingPathComponent(".local/state/fnm_multishells/99999_123/bin", isDirectory: true)
+            let ephemeralNode = ephemeralDir.appendingPathComponent("node")
+            try fm.createDirectory(at: fnmV9.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.createDirectory(at: fnmV18.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.createDirectory(at: fnmV26.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.createDirectory(at: ephemeralDir, withIntermediateDirectories: true)
+            try "#!/bin/sh\necho v9.11.2\n".write(to: fnmV9, atomically: true, encoding: .utf8)
+            try "#!/bin/sh\necho v18.20.4\n".write(to: fnmV18, atomically: true, encoding: .utf8)
+            try "#!/bin/sh\necho v26.8.2\n".write(to: fnmV26, atomically: true, encoding: .utf8)
+            try "#!/bin/sh\necho v26.8.2\n".write(to: ephemeralNode, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fnmV9.path)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fnmV18.path)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fnmV26.path)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: ephemeralNode.path)
+
+            // Unconditional deterministic assertions with systemSearchPaths: [] (independent of host Homebrew)
+            let detected = AntigravityPluginInstaller.locateNodeBinary(
+                environmentPath: ephemeralDir.path,
+                homeDirectory: fakeHome,
+                systemSearchPaths: []
+            )
+            check(detected?.path == fnmV26.path, "locateNodeBinary must skip ephemeral fnm_multishells and pick v26.8.2 over v18/v9 (got \(detected?.path ?? "nil"))")
+
+            // Node < 20 only must be rejected
+            let oldOnlyHome = tmp.appendingPathComponent("old-home", isDirectory: true)
+            let oldNode = oldOnlyHome.appendingPathComponent(".nvm/versions/node/v18.20.4/bin/node")
+            try fm.createDirectory(at: oldNode.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try "#!/bin/sh\necho v18.20.4\n".write(to: oldNode, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: oldNode.path)
+            let rejectedOld = AntigravityPluginInstaller.locateNodeBinary(
+                environmentPath: "",
+                homeDirectory: oldOnlyHome,
+                systemSearchPaths: []
+            )
+            check(rejectedOld == nil, "locateNodeBinary must reject Node.js < 20 (got \(rejectedOld?.path ?? "nil"))")
+
+            // Verify installOrUpdate injects absolute node path via mcp_config.json and detects stale path after removal
+            let boundTarget = pluginsDir.appendingPathComponent("antigravity-usage-monitor", isDirectory: true)
+            let instBound = AntigravityPluginInstaller(
+                installDirectory: boundTarget,
+                bundledSourceDirectory: bundleV1
+            )
+            try instBound.installOrUpdate()
+            // Re-run over existing target to exercise single-syscall RENAME_SWAP path
+            let instBoundV2 = AntigravityPluginInstaller(
+                installDirectory: boundTarget,
+                bundledSourceDirectory: bundleV2
+            )
+            try instBoundV2.installOrUpdate()
+            let boundStatus = instBoundV2.status()
+            check(boundStatus.installedVersion == "0.2.1" && !boundStatus.configuredNodeBroken, "RENAME_SWAP upgrade must succeed with valid node binding")
+            // Simulate user uninstalling the bound Node binary by writing a dead path into mcp_config.json
+            let deadCfg = "{\"mcpServers\":{\"usage\":{\"command\":\"/nonexistent/old/node\",\"args\":[\"${PLUGIN_ROOT}/dist/server.mjs\"]}}}\n"
+            try deadCfg.write(to: boundTarget.appendingPathComponent("mcp_config.json"), atomically: true, encoding: .utf8)
+            let brokenStatus = instBoundV2.status()
+            check(brokenStatus.configuredNodePath == "/nonexistent/old/node" && brokenStatus.configuredNodeBroken, "status() must flag deleted absolute Node path as broken")
         }
 
         // MARK: - ConversationTelemetry T1 Tests (Synthetic Fixtures Only)

@@ -334,6 +334,18 @@ button {
   50% { opacity: 1; }
 }
 
+.update-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 16px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--color-text-warning, #e5a93c);
+  background: var(--color-background-warning, rgba(229, 169, 60, 0.12));
+  border-bottom: 1px solid var(--color-border-warning, rgba(229, 169, 60, 0.22));
+}
+
 .error-bar {
   display: flex;
   align-items: center;

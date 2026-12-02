@@ -62,7 +62,7 @@ function makePeriod(
 function makePayload(overrides: Partial<DashboardPayload> = {}): DashboardPayload {
   const base: DashboardPayload = {
     schemaVersion: 1,
-    pluginVersion: '0.3.0',
+    pluginVersion: '0.3.1',
     platform: 'darwin',
     generatedAt: '2026-12-01T10:00:00.000Z',
     viewMode: 'dashboard',
@@ -549,7 +549,7 @@ test('renders all three responsive states cleanly (inline, narrow side pane, wid
   // Footer drops "纯本地只读" and shows version
   assert.doesNotMatch(narrowHtml, /纯本地只读/);
   assert.doesNotMatch(narrowHtml, /Local read-only/i);
-  assert.match(narrowHtml, /v0\.3\.0/);
+  assert.match(narrowHtml, /v0\.3\.1/);
   assert.doesNotMatch(narrowHtml, /Fix SQLite read-only path/);
 
   // Opening narrow inline session switcher reveals picker search & second session
@@ -1114,4 +1114,11 @@ test('model tooltip and focus session render thinking token breakdown only when 
 
   const wideHtml = renderDashboard(withThinking, { ...createInitialUIState(900), isLoading: false });
   assert.match(wideHtml, /含思考 420 \(42%\)/);
+  assert.doesNotMatch(wideHtml, /update-banner/);
+
+  const withPending = makePayload({ runningPluginVersion: '0.3.1-beta.1', pendingPluginVersion: '0.3.1' });
+  const bannerHtml = renderDashboard(withPending, { ...createInitialUIState(900), isLoading: false });
+  assert.match(bannerHtml, /class="update-banner"/);
+  assert.match(bannerHtml, /v0\.3\.1/);
+  assert.match(bannerHtml, /v0\.3\.1-beta\.1/);
 });

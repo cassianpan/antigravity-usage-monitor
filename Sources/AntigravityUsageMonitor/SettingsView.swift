@@ -16,7 +16,7 @@ struct SettingsView: View {
             topTabBar(l10n: l10n)
             Hairline()
 
-            ScrollView(.vertical, showsIndicators: false) {
+            ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 20) {
                     switch preferences.selectedSettingsTab {
                     case .menuBar:
@@ -30,10 +30,11 @@ struct SettingsView: View {
                     }
                 }
                 .padding(.horizontal, 28)
-                .padding(.vertical, 20)
+                .padding(.top, 20)
+                .padding(.bottom, 28)
             }
         }
-        .frame(width: 520, height: 460)
+        .frame(width: 520, height: 520)
         .background {
             ZStack {
                 GlassEffect(material: .hudWindow)
@@ -1062,8 +1063,25 @@ struct SettingsView: View {
                         .foregroundStyle(Palette.warning)
                         .padding(.top, 1)
                     Text(zh
-                         ? "未检测到 Node.js，仍可先安装插件；在 Antigravity 中运行插件需要 Node.js 20+。"
-                         : "Node.js was not detected. You can still install now; running the plugin in Antigravity requires Node.js 20+.")
+                         ? "未检测到 Node.js 20+，仍可先安装插件；在 Antigravity 中运行插件需要 Node.js 20+。"
+                         : "Node.js 20+ was not detected. You can still install now; running the plugin in Antigravity requires Node.js 20+.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Palette.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Palette.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            } else if status.isInstalled && status.configuredNodeBroken {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Palette.warning)
+                        .padding(.top, 1)
+                    Text(zh
+                         ? "插件绑定的 Node.js 路径已失效，点击「重新安装」自动绑定当前可用 Node。"
+                         : "The Node.js path saved in mcp_config.json no longer exists. Click Reinstall to bind the current Node binary.")
                         .font(.system(size: 10.5))
                         .foregroundStyle(Palette.warning)
                         .fixedSize(horizontal: false, vertical: true)

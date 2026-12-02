@@ -41,7 +41,7 @@ test('plugin.json and mcp_config.json strictly follow Antigravity plugin schema'
   }
   assert.equal(manifest.name, 'antigravity-usage-monitor');
   assert.equal(manifest.displayName, 'Antigravity Usage Monitor');
-  assert.equal(manifest.version, '0.3.0');
+  assert.equal(manifest.version, '0.3.1');
   assert.equal(manifest.logo, 'assets/brand-logo.svg');
   assert.ok(Array.isArray(manifest.suggestedPrompts) && manifest.suggestedPrompts.length === 3);
   assert.ok(fs.existsSync(path.join(pluginRoot, 'assets', 'brand-logo.svg')));
@@ -190,7 +190,7 @@ test('MCP server exposes required tools, _meta entrypoints/visibility, resource,
     const dashCall = await client.callTool({ name: 'open_usage_dashboard', arguments: {} });
     const payload = dashCall.structuredContent as unknown as DashboardPayload;
     assert.equal(payload.schemaVersion, 1);
-    assert.equal(payload.pluginVersion, '0.3.0');
+    assert.equal(payload.pluginVersion, '0.3.1');
     assert.equal(payload.viewMode, 'dashboard');
     assert.equal(payload.periods.today.requestCount, 2);
     assert.equal(payload.sessions.length, 2);
@@ -270,25 +270,96 @@ test('MCP server exposes required tools, _meta entrypoints/visibility, resource,
   }
 });
 
-test('startUninstallWatchdog triggers cleanup callback promptly when plugin.json is removed', async () => {
+test('startUninstallWatchdog debounces transient removal and triggers on persistent removal', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aum-watchdog-'));
   try {
     const manifestPath = path.join(root, 'plugin.json');
-    fs.writeFileSync(manifestPath, '{"name":"antigravity-usage-monitor"}\n', 'utf8');
+    fs.writeFileSync(manifestPath, '{"name":"antigravity-usage-monitor","version":"0.3.0"}\n', 'utf8');
 
     let triggered = 0;
     const stop = startUninstallWatchdog({
       manifestPath,
       intervalMs: 250,
+      confirmMs: 120,
       onUninstalled: () => {
         triggered += 1;
       },
     });
 
+    // Simulate transient rename gap: unlink and immediately restore before confirmMs
     fs.unlinkSync(manifestPath);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    fs.writeFileSync(manifestPath, '{"name":"antigravity-usage-monitor","version":"0.3.1"}\n', 'utf8');
     await new Promise((resolve) => setTimeout(resolve, 420));
+    assert.equal(triggered, 0, 'Transient rename gap must not kill running server');
+
+    // Genuine persistent uninstall triggers after interval + confirmMs
+    fs.unlinkSync(manifestPath);
+    await new Promise((resolve) => setTimeout(resolve, 480));
     stop();
     assert.equal(triggered, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('server freezes app.html in memory and reports pendingPluginVersion on disk version drift', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aum-freeze-'));
+  try {
+    const distDir = path.join(root, 'dist');
+    const brainDir = path.join(root, 'brain');
+    const dataDir = path.join(root, 'data');
+    fs.mkdirSync(distDir, { recursive: true });
+    fs.mkdirSync(brainDir, { recursive: true });
+    // Deliberately boot with a prerelease version different from hardcoded PLUGIN_VERSION
+    // to prove no false-positive banner fires while disk manifest remains unchanged.
+    fs.writeFileSync(path.join(root, 'plugin.json'), JSON.stringify({ name: 'antigravity-usage-monitor', version: '0.3.1-beta.1' }), 'utf8');
+    fs.writeFileSync(path.join(distDir, 'app.html'), '<!doctype html><html><body>initial-bundle</body></html>', 'utf8');
+
+    const { server } = createUsageMonitorServer({
+      pathOptions: {
+        dataDir,
+        env: {
+          AUM_BRAIN_DIR: brainDir,
+          AUM_CONVERSATIONS_DIR: path.join(root, 'no-convs'),
+          AUM_SNAPSHOT_PATH: path.join(root, 'no-snap.json'),
+          AUM_DESKTOP_DB_PATH: path.join(root, 'no-desk.db'),
+          AUM_CLI_DB_PATH: path.join(root, 'no-cli.db'),
+          AUM_DESKTOP_LOG_PATH: path.join(root, 'no-desk.log'),
+          AUM_CLI_LOG_DIR: path.join(root, 'no-cli-log'),
+          AUM_LEGACY_MAC_DIR: path.join(root, 'no-legacy'),
+        },
+      },
+      serverDir: distDir,
+      manifestPath: path.join(root, 'plugin.json'),
+    });
+
+    const client = new Client({ name: 'freeze-test', version: '1.0.0' });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+
+    // Before disk changes, pendingPluginVersion must stay undefined even when boot version != PLUGIN_VERSION
+    const initialDash = await client.callTool({ name: 'open_usage_dashboard', arguments: {} });
+    const initialPayload = initialDash.structuredContent as unknown as DashboardPayload;
+    assert.equal(initialPayload.pendingPluginVersion, undefined);
+
+    // Simulate on-disk upgrade to v9.9.9 while server process stays alive
+    fs.writeFileSync(path.join(root, 'plugin.json'), JSON.stringify({ name: 'antigravity-usage-monitor', version: '9.9.9' }), 'utf8');
+    fs.writeFileSync(path.join(distDir, 'app.html'), '<!doctype html><html><body>upgraded-bundle</body></html>', 'utf8');
+
+    // app.html stays frozen to the version loaded at server boot (prevents server/UI skew)
+    const res = await client.readResource({ uri: DASHBOARD_RESOURCE_URI });
+    const html = (res.contents[0] as { text?: string }).text ?? '';
+    assert.ok(html.includes('initial-bundle'), 'app.html must stay frozen to boot version without dev override');
+    assert.ok(!html.includes('upgraded-bundle'));
+
+    // Payload surfaces pendingPluginVersion so UI displays restart banner
+    const dash = await client.callTool({ name: 'open_usage_dashboard', arguments: {} });
+    const payload = dash.structuredContent as unknown as DashboardPayload;
+    assert.equal(payload.pendingPluginVersion, '9.9.9');
+
+    await client.close();
+    await server.close();
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
