@@ -59,6 +59,9 @@ jobs:
           APP_VERSION: ${{ steps.version.outputs.version }}
         run: make app
 
+      - name: Verify notification callbacks have no actor isolation assertions
+        run: ./Scripts/verify-notification-isolation.sh
+
       - name: Package .zip, .dmg, plugin .zip, and SHA-256 checksums
         env:
           APP_VERSION: ${{ steps.version.outputs.version }}

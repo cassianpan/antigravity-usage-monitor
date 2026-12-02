@@ -25,6 +25,9 @@ jobs:
       - name: Build and verify self-signed .app
         run: make app
 
+      - name: Verify notification callbacks have no actor isolation assertions
+        run: ./Scripts/verify-notification-isolation.sh
+
   plugin-test:
     runs-on: ubuntu-latest
     steps:
