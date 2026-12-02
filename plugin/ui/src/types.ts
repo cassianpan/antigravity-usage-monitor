@@ -140,10 +140,13 @@ export interface SessionOutputSpeedPayload {
   exactSampleCount: number;
 }
 
+export type SessionSource = 'desktop' | 'cli';
+
 export interface SessionUsagePayload {
   conversationId: string;
   shortId: string;
   title: string;
+  source?: SessionSource;
   primaryModel: string;
   displayModel: string;
   estimatedCostUSD: number;

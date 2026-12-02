@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { TranscriptRecord } from '../shared/types.ts';
+import type { SessionSource, TranscriptRecord } from '../shared/types.ts';
 import {
   ConversationTelemetryReader,
   enrichRecordsWithGenRows,
@@ -146,32 +146,100 @@ interface FileCursor {
   lastFailedDbSignature: string | null;
 }
 
+export interface TranscriptSourceConfig {
+  source: SessionSource;
+  brainDir: string;
+  telemetryReader?: ConversationTelemetryReader | null;
+}
+
+interface InternalTranscriptSource {
+  source: SessionSource;
+  brainDir: string;
+  normalizedBrainDir: string;
+  telemetryReader: ConversationTelemetryReader | null;
+}
+
 export interface TranscriptScanResult {
   records: TranscriptRecord[];
   conversationCount: number;
+  sourcesByConversationId?: Map<string, SessionSource>;
+}
+
+function shouldPreferRecords(
+  candidate: TranscriptRecord[],
+  existing: TranscriptRecord[],
+): boolean {
+  if (candidate.length !== existing.length) {
+    return candidate.length > existing.length;
+  }
+  const candLatest = candidate.length > 0 ? candidate[candidate.length - 1].timestampMs : -Infinity;
+  const existLatest = existing.length > 0 ? existing[existing.length - 1].timestampMs : -Infinity;
+  return candLatest > existLatest;
 }
 
 export class TranscriptIndex {
-  private readonly brainDir: string;
+  private readonly sources: InternalTranscriptSource[];
   private readonly ledger: UsageLedger | null;
-  private telemetryReader: ConversationTelemetryReader | null;
   private cursors = new Map<string, FileCursor>();
   private hasSeededLedger = false;
 
   constructor(
-    brainDir: string,
+    brainDirOrSources: string | TranscriptSourceConfig[],
     ledger?: UsageLedger | null,
     telemetryReader?: ConversationTelemetryReader | null,
   ) {
-    this.brainDir = brainDir;
+    if (typeof brainDirOrSources === 'string') {
+      this.sources = [
+        {
+          source: 'desktop',
+          brainDir: brainDirOrSources,
+          normalizedBrainDir: path.normalize(brainDirOrSources),
+          telemetryReader: telemetryReader ?? null,
+        },
+      ];
+    } else {
+      const seen = new Set<string>();
+      const list: InternalTranscriptSource[] = [];
+      for (const item of brainDirOrSources) {
+        const normalizedBrainDir = path.normalize(item.brainDir);
+        if (seen.has(normalizedBrainDir)) continue;
+        seen.add(normalizedBrainDir);
+        list.push({
+          source: item.source,
+          brainDir: item.brainDir,
+          normalizedBrainDir,
+          telemetryReader: item.telemetryReader ?? null,
+        });
+      }
+      this.sources = list;
+    }
     this.ledger = ledger ?? null;
-    this.telemetryReader = telemetryReader ?? null;
   }
 
   public setTelemetryReader(reader: ConversationTelemetryReader | null): void {
-    if (this.telemetryReader !== reader) {
-      this.telemetryReader = reader;
+    const primary = this.sources[0];
+    if (!primary) return;
+    if (primary.telemetryReader !== reader) {
+      primary.telemetryReader = reader;
       // Invalidate stored dbSignature so next refresh enriches with the newly attached reader.
+      for (const cursor of this.cursors.values()) {
+        cursor.dbSignature = null;
+      }
+    }
+  }
+
+  public setTelemetryReaders(readersByBrainDir: Map<string, ConversationTelemetryReader | null>): void {
+    let changed = false;
+    for (const src of this.sources) {
+      const next =
+        readersByBrainDir.get(src.brainDir) ??
+        readersByBrainDir.get(src.normalizedBrainDir);
+      if (next !== undefined && src.telemetryReader !== next) {
+        src.telemetryReader = next;
+        changed = true;
+      }
+    }
+    if (changed) {
       for (const cursor of this.cursors.values()) {
         cursor.dbSignature = null;
       }
@@ -190,169 +258,181 @@ export class TranscriptIndex {
       this.hasSeededLedger = false;
     }
 
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(this.brainDir, { withFileTypes: true });
-    } catch {
-      this.cursors.clear();
-      if (this.ledger) {
-        return this.ledger.mergeAndPersist({}, { now, forceFlush: !this.hasSeededLedger });
-      }
-      return { records: [], conversationCount: 0 };
-    }
-
+    let anyReadableSource = false;
     const activePaths = new Set<string>();
-    const allRecords: TranscriptRecord[] = [];
-    const changedByConversation: Record<string, TranscriptRecord[]> = {};
-    const conversationIds = new Set<string>();
+    const activeEntries: Array<{
+      path: string;
+      conversationId: string;
+      source: SessionSource;
+    }> = [];
+    const changedPaths = new Set<string>();
 
-    for (const entry of entries) {
-      if (entry.name.startsWith('.')) continue;
-      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
-
-      const conversationId = entry.name;
-      const transcriptPath = path.join(
-        this.brainDir,
-        conversationId,
-        '.system_generated',
-        'logs',
-        'transcript.jsonl',
-      );
-
-      const opened = openRegularFileReadOnly(transcriptPath);
-      if (!opened) continue;
-      const { fd, stat } = opened;
-
+    for (const src of this.sources) {
+      let entries: fs.Dirent[];
       try {
-        activePaths.add(transcriptPath);
-        const ino = stat.ino;
-        const fileSize = Math.max(0, stat.size);
-        const mtimeMs = stat.mtimeMs;
+        entries = fs.readdirSync(src.brainDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      anyReadableSource = true;
 
-        let fileChanged = !this.hasSeededLedger;
-        let transcriptChanged = false;
-        let cursor = this.cursors.get(transcriptPath);
+      for (const entry of entries) {
+        if (entry.name.startsWith('.')) continue;
+        if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
 
-        if (cursor) {
-          const unchangedMeta =
-            cursor.ino === ino &&
-            cursor.byteOffset === fileSize &&
-            cursor.mtimeMs === mtimeMs;
+        const conversationId = entry.name;
+        const transcriptPath = path.join(
+          src.brainDir,
+          conversationId,
+          '.system_generated',
+          'logs',
+          'transcript.jsonl',
+        );
 
-          if (!unchangedMeta) {
-            const headData = preadBytes(fd, 0, HEAD_FINGERPRINT_CAP) ?? Buffer.alloc(0);
-            let headMismatch = false;
-            if (cursor.byteOffset > 0 && cursor.headFingerprintLength > 0) {
-              const compareLen = Math.min(cursor.headFingerprintLength, HEAD_FINGERPRINT_CAP);
-              if (headData.length < compareLen) {
-                headMismatch = true;
-              } else {
-                const prefixHash = fnv1a64(headData.subarray(0, compareLen));
-                headMismatch = prefixHash !== cursor.headFingerprint;
+        const opened = openRegularFileReadOnly(transcriptPath);
+        if (!opened) continue;
+        const { fd, stat } = opened;
+
+        try {
+          if (!activePaths.has(transcriptPath)) {
+            activePaths.add(transcriptPath);
+            activeEntries.push({
+              path: transcriptPath,
+              conversationId,
+              source: src.source,
+            });
+          }
+          const ino = stat.ino;
+          const fileSize = Math.max(0, stat.size);
+          const mtimeMs = stat.mtimeMs;
+
+          let fileChanged = !this.hasSeededLedger;
+          let transcriptChanged = false;
+          let cursor = this.cursors.get(transcriptPath);
+
+          if (cursor) {
+            const unchangedMeta =
+              cursor.ino === ino &&
+              cursor.byteOffset === fileSize &&
+              cursor.mtimeMs === mtimeMs;
+
+            if (!unchangedMeta) {
+              const headData = preadBytes(fd, 0, HEAD_FINGERPRINT_CAP) ?? Buffer.alloc(0);
+              let headMismatch = false;
+              if (cursor.byteOffset > 0 && cursor.headFingerprintLength > 0) {
+                const compareLen = Math.min(cursor.headFingerprintLength, HEAD_FINGERPRINT_CAP);
+                if (headData.length < compareLen) {
+                  headMismatch = true;
+                } else {
+                  const prefixHash = fnv1a64(headData.subarray(0, compareLen));
+                  headMismatch = prefixHash !== cursor.headFingerprint;
+                }
               }
-            }
 
-            const wasRewritten =
-              cursor.ino !== ino || fileSize < cursor.byteOffset || headMismatch;
-            const upgradedHash = fnv1a64(headData);
-            const upgradedLen = headData.length;
+              const wasRewritten =
+                cursor.ino !== ino || fileSize < cursor.byteOffset || headMismatch;
+              const upgradedHash = fnv1a64(headData);
+              const upgradedLen = headData.length;
 
-            if (wasRewritten) {
-              const holder = { lastKnownModel: null as string | null };
-              const fresh = this.readSlice(fd, 0, fileSize, conversationId, holder);
-              cursor = {
-                ino,
-                byteOffset: fresh.newOffset,
-                mtimeMs,
-                headFingerprint: upgradedHash,
-                headFingerprintLength: upgradedLen,
-                records: fresh.records,
-                lastKnownModel: holder.lastKnownModel,
-                dbSignature: null,
-                dbFailureCount: 0,
-                lastFailedDbSignature: null,
-              };
-              fileChanged = true;
-              transcriptChanged = true;
-            } else if (fileSize > cursor.byteOffset) {
-              const hadNoModelBefore = cursor.lastKnownModel === null;
-              const holder = { lastKnownModel: cursor.lastKnownModel };
-              const delta = this.readSlice(
-                fd,
-                cursor.byteOffset,
-                fileSize,
-                conversationId,
-                holder,
-              );
-              cursor.byteOffset = delta.newOffset;
-              cursor.mtimeMs = mtimeMs;
-              cursor.headFingerprint = upgradedHash;
-              cursor.headFingerprintLength = upgradedLen;
-              cursor.lastKnownModel = holder.lastKnownModel;
-
-              if (hadNoModelBefore && holder.lastKnownModel) {
-                const resolved = holder.lastKnownModel;
-                cursor.records = cursor.records.map((rec) =>
-                  rec.model.toLowerCase() === 'unknown' ? { ...rec, model: resolved } : rec,
-                );
-              }
-              if (delta.records.length > 0) {
-                cursor.records.push(...delta.records);
-              }
-              if (delta.records.length > 0 || (hadNoModelBefore && holder.lastKnownModel !== null)) {
+              if (wasRewritten) {
+                const holder = { lastKnownModel: null as string | null };
+                const fresh = this.readSlice(fd, 0, fileSize, conversationId, holder);
+                cursor = {
+                  ino,
+                  byteOffset: fresh.newOffset,
+                  mtimeMs,
+                  headFingerprint: upgradedHash,
+                  headFingerprintLength: upgradedLen,
+                  records: fresh.records,
+                  lastKnownModel: holder.lastKnownModel,
+                  dbSignature: null,
+                  dbFailureCount: 0,
+                  lastFailedDbSignature: null,
+                };
                 fileChanged = true;
                 transcriptChanged = true;
+              } else if (fileSize > cursor.byteOffset) {
+                const hadNoModelBefore = cursor.lastKnownModel === null;
+                const holder = { lastKnownModel: cursor.lastKnownModel };
+                const delta = this.readSlice(
+                  fd,
+                  cursor.byteOffset,
+                  fileSize,
+                  conversationId,
+                  holder,
+                );
+                cursor.byteOffset = delta.newOffset;
+                cursor.mtimeMs = mtimeMs;
+                cursor.headFingerprint = upgradedHash;
+                cursor.headFingerprintLength = upgradedLen;
+                cursor.lastKnownModel = holder.lastKnownModel;
+
+                if (hadNoModelBefore && holder.lastKnownModel) {
+                  const resolved = holder.lastKnownModel;
+                  cursor.records = cursor.records.map((rec) =>
+                    rec.model.toLowerCase() === 'unknown' ? { ...rec, model: resolved } : rec,
+                  );
+                }
+                if (delta.records.length > 0) {
+                  cursor.records.push(...delta.records);
+                }
+                if (delta.records.length > 0 || (hadNoModelBefore && holder.lastKnownModel !== null)) {
+                  fileChanged = true;
+                  transcriptChanged = true;
+                }
+              } else {
+                cursor.mtimeMs = mtimeMs;
+                cursor.headFingerprint = upgradedHash;
+                cursor.headFingerprintLength = upgradedLen;
               }
-            } else {
-              cursor.mtimeMs = mtimeMs;
-              cursor.headFingerprint = upgradedHash;
-              cursor.headFingerprintLength = upgradedLen;
             }
-          }
 
-          if (this.enrichCursorFromDb(cursor, conversationId, transcriptChanged)) {
-            fileChanged = true;
-          }
-          this.cursors.set(transcriptPath, cursor);
-
-          if (cursor.records.length > 0) {
-            conversationIds.add(conversationId);
+            if (this.enrichCursorFromDb(src.telemetryReader, cursor, conversationId, transcriptChanged)) {
+              fileChanged = true;
+            }
+            this.cursors.set(transcriptPath, cursor);
             if (fileChanged) {
-              changedByConversation[conversationId] = cursor.records;
+              changedPaths.add(transcriptPath);
             }
-            allRecords.push(...cursor.records);
+          } else {
+            const headData = preadBytes(fd, 0, HEAD_FINGERPRINT_CAP) ?? Buffer.alloc(0);
+            const holder = { lastKnownModel: null as string | null };
+            const fresh = this.readSlice(fd, 0, fileSize, conversationId, holder);
+            cursor = {
+              ino,
+              byteOffset: fresh.newOffset,
+              mtimeMs,
+              headFingerprint: fnv1a64(headData),
+              headFingerprintLength: headData.length,
+              records: fresh.records,
+              lastKnownModel: holder.lastKnownModel,
+              dbSignature: null,
+              dbFailureCount: 0,
+              lastFailedDbSignature: null,
+            };
+            this.enrichCursorFromDb(src.telemetryReader, cursor, conversationId, true);
+            this.cursors.set(transcriptPath, cursor);
+            if (cursor.records.length > 0) {
+              changedPaths.add(transcriptPath);
+            }
           }
-        } else {
-          const headData = preadBytes(fd, 0, HEAD_FINGERPRINT_CAP) ?? Buffer.alloc(0);
-          const holder = { lastKnownModel: null as string | null };
-          const fresh = this.readSlice(fd, 0, fileSize, conversationId, holder);
-          cursor = {
-            ino,
-            byteOffset: fresh.newOffset,
-            mtimeMs,
-            headFingerprint: fnv1a64(headData),
-            headFingerprintLength: headData.length,
-            records: fresh.records,
-            lastKnownModel: holder.lastKnownModel,
-            dbSignature: null,
-            dbFailureCount: 0,
-            lastFailedDbSignature: null,
-          };
-          this.enrichCursorFromDb(cursor, conversationId, true);
-          this.cursors.set(transcriptPath, cursor);
-          if (cursor.records.length > 0) {
-            conversationIds.add(conversationId);
-            changedByConversation[conversationId] = cursor.records;
-            allRecords.push(...cursor.records);
+        } finally {
+          try {
+            fs.closeSync(fd);
+          } catch {
+            // ignore close error
           }
-        }
-      } finally {
-        try {
-          fs.closeSync(fd);
-        } catch {
-          // ignore close error
         }
       }
+    }
+
+    if (!anyReadableSource) {
+      this.cursors.clear();
+      if (this.ledger) {
+        const merged = this.ledger.mergeAndPersist({}, { now, forceFlush: !this.hasSeededLedger });
+        return { ...merged, sourcesByConversationId: new Map() };
+      }
+      return { records: [], conversationCount: 0, sourcesByConversationId: new Map() };
     }
 
     for (const key of this.cursors.keys()) {
@@ -361,16 +441,69 @@ export class TranscriptIndex {
       }
     }
 
+    const winnerByConversation = new Map<
+      string,
+      { records: TranscriptRecord[]; source: SessionSource; anyChanged: boolean }
+    >();
+    const winnerOrder: string[] = [];
+
+    for (const item of activeEntries) {
+      const cursor = this.cursors.get(item.path);
+      if (!cursor || cursor.records.length === 0) continue;
+      const isChanged = changedPaths.has(item.path);
+      const existing = winnerByConversation.get(item.conversationId);
+      if (existing) {
+        const combinedChanged = existing.anyChanged || isChanged;
+        if (shouldPreferRecords(cursor.records, existing.records)) {
+          winnerByConversation.set(item.conversationId, {
+            records: cursor.records,
+            source: item.source,
+            anyChanged: combinedChanged,
+          });
+        } else {
+          existing.anyChanged = combinedChanged;
+        }
+      } else {
+        winnerByConversation.set(item.conversationId, {
+          records: cursor.records,
+          source: item.source,
+          anyChanged: isChanged,
+        });
+        winnerOrder.push(item.conversationId);
+      }
+    }
+
+    const allRecords: TranscriptRecord[] = [];
+    const changedByConversation: Record<string, TranscriptRecord[]> = {};
+    const conversationIds = new Set<string>();
+    const sourcesByConversationId = new Map<string, SessionSource>();
+
+    for (const cid of winnerOrder) {
+      const winner = winnerByConversation.get(cid);
+      if (!winner) continue;
+      conversationIds.add(cid);
+      sourcesByConversationId.set(cid, winner.source);
+      if (winner.anyChanged) {
+        changedByConversation[cid] = winner.records;
+      }
+      allRecords.push(...winner.records);
+    }
+
     const forceInitialFlush = !this.hasSeededLedger;
     if (this.ledger) {
       this.hasSeededLedger = true;
-      return this.ledger.mergeAndPersist(changedByConversation, {
+      const merged = this.ledger.mergeAndPersist(changedByConversation, {
         now,
         forceFlush: forceInitialFlush,
       });
+      return { ...merged, sourcesByConversationId };
     }
 
-    return { records: allRecords, conversationCount: conversationIds.size };
+    return {
+      records: allRecords,
+      conversationCount: conversationIds.size,
+      sourcesByConversationId,
+    };
   }
 
   private readSlice(
@@ -409,18 +542,19 @@ export class TranscriptIndex {
   }
 
   private enrichCursorFromDb(
+    telemetryReader: ConversationTelemetryReader | null,
     cursor: FileCursor,
     conversationId: string,
     forceCheck: boolean,
   ): boolean {
-    if (!this.telemetryReader || cursor.records.length === 0) {
+    if (!telemetryReader || cursor.records.length === 0) {
       return false;
     }
-    const currentSig = this.telemetryReader.signature(conversationId);
+    const currentSig = telemetryReader.signature(conversationId);
     if (!forceCheck && cursor.dbSignature === currentSig) {
       return false;
     }
-    const res = this.telemetryReader.readGenMetadata(conversationId);
+    const res = telemetryReader.readGenMetadata(conversationId);
     if (res.kind === 'transientFailure') {
       // Bounded retry per signature: after N consecutive failures on the same signature,
       // park on this signature until the DB or -wal changes to avoid hot-looping corrupt DBs.

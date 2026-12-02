@@ -1344,3 +1344,44 @@ test('narrow and wide-rail output speed section tracks focused session, toggles 
   assert.doesNotMatch(xssHtml, /<script>/i);
   assert.match(xssHtml, /&lt;script&gt;speedXss\(\)&lt;\/script&gt;/);
 });
+
+test('renderDashboard renders CLI and Desktop session source tags and supports filtering by source', () => {
+  const base = makePayload();
+  const baseSession = base.sessions[0]!;
+  const cliSession = {
+    ...baseSession,
+    conversationId: 'cli-conv-11112222',
+    shortId: 'cli-conv',
+    title: 'Headless Harness Run',
+    source: 'cli' as const,
+  };
+  const desktopSession = {
+    ...baseSession,
+    conversationId: 'desk-conv-33334444',
+    shortId: 'desk-con',
+    title: 'Desktop Workspace Chat',
+    source: 'desktop' as const,
+  };
+  const payload = makePayload({
+    activeSession: cliSession,
+    sessions: [cliSession, desktopSession],
+  });
+
+  const wideHtml = renderDashboard(payload, { ...createInitialUIState(900), isLoading: false });
+  assert.match(wideHtml, /class="source-tag source-cli mono"/);
+  assert.match(wideHtml, />CLI</);
+  assert.match(wideHtml, /class="source-tag source-desktop"/);
+  assert.match(wideHtml, />桌面</);
+
+  const narrowHtml = renderDashboard(payload, { ...createInitialUIState(420), isLoading: false, auxPickerOpen: true });
+  assert.match(narrowHtml, /class="source-tag source-cli mono"/);
+  assert.match(narrowHtml, /class="source-tag source-desktop"/);
+
+  const cliFiltered = filterSessions(payload, 'cli');
+  assert.equal(cliFiltered.length, 1);
+  assert.equal(cliFiltered[0]?.conversationId, 'cli-conv-11112222');
+
+  const desktopFiltered = filterSessions(payload, '桌面');
+  assert.equal(desktopFiltered.length, 1);
+  assert.equal(desktopFiltered[0]?.conversationId, 'desk-conv-33334444');
+});

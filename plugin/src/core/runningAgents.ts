@@ -1,9 +1,10 @@
 import fs from 'node:fs';
-import type { RunningAgentsPayload } from '../shared/types.ts';
+import type { RunningAgentsPayload, SessionSource } from '../shared/types.ts';
 
 export interface ConversationMeta {
   conversationId: string;
   title: string;
+  source?: SessionSource;
   isRunning: boolean;
   subagentCount: number;
   lastModifiedMs: number | null;
@@ -90,6 +91,7 @@ function queryDatabase(
   DatabaseSync: SqliteModuleLike['DatabaseSync'],
   dbPath: string,
   cutoffMs: number,
+  source: SessionSource,
 ): { ok: boolean; runningTopLevelCount: number; metaById: Map<string, ConversationMeta> } {
   const empty = { ok: false, runningTopLevelCount: 0, metaById: new Map<string, ConversationMeta>() };
   try {
@@ -165,6 +167,7 @@ function queryDatabase(
       metaById.set(r.id, {
         conversationId: r.id,
         title: r.title || r.id.slice(0, 8),
+        source,
         isRunning,
         subagentCount: subagentCountByTopId.get(r.id) ?? 0,
         lastModifiedMs: r.lastModifiedMs,
@@ -226,7 +229,7 @@ export async function inspectRunningAgents(options: {
   const conversationsById = new Map<string, ConversationMeta>();
 
   for (const desktopDbPath of options.desktopDbCandidates) {
-    const res = queryDatabase(sqliteMod.DatabaseSync, desktopDbPath, cutoffMs);
+    const res = queryDatabase(sqliteMod.DatabaseSync, desktopDbPath, cutoffMs, 'desktop');
     if (res.ok) {
       anyAvailable = true;
       desktopCount += res.runningTopLevelCount;
@@ -240,7 +243,7 @@ export async function inspectRunningAgents(options: {
     }
   }
 
-  const cliRes = queryDatabase(sqliteMod.DatabaseSync, options.cliDbPath, cutoffMs);
+  const cliRes = queryDatabase(sqliteMod.DatabaseSync, options.cliDbPath, cutoffMs, 'cli');
   if (cliRes.ok) {
     anyAvailable = true;
     cliCount = cliRes.runningTopLevelCount;

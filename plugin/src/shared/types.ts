@@ -24,6 +24,8 @@ export type CollapsibleSectionId =
 
 export type BillingDaySource = 'mac_app' | 'plugin';
 
+export type SessionSource = 'desktop' | 'cli';
+
 export interface Preferences {
   language: Language;
   currency: Currency;
@@ -142,6 +144,7 @@ export interface SessionUsageItem {
   conversationId: string;
   shortId: string;
   title: string;
+  source?: SessionSource;
   primaryModel: string;
   displayModel: string;
   estimatedCostUSD: number;

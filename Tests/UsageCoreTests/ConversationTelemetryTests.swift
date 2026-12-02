@@ -372,4 +372,85 @@ final class ConversationTelemetryTests: XCTestCase {
         XCTAssertEqual(speedReport.outputSpeed.recent1hTokPerSec ?? 0, 100.0, accuracy: 0.01)
         XCTAssertEqual(speedReport.outputSpeed.averageTtftMs ?? 0, 1000.0, accuracy: 0.1)
     }
+
+    func testMultiSourceDesktopAndCLIScanWithPairedTelemetryDBs() throws {
+        let root = try makeTempRoot()
+        let desktopBrain = root.appendingPathComponent("desktop/brain", isDirectory: true)
+        let desktopConvs = root.appendingPathComponent("desktop/conversations", isDirectory: true)
+        let cliBrain = root.appendingPathComponent("cli/brain", isDirectory: true)
+        let cliConvs = root.appendingPathComponent("cli/conversations", isDirectory: true)
+        let missingBrain = root.appendingPathComponent("missing/brain", isDirectory: true)
+        let ledgerURL = root.appendingPathComponent("multi-source-ledger.json", isDirectory: false)
+
+        _ = try writeTranscript(brainDir: desktopBrain, conversationId: "conv-desktop", lines: [
+            #"{"created_at":"2026-12-02T03:10:00Z","model":"gemini-4-neon-high","input_tokens":1200,"cache_read_tokens":4000,"output_tokens":200}"#,
+        ])
+        try createConversationDB(at: desktopConvs.appendingPathComponent("conv-desktop.db"), genRows: [
+            buildGenMetadataBlob(inputTokens: 1200, cacheReadTokens: 4000, outputTokens: 200, thinkingTokens: 60, ttftMs: 500, streamingMs: 2000),
+        ])
+
+        _ = try writeTranscript(brainDir: cliBrain, conversationId: "conv-cli", lines: [
+            #"{"created_at":"2026-12-02T03:11:00Z","model":"Orchestrator (Neon)","input_tokens":2500,"cache_read_tokens":9000,"output_tokens":400}"#,
+        ])
+        try createConversationDB(at: cliConvs.appendingPathComponent("conv-cli.db"), genRows: [
+            buildGenMetadataBlob(modelEnum: 1532, modelName19: "gemini-4-neon", modelName21: "Gemini 4 Neon (High)", inputTokens: 2500, cacheReadTokens: 9000, outputTokens: 400, thinkingTokens: 150, ttftMs: 800, streamingMs: 3200),
+        ])
+
+        // Duplicate conversationId across both sources: source with more records must win deterministically.
+        _ = try writeTranscript(brainDir: desktopBrain, conversationId: "conv-dup", lines: [
+            #"{"created_at":"2026-12-02T03:12:00Z","model":"gemini-4-neon-high","input_tokens":100,"cache_read_tokens":0,"output_tokens":20}"#,
+        ])
+        _ = try writeTranscript(brainDir: cliBrain, conversationId: "conv-dup", lines: [
+            #"{"created_at":"2026-12-02T03:12:00Z","model":"gemini-4-neon-high","input_tokens":100,"cache_read_tokens":0,"output_tokens":20}"#,
+            #"{"created_at":"2026-12-02T03:12:30Z","model":"gemini-4-neon-high","input_tokens":200,"cache_read_tokens":0,"output_tokens":40}"#,
+        ])
+
+        let idx = TranscriptIndex(
+            sources: [
+                TranscriptSource(brainDirectory: desktopBrain, conversationsDirectory: desktopConvs),
+                TranscriptSource(brainDirectory: cliBrain, conversationsDirectory: cliConvs),
+                TranscriptSource(brainDirectory: missingBrain, conversationsDirectory: nil),
+            ],
+            ledgerURL: ledgerURL
+        )
+        let scan = idx.refresh()
+        idx.flushLedger()
+
+        XCTAssertEqual(scan.conversationCount, 3)
+        XCTAssertEqual(scan.records.count, 4)
+
+        let desktopRec = try XCTUnwrap(scan.records.first(where: { $0.conversationId == "conv-desktop" }))
+        XCTAssertEqual(desktopRec.thinkingTokens, 60)
+        XCTAssertEqual(desktopRec.ttftMs, 500)
+        XCTAssertEqual(desktopRec.streamingMs, 2000)
+
+        let cliRec = try XCTUnwrap(scan.records.first(where: { $0.conversationId == "conv-cli" }))
+        XCTAssertEqual(cliRec.model, "Gemini 4 Neon (High)")
+        XCTAssertEqual(cliRec.thinkingTokens, 150)
+        XCTAssertEqual(cliRec.ttftMs, 800)
+        XCTAssertEqual(cliRec.streamingMs, 3200)
+
+        let dupRecs = scan.records.filter { $0.conversationId == "conv-dup" }
+        XCTAssertEqual(dupRecs.count, 2, "Longer record list must win deterministically on duplicate conversationId")
+
+        // When only CLI directory is absent, desktop source still scans cleanly without clearing cursors.
+        let singleAlive = TranscriptIndex(
+            sources: [
+                TranscriptSource(brainDirectory: desktopBrain, conversationsDirectory: desktopConvs),
+                TranscriptSource(brainDirectory: missingBrain, conversationsDirectory: nil),
+            ]
+        )
+        let aliveScan = singleAlive.refresh()
+        XCTAssertEqual(aliveScan.conversationCount, 2)
+        XCTAssertEqual(aliveScan.records.count, 2)
+    }
+
+    func testDefaultSourcesIncludeDesktopAndCLIDirectories() {
+        let sources = TranscriptIndex.defaultSources
+        XCTAssertEqual(sources.count, 2)
+        XCTAssertEqual(sources[0].brainDirectory.standardizedFileURL, TranscriptIndex.defaultBrainDirectory.standardizedFileURL)
+        XCTAssertEqual(sources[0].conversationsDirectory?.standardizedFileURL, ConversationTelemetryReader.defaultDesktopConversationsDirectory.standardizedFileURL)
+        XCTAssertEqual(sources[1].brainDirectory.standardizedFileURL, TranscriptIndex.defaultCLIBrainDirectory.standardizedFileURL)
+        XCTAssertEqual(sources[1].conversationsDirectory?.standardizedFileURL, ConversationTelemetryReader.defaultCLIConversationsDirectory.standardizedFileURL)
+    }
 }

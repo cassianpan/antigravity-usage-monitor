@@ -5,6 +5,7 @@ import type {
   PeriodKey,
   PeriodSummary,
   SessionOutputSpeed,
+  SessionSource,
   SessionUsageItem,
   TranscriptRecord,
 } from '../shared/types.ts';
@@ -29,6 +30,7 @@ export interface AggregationInput {
   savedFullWeekCostUSD?: number | null;
   savedFullWeekTokens?: number | null;
   conversationsById?: Map<string, ConversationMeta>;
+  sourcesByConversationId?: Map<string, SessionSource>;
   snapshotConversationId?: string | null;
   snapshotConversationTitle?: string | null;
   sessionLimit?: number;
@@ -538,6 +540,7 @@ function buildSessions(
   records: TranscriptRecord[],
   nowMs: number,
   conversationsById: Map<string, ConversationMeta>,
+  sourcesByConversationId: Map<string, SessionSource>,
   snapshotConversationId: string | null,
   snapshotConversationTitle: string | null,
   sessionLimit: number,
@@ -635,10 +638,12 @@ function buildSessions(
     const totalInput = acc.uncached + acc.cacheRead;
     const totalTokens = totalInput + acc.output;
 
+    const source = sourcesByConversationId.get(conversationId) ?? meta?.source;
     const item: SessionUsageItem = {
       conversationId,
       shortId,
       title,
+      ...(source ? { source } : {}),
       primaryModel,
       displayModel: displayName(primaryModel),
       estimatedCostUSD: acc.costUSD,
@@ -899,6 +904,7 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
     input.records,
     nowMs,
     input.conversationsById ?? new Map(),
+    input.sourcesByConversationId ?? new Map(),
     input.snapshotConversationId ?? null,
     input.snapshotConversationTitle ?? null,
     input.sessionLimit ?? 30,

@@ -78,15 +78,24 @@ export class UsageMonitorEngine {
       this.paths.pluginLedgerPath,
       this.paths.legacyMacLedgerPath,
     );
-    const syncSqlite = this.paths.conversationsDir ? loadNodeSqliteSync() : null;
-    const initialReader =
-      this.paths.conversationsDir && syncSqlite
-        ? new ConversationTelemetryReader(this.paths.conversationsDir, syncSqlite)
-        : null;
-    if (!this.paths.conversationsDir || syncSqlite) {
+    const hasAnyConversationsDir = this.paths.transcriptSources.some(
+      (s) => s.conversationsDir !== null,
+    );
+    const syncSqlite = hasAnyConversationsDir ? loadNodeSqliteSync() : null;
+    if (!hasAnyConversationsDir || syncSqlite) {
       this.telemetryReaderInitialized = true;
     }
-    this.transcriptIndex = new TranscriptIndex(this.paths.brainDir, this.ledger, initialReader);
+    this.transcriptIndex = new TranscriptIndex(
+      this.paths.transcriptSources.map((src) => ({
+        source: src.source,
+        brainDir: src.brainDir,
+        telemetryReader:
+          src.conversationsDir && syncSqlite
+            ? new ConversationTelemetryReader(src.conversationsDir, syncSqlite)
+            : null,
+      })),
+      this.ledger,
+    );
     this.quotaEvaluator = new QuotaEvaluator({ platform: this.paths.platform });
     this.safetyAuditMonitor = new SafetyAuditMonitor({
       desktopLogCandidates: this.paths.desktopLogCandidates,
@@ -120,12 +129,19 @@ export class UsageMonitorEngine {
 
     if (!this.telemetryReaderInitialized) {
       this.telemetryReaderInitialized = true;
-      if (this.paths.conversationsDir) {
-        const sqliteCtor = await loadNodeSqliteAsync();
-        if (sqliteCtor) {
-          this.transcriptIndex.setTelemetryReader(
-            new ConversationTelemetryReader(this.paths.conversationsDir, sqliteCtor),
-          );
+      const sqliteCtor = await loadNodeSqliteAsync();
+      if (sqliteCtor) {
+        const readersByBrainDir = new Map<string, ConversationTelemetryReader | null>();
+        for (const src of this.paths.transcriptSources) {
+          if (src.conversationsDir) {
+            readersByBrainDir.set(
+              src.brainDir,
+              new ConversationTelemetryReader(src.conversationsDir, sqliteCtor),
+            );
+          }
+        }
+        if (readersByBrainDir.size > 0) {
+          this.transcriptIndex.setTelemetryReaders(readersByBrainDir);
         }
       }
     }
@@ -157,6 +173,7 @@ export class UsageMonitorEngine {
       savedFullWeekCostUSD,
       savedFullWeekTokens: macDefaults?.savedFullWeekTokens ?? null,
       conversationsById: agentInfo.conversationsById,
+      sourcesByConversationId: scanResult.sourcesByConversationId,
       snapshotConversationId: quotaCtx.snapshotConversationId,
       snapshotConversationTitle: quotaCtx.snapshotConversationTitle,
       sessionLimit: options.sessionLimit ?? 30,

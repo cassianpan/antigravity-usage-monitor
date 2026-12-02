@@ -181,17 +181,24 @@ final class UsageMonitorStore {
 
     init(
         preferences: AppPreferences,
-        brainDirectory: URL = TranscriptIndex.defaultBrainDirectory,
+        brainDirectory: URL? = nil,
         cliConfigDirectory: URL = StatusLineBridgeInstaller.defaultCLIConfigDirectory,
         pluginInstaller: AntigravityPluginInstaller = AntigravityPluginInstaller()
     ) {
         self.preferences = preferences
         // Store durable ledger & quota calibration under ~/Library/Application Support/AntigravityUsageMonitor/
         // so writes never wake the cliConfigDirectory snapshot watcher.
-        self.transcriptIndex = TranscriptIndex(
-            brainDirectory: brainDirectory,
-            ledgerURL: UsageLedger.defaultLedgerURL
-        )
+        if let brainDirectory {
+            self.transcriptIndex = TranscriptIndex(
+                brainDirectory: brainDirectory,
+                ledgerURL: UsageLedger.defaultLedgerURL
+            )
+        } else {
+            self.transcriptIndex = TranscriptIndex(
+                sources: TranscriptIndex.defaultSources,
+                ledgerURL: UsageLedger.defaultLedgerURL
+            )
+        }
         self.aggregator = UsageAggregator()
         self.quotaEvaluator = QuotaEvaluator()
         self.quotaEstimator = QuotaEstimator(fileURL: QuotaEstimator.defaultCalibrationURL)
