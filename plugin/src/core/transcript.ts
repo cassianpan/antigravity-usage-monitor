@@ -1,10 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { TranscriptRecord } from '../shared/types.ts';
+import {
+  ConversationTelemetryReader,
+  enrichRecordsWithGenRows,
+} from './conversationTelemetry.ts';
 import { fnv1a64, openRegularFileReadOnly, preadBytes } from './fsSafe.ts';
 import type { UsageLedger } from './ledger.ts';
 
 const HEAD_FINGERPRINT_CAP = 256;
+const MAX_CONSECUTIVE_DB_FAILURES = 3;
 
 interface RawTranscriptLine {
   created_at?: unknown;
@@ -136,6 +141,9 @@ interface FileCursor {
   headFingerprintLength: number;
   records: TranscriptRecord[];
   lastKnownModel: string | null;
+  dbSignature: string | null;
+  dbFailureCount: number;
+  lastFailedDbSignature: string | null;
 }
 
 export interface TranscriptScanResult {
@@ -146,12 +154,28 @@ export interface TranscriptScanResult {
 export class TranscriptIndex {
   private readonly brainDir: string;
   private readonly ledger: UsageLedger | null;
+  private telemetryReader: ConversationTelemetryReader | null;
   private cursors = new Map<string, FileCursor>();
   private hasSeededLedger = false;
 
-  constructor(brainDir: string, ledger?: UsageLedger | null) {
+  constructor(
+    brainDir: string,
+    ledger?: UsageLedger | null,
+    telemetryReader?: ConversationTelemetryReader | null,
+  ) {
     this.brainDir = brainDir;
     this.ledger = ledger ?? null;
+    this.telemetryReader = telemetryReader ?? null;
+  }
+
+  public setTelemetryReader(reader: ConversationTelemetryReader | null): void {
+    if (this.telemetryReader !== reader) {
+      this.telemetryReader = reader;
+      // Invalidate stored dbSignature so next refresh enriches with the newly attached reader.
+      for (const cursor of this.cursors.values()) {
+        cursor.dbSignature = null;
+      }
+    }
   }
 
   public reset(): void {
@@ -206,6 +230,7 @@ export class TranscriptIndex {
         const mtimeMs = stat.mtimeMs;
 
         let fileChanged = !this.hasSeededLedger;
+        let transcriptChanged = false;
         let cursor = this.cursors.get(transcriptPath);
 
         if (cursor) {
@@ -243,9 +268,12 @@ export class TranscriptIndex {
                 headFingerprintLength: upgradedLen,
                 records: fresh.records,
                 lastKnownModel: holder.lastKnownModel,
+                dbSignature: null,
+                dbFailureCount: 0,
+                lastFailedDbSignature: null,
               };
-              this.cursors.set(transcriptPath, cursor);
               fileChanged = true;
+              transcriptChanged = true;
             } else if (fileSize > cursor.byteOffset) {
               const hadNoModelBefore = cursor.lastKnownModel === null;
               const holder = { lastKnownModel: cursor.lastKnownModel };
@@ -271,17 +299,21 @@ export class TranscriptIndex {
               if (delta.records.length > 0) {
                 cursor.records.push(...delta.records);
               }
-              this.cursors.set(transcriptPath, cursor);
               if (delta.records.length > 0 || (hadNoModelBefore && holder.lastKnownModel !== null)) {
                 fileChanged = true;
+                transcriptChanged = true;
               }
             } else {
               cursor.mtimeMs = mtimeMs;
               cursor.headFingerprint = upgradedHash;
               cursor.headFingerprintLength = upgradedLen;
-              this.cursors.set(transcriptPath, cursor);
             }
           }
+
+          if (this.enrichCursorFromDb(cursor, conversationId, transcriptChanged)) {
+            fileChanged = true;
+          }
+          this.cursors.set(transcriptPath, cursor);
 
           if (cursor.records.length > 0) {
             conversationIds.add(conversationId);
@@ -302,7 +334,11 @@ export class TranscriptIndex {
             headFingerprintLength: headData.length,
             records: fresh.records,
             lastKnownModel: holder.lastKnownModel,
+            dbSignature: null,
+            dbFailureCount: 0,
+            lastFailedDbSignature: null,
           };
+          this.enrichCursorFromDb(cursor, conversationId, true);
           this.cursors.set(transcriptPath, cursor);
           if (cursor.records.length > 0) {
             conversationIds.add(conversationId);
@@ -370,5 +406,46 @@ export class TranscriptIndex {
       return { records: [single], newOffset: offset + data.length };
     }
     return { records: [], newOffset: offset };
+  }
+
+  private enrichCursorFromDb(
+    cursor: FileCursor,
+    conversationId: string,
+    forceCheck: boolean,
+  ): boolean {
+    if (!this.telemetryReader || cursor.records.length === 0) {
+      return false;
+    }
+    const currentSig = this.telemetryReader.signature(conversationId);
+    if (!forceCheck && cursor.dbSignature === currentSig) {
+      return false;
+    }
+    const res = this.telemetryReader.readGenMetadata(conversationId);
+    if (res.kind === 'transientFailure') {
+      // Bounded retry per signature: after N consecutive failures on the same signature,
+      // park on this signature until the DB or -wal changes to avoid hot-looping corrupt DBs.
+      if (cursor.lastFailedDbSignature === currentSig) {
+        cursor.dbFailureCount += 1;
+      } else {
+        cursor.lastFailedDbSignature = currentSig;
+        cursor.dbFailureCount = 1;
+      }
+      if (cursor.dbFailureCount >= MAX_CONSECUTIVE_DB_FAILURES) {
+        cursor.dbSignature = currentSig;
+      }
+      return false;
+    }
+    cursor.dbSignature = res.signature;
+    cursor.dbFailureCount = 0;
+    cursor.lastFailedDbSignature = null;
+    if (res.kind === 'missing' || res.rows.length === 0) {
+      return false;
+    }
+    const enriched = enrichRecordsWithGenRows(cursor.records, res.rows);
+    if (enriched.changed) {
+      cursor.records = enriched.records;
+      return true;
+    }
+    return false;
   }
 }

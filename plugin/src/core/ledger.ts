@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import type { TranscriptRecord } from '../shared/types.ts';
+import { MAX_TELEMETRY_DURATION_MS, modelPriorityLevel } from './conversationTelemetry.ts';
 import { loadVersionedJson, savePrivateFileAtomic } from './fsSafe.ts';
 
 export interface CompactEntry {
@@ -13,6 +14,12 @@ export interface CompactEntry {
   c: number;
   /** Output tokens. */
   o: number;
+  /** Optional thinking tokens (`> 0 && <= o`). */
+  k?: number;
+  /** Optional TTFT in milliseconds (`>= 0`). */
+  f?: number;
+  /** Optional streaming duration in milliseconds (`> 0`). */
+  s?: number;
 }
 
 interface UsageLedgerFile {
@@ -22,28 +29,66 @@ interface UsageLedgerFile {
 }
 
 function normalizeEpochSec(sec: number): number {
-  return Number.isFinite(sec) ? Math.round(sec * 1000) / 1000 : 0;
+  const scaled = Math.round(sec * 1000);
+  if (!Number.isFinite(scaled) || Math.abs(scaled) >= 9_000_000_000_000_000) {
+    return 0;
+  }
+  return scaled / 1000;
+}
+
+function sanitizeOptionalThinking(raw: unknown, outputTokens: number): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return undefined;
+  const val = Math.round(raw);
+  return val > 0 && val <= outputTokens ? val : undefined;
+}
+
+function sanitizeOptionalTtft(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return undefined;
+  const val = Math.round(raw);
+  return val >= 0 && val <= MAX_TELEMETRY_DURATION_MS ? val : undefined;
+}
+
+function sanitizeOptionalStreaming(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return undefined;
+  const val = Math.round(raw);
+  return val > 0 && val <= MAX_TELEMETRY_DURATION_MS ? val : undefined;
 }
 
 function toCompact(record: TranscriptRecord): CompactEntry {
-  return {
+  const o = Math.max(0, Math.trunc(record.outputTokens));
+  const entry: CompactEntry = {
     t: normalizeEpochSec(record.timestampMs / 1000),
     m: record.model,
     i: Math.max(0, Math.trunc(record.inputTokens)),
     c: Math.max(0, Math.trunc(record.cacheReadTokens)),
-    o: Math.max(0, Math.trunc(record.outputTokens)),
+    o,
   };
+  const k = sanitizeOptionalThinking(record.thinkingTokens, o);
+  const f = sanitizeOptionalTtft(record.ttftMs);
+  const s = sanitizeOptionalStreaming(record.streamingMs);
+  if (k !== undefined) entry.k = k;
+  if (f !== undefined) entry.f = f;
+  if (s !== undefined) entry.s = s;
+  return entry;
 }
 
 function fromCompact(entry: CompactEntry, conversationId: string): TranscriptRecord {
-  return {
+  const outputTokens = Math.max(0, Math.trunc(entry.o));
+  const rec: TranscriptRecord = {
     timestampMs: Math.round(entry.t * 1000),
     model: entry.m,
     inputTokens: Math.max(0, Math.trunc(entry.i)),
     cacheReadTokens: Math.max(0, Math.trunc(entry.c)),
-    outputTokens: Math.max(0, Math.trunc(entry.o)),
+    outputTokens,
     conversationId,
   };
+  const k = sanitizeOptionalThinking(entry.k, outputTokens);
+  const f = sanitizeOptionalTtft(entry.f);
+  const s = sanitizeOptionalStreaming(entry.s);
+  if (k !== undefined) rec.thinkingTokens = k;
+  if (f !== undefined) rec.ttftMs = f;
+  if (s !== undefined) rec.streamingMs = s;
+  return rec;
 }
 
 function validateLedgerPayload(raw: unknown): UsageLedgerFile | null {
@@ -70,13 +115,22 @@ function validateLedgerPayload(raw: unknown): UsageLedgerFile | null {
       ) {
         return null;
       }
-      entries.push({
+      const o = Math.max(0, Math.trunc(e.o));
+      const entry: CompactEntry = {
         t: normalizeEpochSec(e.t),
         m: e.m,
         i: Math.max(0, Math.trunc(e.i)),
         c: Math.max(0, Math.trunc(e.c)),
-        o: Math.max(0, Math.trunc(e.o)),
-      });
+        o,
+      };
+      // Per-field fault tolerance: drop invalid optional k/f/s while keeping the valid base entry intact.
+      const k = sanitizeOptionalThinking(e.k, o);
+      const f = sanitizeOptionalTtft(e.f);
+      const s = sanitizeOptionalStreaming(e.s);
+      if (k !== undefined) entry.k = k;
+      if (f !== undefined) entry.f = f;
+      if (s !== undefined) entry.s = s;
+      entries.push(entry);
     }
     conversations[convId] = entries;
   }
@@ -88,59 +142,96 @@ function validateLedgerPayload(raw: unknown): UsageLedgerFile | null {
   };
 }
 
-function entryEquals(x: CompactEntry, y: CompactEntry): boolean {
+/** Identity equality `(roundMs(t), i, c, o)` used for monotonic alignment and prefix truncation guard. */
+function sameIdentity(x: CompactEntry, y: CompactEntry): boolean {
   return (
     Math.round(x.t * 1000) === Math.round(y.t * 1000) &&
-    x.m === y.m &&
     x.i === y.i &&
     x.c === y.c &&
     x.o === y.o
   );
 }
 
-function entriesEqual(a: CompactEntry[] | undefined, b: CompactEntry[]): boolean {
+/** Full content equality including model and optional `k/f/s`, used only to decide whether to persist. */
+function sameContent(x: CompactEntry, y: CompactEntry): boolean {
+  return (
+    sameIdentity(x, y) &&
+    x.m === y.m &&
+    x.k === y.k &&
+    x.f === y.f &&
+    x.s === y.s
+  );
+}
+
+function entriesContentEqual(a: CompactEntry[] | undefined, b: CompactEntry[]): boolean {
   if (!a || a.length !== b.length) return false;
   for (let idx = 0; idx < a.length; idx += 1) {
-    if (!entryEquals(a[idx], b[idx])) {
+    if (!sameContent(a[idx], b[idx])) {
       return false;
     }
   }
   return true;
 }
 
-function isStrictPrefix(shorter: CompactEntry[], longer: CompactEntry[]): boolean {
-  if (shorter.length >= longer.length) return false;
-  for (let idx = 0; idx < shorter.length; idx += 1) {
-    if (!entryEquals(shorter[idx], longer[idx])) {
-      return false;
-    }
-  }
-  return true;
+function mergeMonotonicEntry(existing: CompactEntry, incoming: CompactEntry): CompactEntry {
+  const oldLevel = modelPriorityLevel(existing.m);
+  const newLevel = modelPriorityLevel(incoming.m);
+  const mergedModel = newLevel >= oldLevel ? incoming.m : existing.m;
+  const merged: CompactEntry = {
+    t: incoming.t,
+    m: mergedModel,
+    i: incoming.i,
+    c: incoming.c,
+    o: incoming.o,
+  };
+  const k = incoming.k ?? existing.k;
+  const f = incoming.f ?? existing.f;
+  const s = incoming.s ?? existing.s;
+  if (k !== undefined) merged.k = k;
+  if (f !== undefined) merged.f = f;
+  if (s !== undefined) merged.s = s;
+  return merged;
 }
 
-function countUnknownModels(entries: CompactEntry[]): number {
-  let count = 0;
-  for (const e of entries) {
-    if (e.m.toLowerCase() === 'unknown') count += 1;
+/**
+ * Arbitrary-length common-prefix monotonic merge with short-scan truncation guard,
+ * mirroring Swift `UsageLedger.mergeConversationEntries`.
+ */
+function mergeConversationEntries(
+  existing: CompactEntry[] | undefined,
+  incoming: CompactEntry[],
+): CompactEntry[] {
+  if (!existing || existing.length === 0) {
+    return incoming;
   }
-  return count;
-}
 
-function sameMetricsIgnoringModel(a: CompactEntry[], b: CompactEntry[]): boolean {
-  if (a.length !== b.length) return false;
-  for (let idx = 0; idx < a.length; idx += 1) {
-    const x = a[idx];
-    const y = b[idx];
-    if (
-      Math.round(x.t * 1000) !== Math.round(y.t * 1000) ||
-      x.i !== y.i ||
-      x.c !== y.c ||
-      x.o !== y.o
-    ) {
-      return false;
+  // Short-scan truncation guard: if incoming is a strict identity prefix of existing,
+  // retain full existing length and monotonically merge the prefix in place.
+  if (incoming.length < existing.length) {
+    let isIdentityPrefix = true;
+    for (let idx = 0; idx < incoming.length; idx += 1) {
+      if (!sameIdentity(existing[idx], incoming[idx])) {
+        isIdentityPrefix = false;
+        break;
+      }
+    }
+    if (isIdentityPrefix) {
+      const merged = existing.slice();
+      for (let idx = 0; idx < incoming.length; idx += 1) {
+        merged[idx] = mergeMonotonicEntry(existing[idx], incoming[idx]);
+      }
+      return merged;
     }
   }
-  return true;
+
+  const merged = incoming.slice();
+  const prefixLen = Math.min(existing.length, incoming.length);
+  for (let idx = 0; idx < prefixLen; idx += 1) {
+    if (sameIdentity(existing[idx], incoming[idx])) {
+      merged[idx] = mergeMonotonicEntry(existing[idx], incoming[idx]);
+    }
+  }
+  return merged;
 }
 
 /**
@@ -177,23 +268,10 @@ export class UsageLedger {
       if (liveRecords.length === 0) continue;
       const compact = liveRecords.map(toCompact);
       const existing = this.conversations[convId];
+      const merged = mergeConversationEntries(existing, compact);
 
-      // Avoid truncating a richer archived/legacy entry back to a strict prefix
-      // during a mid-write flush race, and avoid downgrading resolved models back to "unknown".
-      if (existing) {
-        if (isStrictPrefix(compact, existing)) {
-          continue;
-        }
-        if (
-          sameMetricsIgnoringModel(existing, compact) &&
-          countUnknownModels(compact) > countUnknownModels(existing)
-        ) {
-          continue;
-        }
-      }
-
-      if (!entriesEqual(existing, compact)) {
-        this.conversations[convId] = compact;
+      if (!entriesContentEqual(existing, merged)) {
+        this.conversations[convId] = merged;
         this.hasUnflushedChanges = true;
         mutated = true;
       }
@@ -299,14 +377,10 @@ export class UsageLedger {
     for (const [convId, legacyEntries] of Object.entries(legacy.data.conversations)) {
       if (legacyEntries.length === 0) continue;
       const existing = this.conversations[convId];
-      const shouldAdopt =
-        !existing ||
-        legacyEntries.length > existing.length ||
-        (sameMetricsIgnoringModel(existing, legacyEntries) &&
-          countUnknownModels(legacyEntries) < countUnknownModels(existing));
+      const merged = mergeConversationEntries(existing, legacyEntries);
 
-      if (shouldAdopt && !entriesEqual(existing, legacyEntries)) {
-        this.conversations[convId] = legacyEntries;
+      if (!entriesContentEqual(existing, merged)) {
+        this.conversations[convId] = merged;
         this.hasUnflushedChanges = true;
         mutated = true;
       }

@@ -124,6 +124,7 @@ public struct TranscriptParser: Sendable {
 /// Incremental file-cursor index over `~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl`.
 public final class TranscriptIndex: Sendable {
     private static let headFingerprintCap = 256
+    private static let maxConsecutiveDBFailures = 3
 
     private struct FileCursor: Sendable {
         var inode: UInt64
@@ -134,6 +135,9 @@ public final class TranscriptIndex: Sendable {
         var headFingerprintLength: Int
         var records: [TranscriptRecord]
         var lastKnownModel: String?
+        var dbSignature: String?
+        var dbFailureCount: Int = 0
+        var lastFailedDBSignature: String? = nil
     }
 
     private struct State: Sendable {
@@ -144,17 +148,31 @@ public final class TranscriptIndex: Sendable {
     private let brainDirectory: URL
     private let parser: TranscriptParser
     private let ledger: UsageLedger?
+    private let telemetryReader: ConversationTelemetryReader?
+    private let pricing: PricingCatalog
     private let state = Mutex<State>(State())
     private let refreshLock = Mutex<Void>(())
 
     public init(
         brainDirectory: URL,
         parser: TranscriptParser = TranscriptParser(),
-        ledgerURL: URL? = nil
+        ledgerURL: URL? = nil,
+        conversationsDirectory: URL? = nil,
+        pricing: PricingCatalog = .default
     ) {
         self.brainDirectory = brainDirectory
         self.parser = parser
         self.ledger = ledgerURL.map { UsageLedger(fileURL: $0) }
+        self.pricing = pricing
+        if let conversationsDirectory {
+            self.telemetryReader = ConversationTelemetryReader(conversationsDirectory: conversationsDirectory)
+        } else if brainDirectory.standardizedFileURL == Self.defaultBrainDirectory.standardizedFileURL {
+            self.telemetryReader = ConversationTelemetryReader(
+                conversationsDirectory: ConversationTelemetryReader.defaultDesktopConversationsDirectory
+            )
+        } else {
+            self.telemetryReader = nil
+        }
     }
 
     public static var defaultBrainDirectory: URL {
@@ -191,6 +209,8 @@ public final class TranscriptIndex: Sendable {
             var allRecords: [TranscriptRecord] = []
             var changedByConversation: [String: [TranscriptRecord]] = [:]
             var conversationIds = Set<String>()
+            var pendingDBChecks: [(path: String, conversationId: String, currentSig: String, forceCheck: Bool)] = []
+            var changedPaths = Set<String>()
 
             for dir in conversationDirs {
                 let transcriptURL = dir
@@ -217,6 +237,7 @@ public final class TranscriptIndex: Sendable {
                 let mtimeNsec = st.st_mtimespec.tv_nsec
 
                 var fileChanged = !hasSeededLedger
+                var transcriptChanged = false
                 if var cursor = cursors[path] {
                     let unchangedMeta = cursor.inode == inode
                         && cursor.byteOffset == fileSize
@@ -261,10 +282,11 @@ public final class TranscriptIndex: Sendable {
                                 headFingerprint: upgradedHash,
                                 headFingerprintLength: upgradedLen,
                                 records: fresh.records,
-                                lastKnownModel: lastModel
+                                lastKnownModel: lastModel,
+                                dbSignature: nil
                             )
-                            cursors[path] = cursor
                             fileChanged = true
+                            transcriptChanged = true
                         } else if fileSize > cursor.byteOffset {
                             let hadNoModelBefore = (cursor.lastKnownModel == nil)
                             var lastModel = cursor.lastKnownModel
@@ -285,32 +307,35 @@ public final class TranscriptIndex: Sendable {
                                             inputTokens: rec.inputTokens,
                                             cacheReadTokens: rec.cacheReadTokens,
                                             outputTokens: rec.outputTokens,
-                                            conversationId: rec.conversationId
+                                            conversationId: rec.conversationId,
+                                            thinkingTokens: rec.thinkingTokens,
+                                            ttftMs: rec.ttftMs,
+                                            streamingMs: rec.streamingMs
                                         )
                                     }
                                     return rec
                                 }
                             }
                             cursor.records.append(contentsOf: delta.records)
-                            cursors[path] = cursor
                             if !delta.records.isEmpty || (hadNoModelBefore && lastModel != nil) {
                                 fileChanged = true
+                                transcriptChanged = true
                             }
                         } else {
                             cursor.mtimeSec = mtimeSec
                             cursor.mtimeNsec = mtimeNsec
                             cursor.headFingerprint = upgradedHash
                             cursor.headFingerprintLength = upgradedLen
-                            cursors[path] = cursor
                         }
                     }
 
-                    if !cursor.records.isEmpty {
-                        conversationIds.insert(conversationId)
-                        if fileChanged {
-                            changedByConversation[conversationId] = cursor.records
+                    cursors[path] = cursor
+                    if fileChanged { changedPaths.insert(path) }
+                    if let reader = telemetryReader, !cursor.records.isEmpty {
+                        let currentSig = reader.signature(for: conversationId)
+                        if transcriptChanged || cursor.dbSignature != currentSig {
+                            pendingDBChecks.append((path: path, conversationId: conversationId, currentSig: currentSig, forceCheck: transcriptChanged))
                         }
-                        allRecords.append(contentsOf: cursor.records)
                     }
                 } else {
                     let headData = VersionedJSONFileStore.preadBytes(
@@ -328,13 +353,73 @@ public final class TranscriptIndex: Sendable {
                         headFingerprint: VersionedJSONFileStore.fnv1a64(headData),
                         headFingerprintLength: headData.count,
                         records: fresh.records,
-                        lastKnownModel: lastModel
+                        lastKnownModel: lastModel,
+                        dbSignature: nil
                     )
                     cursors[path] = cursor
                     if !cursor.records.isEmpty {
-                        conversationIds.insert(conversationId)
-                        changedByConversation[conversationId] = cursor.records
-                        allRecords.append(contentsOf: cursor.records)
+                        changedPaths.insert(path)
+                        if let reader = telemetryReader {
+                            let currentSig = reader.signature(for: conversationId)
+                            pendingDBChecks.append((path: path, conversationId: conversationId, currentSig: currentSig, forceCheck: true))
+                        }
+                    }
+                }
+            }
+
+            // Read changed/cold conversation DBs in parallel when >= 4 conversations need enrichment.
+            if let reader = telemetryReader, !pendingDBChecks.isEmpty {
+                let dbResults: [ConversationDBReadResult]
+                if pendingDBChecks.count >= 4 {
+                    let box = Mutex<[ConversationDBReadResult]>(Array(repeating: .transientFailure, count: pendingDBChecks.count))
+                    let jobs = pendingDBChecks
+                    DispatchQueue.concurrentPerform(iterations: jobs.count) { idx in
+                        let res = reader.readGenMetadata(for: jobs[idx].conversationId)
+                        box.withLock { $0[idx] = res }
+                    }
+                    dbResults = box.withLock { $0 }
+                } else {
+                    dbResults = pendingDBChecks.map { reader.readGenMetadata(for: $0.conversationId) }
+                }
+
+                for (idx, job) in pendingDBChecks.enumerated() {
+                    guard var cursor = cursors[job.path] else { continue }
+                    switch dbResults[idx] {
+                    case .loaded(let rows, let sig):
+                        cursor.dbSignature = sig
+                        cursor.dbFailureCount = 0
+                        cursor.lastFailedDBSignature = nil
+                        if !rows.isEmpty {
+                            let enriched = ConversationTelemetryReader.enrichRecords(
+                                cursor.records,
+                                with: rows,
+                                pricing: pricing,
+                                resolveModels: true
+                            )
+                            if enriched.records != cursor.records {
+                                cursor.records = enriched.records
+                                changedPaths.insert(job.path)
+                            }
+                        }
+                        cursors[job.path] = cursor
+                    case .missing(let sig):
+                        cursor.dbSignature = sig
+                        cursor.dbFailureCount = 0
+                        cursor.lastFailedDBSignature = nil
+                        cursors[job.path] = cursor
+                    case .transientFailure:
+                        // Bounded retry per signature: after N consecutive failures on the same signature,
+                        // park on this signature until the DB or -wal actually changes to avoid hot-looping corrupt DBs.
+                        if cursor.lastFailedDBSignature == job.currentSig {
+                            cursor.dbFailureCount += 1
+                        } else {
+                            cursor.lastFailedDBSignature = job.currentSig
+                            cursor.dbFailureCount = 1
+                        }
+                        if cursor.dbFailureCount >= Self.maxConsecutiveDBFailures {
+                            cursor.dbSignature = job.currentSig
+                        }
+                        cursors[job.path] = cursor
                     }
                 }
             }
@@ -342,6 +427,16 @@ public final class TranscriptIndex: Sendable {
             // Prune removed files from live cursor cache (persisted ledger retains their numeric history).
             for key in cursors.keys where !activePaths.contains(key) {
                 cursors.removeValue(forKey: key)
+            }
+
+            for path in activePaths {
+                guard let cursor = cursors[path], !cursor.records.isEmpty else { continue }
+                let cid = cursor.records[0].conversationId
+                conversationIds.insert(cid)
+                if changedPaths.contains(path) {
+                    changedByConversation[cid] = cursor.records
+                }
+                allRecords.append(contentsOf: cursor.records)
             }
 
             let forceInitialFlush = !hasSeededLedger

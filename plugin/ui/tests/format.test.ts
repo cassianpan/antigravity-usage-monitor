@@ -1059,3 +1059,59 @@ test('aligns safety audit zero-overhead calm row, quota drain range, multiplier 
   assert.match(bubble, /失败 1/);
   assert.match(bubble, /~3\.0 字\/token/);
 });
+
+test('model tooltip and focus session render thinking token breakdown only when thinkingTokens > 0', () => {
+  const base = makePayload();
+  const baseModel = base.modelsByPeriod.month[0]!;
+  const baseSession = base.sessions[0]!;
+  const withoutThinking = makePayload({
+    modelsByPeriod: {
+      ...base.modelsByPeriod,
+      month: [
+        {
+          ...baseModel,
+          outputTokens: 1000,
+          thinkingTokens: undefined,
+        },
+      ],
+    },
+  });
+  const tipNoThink = resolveHoverTip(withoutThinking, { ...createInitialUIState(420), period: 'month' }, 'model:0');
+  assert.ok(tipNoThink);
+  assert.doesNotMatch(renderTipBubble(tipNoThink), /思考 Token|Thinking/);
+
+  const withThinking = makePayload({
+    modelsByPeriod: {
+      ...base.modelsByPeriod,
+      month: [
+        {
+          ...baseModel,
+          outputTokens: 1000,
+          thinkingTokens: 420,
+          thinkingShare: 0.42,
+        },
+      ],
+    },
+    sessions: [
+      {
+        ...baseSession,
+        outputTokens: 1000,
+        thinkingTokens: 420,
+        thinkingShare: 0.42,
+      },
+    ],
+    activeSession: {
+      ...baseSession,
+      outputTokens: 1000,
+      thinkingTokens: 420,
+      thinkingShare: 0.42,
+    },
+  });
+  const tipThink = resolveHoverTip(withThinking, { ...createInitialUIState(420), period: 'month' }, 'model:0');
+  assert.ok(tipThink);
+  assert.match(renderTipBubble(tipThink), /思考 Token/);
+  assert.match(renderTipBubble(tipThink), /420 \(42%\)/);
+
+  const wideHtml = renderDashboard(withThinking, { ...createInitialUIState(900), isLoading: false });
+  assert.match(wideHtml, /含思考 420 \(42%\)/);
+});

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import catalogData from '../../shared/pricing-catalog.json' with { type: 'json' };
+import { KNOWN_MODEL_ENUMS, modelPriorityLevel } from '../src/core/conversationTelemetry.ts';
 import {
   cacheSavingsUSD,
   costUSD,
@@ -92,4 +93,18 @@ test('costUSD and cacheSavingsUSD handle standard and long-context tiered pricin
   assert.ok(Math.abs(longCost - (0.6 + 0.04 + 0.18)) < 1e-9);
   const longSave = cacheSavingsUSD(g3pro, 100_000, 150_000);
   assert.ok(Math.abs(longSave - 0.36) < 1e-9);
+});
+
+test('KNOWN_MODEL_ENUMS matches shared/pricing-catalog.json modelEnums 1-to-1 and all Level 3 entries are priced', () => {
+  const sharedEnums = (catalogData as unknown as { modelEnums?: Record<string, string> }).modelEnums;
+  assert.ok(sharedEnums && Object.keys(sharedEnums).length >= 25);
+  assert.equal(KNOWN_MODEL_ENUMS.size, Object.keys(sharedEnums).length);
+  const at = new Date('2026-12-01T00:00:00Z');
+  for (const [k, v] of Object.entries(sharedEnums)) {
+    const id = Number.parseInt(k, 10);
+    assert.equal(KNOWN_MODEL_ENUMS.get(id), v);
+    if (modelPriorityLevel(v) === 3) {
+      assert.ok(priceFor(v, at) !== null, `Level 3 modelEnum ${id} (${v}) must be priced`);
+    }
+  }
 });

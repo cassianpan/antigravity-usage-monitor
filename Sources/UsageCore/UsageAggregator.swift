@@ -97,7 +97,75 @@ public struct UsageAggregator: Sendable {
         let lastAge = max(0, now.timeIntervalSince(latest.timestamp))
         let isActive = lastAge <= 60
 
-        // Compute per-turn approximate tok/s within each conversation, then quarantine per-model MAD outliers.
+        // Prefer exact streaming telemetry when >= 3 exact replies or >= 50% of recent replies carry streamingMs > 0.
+        let exactRecords = recent.filter { rec in
+            guard let ms = rec.streamingMs, ms > 0 else { return false }
+            let rate = Double(rec.outputTokens) / (Double(ms) / 1000.0)
+            return rate.isFinite && rate > 0
+        }
+        let meetsExactThreshold = exactRecords.count >= 3
+            || (!exactRecords.isEmpty && exactRecords.count * 2 >= recent.count)
+
+        if meetsExactThreshold {
+            var exactSamples: [OutputSpeedSample] = []
+            exactSamples.reserveCapacity(exactRecords.count)
+
+            var totalTokens1h = 0.0
+            var totalMs1h = 0.0
+            var totalTokens5m = 0.0
+            var totalMs5m = 0.0
+            var ttftSum = 0.0
+            var ttftCount = 0
+
+            for (idx, rec) in exactRecords.enumerated() {
+                guard let ms = rec.streamingMs, ms > 0 else { continue }
+                let rate = Double(rec.outputTokens) / (Double(ms) / 1000.0)
+                totalTokens1h += Double(rec.outputTokens)
+                totalMs1h += Double(ms)
+                if rec.timestamp >= fiveMinutesAgo {
+                    totalTokens5m += Double(rec.outputTokens)
+                    totalMs5m += Double(ms)
+                }
+                if let f = rec.ttftMs, f >= 0 {
+                    ttftSum += Double(f)
+                    ttftCount += 1
+                }
+                exactSamples.append(OutputSpeedSample(
+                    id: idx,
+                    timestamp: rec.timestamp,
+                    tokensPerSec: rate,
+                    outputTokens: rec.outputTokens,
+                    modelDisplayName: PricingCatalog.displayName(for: rec.model),
+                    ttftMs: rec.ttftMs,
+                    isExact: true
+                ))
+            }
+
+            let weighted5m: Double? = totalMs5m > 0
+                ? (totalTokens5m * 1000.0 / totalMs5m)
+                : nil
+            let weighted1h: Double? = totalMs1h > 0
+                ? (totalTokens1h * 1000.0 / totalMs1h)
+                : nil
+            let avgTtft: Double? = ttftCount > 0 ? (ttftSum / Double(ttftCount)) : nil
+            let sparkline = Array(exactSamples.suffix(18).map(\.tokensPerSec))
+
+            return OutputSpeedSnapshot(
+                recent5mTokPerSec: weighted5m,
+                recent1hTokPerSec: weighted1h,
+                recent1hReplyCount: exactSamples.count,
+                latestModelName: PricingCatalog.displayName(for: latest.model),
+                sparkline: sparkline,
+                samples: exactSamples,
+                isRecentlyActive: isActive,
+                lastResponseAgeSeconds: lastAge,
+                isExact: true,
+                averageTtftMs: avgTtft,
+                exactSampleCount: exactSamples.count
+            )
+        }
+
+        // Fallback: compute per-turn approximate tok/s within each conversation, then quarantine per-model MAD outliers.
         struct RawSpeedSample {
             let timestamp: Date
             let rate: Double
@@ -252,6 +320,7 @@ public struct UsageAggregator: Sendable {
         var uncached = 0
         var cacheRead = 0
         var output = 0
+        var thinking = 0
         var costUSD = 0.0
         var savingsUSD = 0.0
         var geminiCostUSD = 0.0
@@ -262,6 +331,9 @@ public struct UsageAggregator: Sendable {
             uncached += record.inputTokens
             cacheRead += record.cacheReadTokens
             output += record.outputTokens
+            if let k = record.thinkingTokens, k > 0 {
+                thinking += k
+            }
             let isGemini = PricingCatalog.isGeminiQuotaFamily(record.model)
             if isGemini {
                 geminiUncached += record.inputTokens
@@ -290,6 +362,7 @@ public struct UsageAggregator: Sendable {
             uncachedInputTokens: uncached,
             cacheReadTokens: cacheRead,
             outputTokens: output,
+            thinkingTokens: thinking,
             requestCount: records.count,
             estimatedCostUSD: costUSD,
             cacheSavingsUSD: savingsUSD,
@@ -304,6 +377,7 @@ public struct UsageAggregator: Sendable {
             var uncached = 0
             var cacheRead = 0
             var output = 0
+            var thinking = 0
             var count = 0
             var costUSD = 0.0
             var savingsUSD = 0.0
@@ -316,6 +390,9 @@ public struct UsageAggregator: Sendable {
             acc.uncached += record.inputTokens
             acc.cacheRead += record.cacheReadTokens
             acc.output += record.outputTokens
+            if let k = record.thinkingTokens, k > 0 {
+                acc.thinking += k
+            }
             acc.count += 1
             if let price = pricing.price(for: record.model, at: record.timestamp) {
                 acc.anyPriced = true
@@ -339,6 +416,7 @@ public struct UsageAggregator: Sendable {
                 uncachedInputTokens: acc.uncached,
                 cacheReadTokens: acc.cacheRead,
                 outputTokens: acc.output,
+                thinkingTokens: acc.thinking,
                 requestCount: acc.count,
                 estimatedCostUSD: acc.anyPriced ? acc.costUSD : nil,
                 cacheSavingsUSD: acc.anyPriced ? acc.savingsUSD : nil

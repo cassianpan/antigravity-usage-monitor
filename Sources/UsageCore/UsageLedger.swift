@@ -17,14 +17,110 @@ public final class UsageLedger: Sendable {
         public let c: Int
         /// Output tokens.
         public let o: Int
+        /// Optional thinking tokens (strictly `> 0 && <= o`).
+        public let k: Int?
+        /// Optional TTFT in milliseconds (`>= 0`).
+        public let f: Int?
+        /// Optional streaming generation duration in milliseconds (`> 0`).
+        public let s: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case t, m, i, c, o, k, f, s
+        }
+
+        public init(
+            t: Double,
+            m: String,
+            i: Int,
+            c: Int,
+            o: Int,
+            k: Int? = nil,
+            f: Int? = nil,
+            s: Int? = nil
+        ) {
+            let scaledT = (t * 1000.0).rounded()
+            if scaledT.isFinite && abs(scaledT) < 9_000_000_000_000_000.0 {
+                self.t = scaledT / 1000.0
+            } else {
+                self.t = 0
+            }
+            self.m = m
+            self.i = max(0, i)
+            self.c = max(0, c)
+            self.o = max(0, o)
+            if let k, k > 0, k <= self.o {
+                self.k = k
+            } else {
+                self.k = nil
+            }
+            if let f, f >= 0, f <= TranscriptRecord.maxTelemetryDurationMs {
+                self.f = f
+            } else {
+                self.f = nil
+            }
+            if let s, s > 0, s <= TranscriptRecord.maxTelemetryDurationMs {
+                self.s = s
+            } else {
+                self.s = nil
+            }
+        }
 
         public init(from record: TranscriptRecord) {
             let raw = record.timestamp.timeIntervalSince1970
-            self.t = raw.isFinite ? (raw * 1000.0).rounded() / 1000.0 : 0
-            self.m = record.model
-            self.i = record.inputTokens
-            self.c = record.cacheReadTokens
-            self.o = record.outputTokens
+            self.init(
+                t: raw,
+                m: record.model,
+                i: record.inputTokens,
+                c: record.cacheReadTokens,
+                o: record.outputTokens,
+                k: record.thinkingTokens,
+                f: record.ttftMs,
+                s: record.streamingMs
+            )
+        }
+
+        /// Fault-tolerant per-field decoder for optional `k/f/s`: invalid optional fields are silently dropped
+        /// while preserving the base `t/m/i/c/o` ledger entry.
+        public init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            let rawT = try container.decode(Double.self, forKey: .t)
+            let rawM = try container.decode(String.self, forKey: .m)
+            let rawI = try container.decode(Int.self, forKey: .i)
+            let rawC = try container.decode(Int.self, forKey: .c)
+            let rawO = try container.decode(Int.self, forKey: .o)
+
+            func decodeOptionalInt(_ key: CodingKeys) -> Int? {
+                if let intVal = try? container.decodeIfPresent(Int.self, forKey: key) {
+                    return intVal
+                }
+                if let dblVal = try? container.decodeIfPresent(Double.self, forKey: key),
+                   dblVal.isFinite {
+                    let rounded = dblVal.rounded()
+                    // Guard strictly within IEEE-754 exact/safe range before Int conversion to prevent runtime trap.
+                    if rounded >= -9_000_000_000_000_000.0 && rounded <= 9_000_000_000_000_000.0 {
+                        return Int(exactly: rounded)
+                    }
+                }
+                return nil
+            }
+
+            let rawK = decodeOptionalInt(.k)
+            let rawF = decodeOptionalInt(.f)
+            let rawS = decodeOptionalInt(.s)
+
+            self.init(t: rawT, m: rawM, i: rawI, c: rawC, o: rawO, k: rawK, f: rawF, s: rawS)
+        }
+
+        public func encode(to encoder: any Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(t, forKey: .t)
+            try container.encode(m, forKey: .m)
+            try container.encode(i, forKey: .i)
+            try container.encode(c, forKey: .c)
+            try container.encode(o, forKey: .o)
+            try container.encodeIfPresent(k, forKey: .k)
+            try container.encodeIfPresent(f, forKey: .f)
+            try container.encodeIfPresent(s, forKey: .s)
         }
 
         public func toRecord(conversationId: String) -> TranscriptRecord {
@@ -34,7 +130,45 @@ public final class UsageLedger: Sendable {
                 inputTokens: i,
                 cacheReadTokens: c,
                 outputTokens: o,
-                conversationId: conversationId
+                conversationId: conversationId,
+                thinkingTokens: k,
+                ttftMs: f,
+                streamingMs: s
+            )
+        }
+
+        /// Identity equality `(roundMs(t), i, c, o)` used for monotonic alignment and prefix truncation protection.
+        public static func sameIdentity(_ lhs: CompactEntry, _ rhs: CompactEntry) -> Bool {
+            (lhs.t * 1000.0).rounded() == (rhs.t * 1000.0).rounded()
+                && lhs.i == rhs.i
+                && lhs.c == rhs.c
+                && lhs.o == rhs.o
+        }
+
+        /// Full content equality including model and optional telemetry fields, used to decide persistence writes.
+        public static func sameContent(_ lhs: CompactEntry, _ rhs: CompactEntry) -> Bool {
+            sameIdentity(lhs, rhs)
+                && lhs.m == rhs.m
+                && lhs.k == rhs.k
+                && lhs.f == rhs.f
+                && lhs.s == rhs.s
+        }
+
+        /// Monotonic field-level merge for two entries with identical `(t, i, c, o)`:
+        /// optional `k/f/s` never downgrade to nil, and model priority strictly upgrades (Level 3 > Level 2 > Level 1).
+        public static func mergeMonotonic(existing: CompactEntry, incoming: CompactEntry) -> CompactEntry {
+            let oldLevel = ConversationTelemetryReader.modelPriorityLevel(existing.m)
+            let newLevel = ConversationTelemetryReader.modelPriorityLevel(incoming.m)
+            let mergedModel: String = (newLevel >= oldLevel) ? incoming.m : existing.m
+            return CompactEntry(
+                t: incoming.t,
+                m: mergedModel,
+                i: incoming.i,
+                c: incoming.c,
+                o: incoming.o,
+                k: incoming.k ?? existing.k,
+                f: incoming.f ?? existing.f,
+                s: incoming.s ?? existing.s
             )
         }
     }
@@ -102,8 +236,9 @@ public final class UsageLedger: Sendable {
             state.withLock { s in
                 var mutated = false
                 for (convId, compact) in compactByConversation {
-                    if s.conversations[convId] != compact {
-                        s.conversations[convId] = compact
+                    let merged = Self.mergeConversationEntries(existing: s.conversations[convId], incoming: compact)
+                    if !Self.entriesContentEqual(s.conversations[convId], merged) {
+                        s.conversations[convId] = merged
                         s.hasUnflushedChanges = true
                         s.mutationGeneration &+= 1
                         mutated = true
@@ -216,5 +351,51 @@ public final class UsageLedger: Sendable {
                 }
             }
         }
+    }
+
+    /// Arbitrary-length common-prefix monotonic merge with short-scan truncation guard.
+    static func mergeConversationEntries(existing: [CompactEntry]?, incoming: [CompactEntry]) -> [CompactEntry] {
+        guard let existing, !existing.isEmpty else {
+            return incoming
+        }
+
+        // Short-scan truncation guard: if incoming is a strict identity prefix of existing,
+        // keep full existing length and monotonically merge the prefix in place.
+        if incoming.count < existing.count {
+            var isIdentityPrefix = true
+            for idx in 0..<incoming.count {
+                if !CompactEntry.sameIdentity(existing[idx], incoming[idx]) {
+                    isIdentityPrefix = false
+                    break
+                }
+            }
+            if isIdentityPrefix {
+                var merged = existing
+                for idx in 0..<incoming.count {
+                    merged[idx] = CompactEntry.mergeMonotonic(existing: existing[idx], incoming: incoming[idx])
+                }
+                return merged
+            }
+        }
+
+        // General path: monotonically merge matching positions across common prefix, append remainder.
+        var merged = incoming
+        let prefixLen = min(existing.count, incoming.count)
+        for idx in 0..<prefixLen {
+            if CompactEntry.sameIdentity(existing[idx], incoming[idx]) {
+                merged[idx] = CompactEntry.mergeMonotonic(existing: existing[idx], incoming: incoming[idx])
+            }
+        }
+        return merged
+    }
+
+    private static func entriesContentEqual(_ lhs: [CompactEntry]?, _ rhs: [CompactEntry]) -> Bool {
+        guard let lhs, lhs.count == rhs.count else { return false }
+        for idx in 0..<lhs.count {
+            if !CompactEntry.sameContent(lhs[idx], rhs[idx]) {
+                return false
+            }
+        }
+        return true
     }
 }

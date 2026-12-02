@@ -76,6 +76,8 @@ export interface PeriodSummaryPayload {
   uncachedInputTokens: number;
   cacheReadTokens: number;
   outputTokens: number;
+  thinkingTokens?: number;
+  thinkingShare?: number;
   totalTokens: number;
   cacheHitRate: number;
   requestCount: number;
@@ -94,6 +96,8 @@ export interface ModelBreakdownPayload {
   uncachedInputTokens?: number;
   cacheReadTokens?: number;
   outputTokens?: number;
+  thinkingTokens?: number;
+  thinkingShare?: number;
   cacheSavingsUSD?: number;
   cacheHitRate: number;
   requestCount: number;
@@ -125,6 +129,8 @@ export interface SessionUsagePayload {
   uncachedInputTokens: number;
   cacheReadTokens: number;
   outputTokens: number;
+  thinkingTokens?: number;
+  thinkingShare?: number;
   totalTokens: number;
   cacheHitRate: number;
   turnCount: number;
