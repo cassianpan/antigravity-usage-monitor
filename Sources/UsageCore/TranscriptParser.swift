@@ -121,10 +121,27 @@ public struct TranscriptParser: Sendable {
     }
 }
 
-/// Incremental file-cursor index over `~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl`.
+/// Pairs a `brain` directory with its corresponding read-only `conversations` SQLite directory.
+public struct TranscriptSource: Sendable, Equatable {
+    public let brainDirectory: URL
+    public let conversationsDirectory: URL?
+
+    public init(brainDirectory: URL, conversationsDirectory: URL? = nil) {
+        self.brainDirectory = brainDirectory
+        self.conversationsDirectory = conversationsDirectory
+    }
+}
+
+/// Incremental file-cursor index over Antigravity `brain/<id>/.system_generated/logs/transcript.jsonl` sources
+/// (desktop `~/.gemini/antigravity/brain` and CLI `~/.gemini/antigravity-cli/brain`).
 public final class TranscriptIndex: Sendable {
     private static let headFingerprintCap = 256
     private static let maxConsecutiveDBFailures = 3
+
+    private struct SourceEntry: Sendable {
+        let brainDirectory: URL
+        let telemetryReader: ConversationTelemetryReader?
+    }
 
     private struct FileCursor: Sendable {
         var inode: UInt64
@@ -145,34 +162,61 @@ public final class TranscriptIndex: Sendable {
         var hasSeededLedger = false
     }
 
-    private let brainDirectory: URL
+    private let sources: [SourceEntry]
     private let parser: TranscriptParser
     private let ledger: UsageLedger?
-    private let telemetryReader: ConversationTelemetryReader?
     private let pricing: PricingCatalog
     private let state = Mutex<State>(State())
     private let refreshLock = Mutex<Void>(())
 
     public init(
+        sources: [TranscriptSource],
+        parser: TranscriptParser = TranscriptParser(),
+        ledgerURL: URL? = nil,
+        pricing: PricingCatalog = .default
+    ) {
+        var deduped: [SourceEntry] = []
+        var seenPaths = Set<String>()
+        for src in sources {
+            let key = src.brainDirectory.standardizedFileURL.path
+            guard !seenPaths.contains(key) else { continue }
+            seenPaths.insert(key)
+            deduped.append(
+                SourceEntry(
+                    brainDirectory: src.brainDirectory,
+                    telemetryReader: src.conversationsDirectory.map {
+                        ConversationTelemetryReader(conversationsDirectory: $0)
+                    }
+                )
+            )
+        }
+        self.sources = deduped
+        self.parser = parser
+        self.ledger = ledgerURL.map { UsageLedger(fileURL: $0) }
+        self.pricing = pricing
+    }
+
+    public convenience init(
         brainDirectory: URL,
         parser: TranscriptParser = TranscriptParser(),
         ledgerURL: URL? = nil,
         conversationsDirectory: URL? = nil,
         pricing: PricingCatalog = .default
     ) {
-        self.brainDirectory = brainDirectory
-        self.parser = parser
-        self.ledger = ledgerURL.map { UsageLedger(fileURL: $0) }
-        self.pricing = pricing
+        let resolvedConversationsDir: URL?
         if let conversationsDirectory {
-            self.telemetryReader = ConversationTelemetryReader(conversationsDirectory: conversationsDirectory)
+            resolvedConversationsDir = conversationsDirectory
         } else if brainDirectory.standardizedFileURL == Self.defaultBrainDirectory.standardizedFileURL {
-            self.telemetryReader = ConversationTelemetryReader(
-                conversationsDirectory: ConversationTelemetryReader.defaultDesktopConversationsDirectory
-            )
+            resolvedConversationsDir = ConversationTelemetryReader.defaultDesktopConversationsDirectory
         } else {
-            self.telemetryReader = nil
+            resolvedConversationsDir = nil
         }
+        self.init(
+            sources: [TranscriptSource(brainDirectory: brainDirectory, conversationsDirectory: resolvedConversationsDir)],
+            parser: parser,
+            ledgerURL: ledgerURL,
+            pricing: pricing
+        )
     }
 
     public static var defaultBrainDirectory: URL {
@@ -180,12 +224,30 @@ public final class TranscriptIndex: Sendable {
             .appendingPathComponent(".gemini/antigravity/brain", isDirectory: true)
     }
 
+    public static var defaultCLIBrainDirectory: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".gemini/antigravity-cli/brain", isDirectory: true)
+    }
+
+    public static var defaultSources: [TranscriptSource] {
+        [
+            TranscriptSource(
+                brainDirectory: defaultBrainDirectory,
+                conversationsDirectory: ConversationTelemetryReader.defaultDesktopConversationsDirectory
+            ),
+            TranscriptSource(
+                brainDirectory: defaultCLIBrainDirectory,
+                conversationsDirectory: ConversationTelemetryReader.defaultCLIConversationsDirectory
+            ),
+        ]
+    }
+
     /// Synchronously flushes any pending buffered ledger writes to disk.
     public func flushLedger() {
         ledger?.flush()
     }
 
-    /// Scans the brain directory incrementally and returns all parsed records + unique conversation count.
+    /// Scans all configured brain directories incrementally and returns all parsed records + unique conversation count.
     public func refresh() -> (records: [TranscriptRecord], conversationCount: Int) {
         refreshLock.withLock { _ in
             let initialSnapshot = state.withLock { $0 }
@@ -193,11 +255,196 @@ public final class TranscriptIndex: Sendable {
             let hasSeededLedger = initialSnapshot.hasSeededLedger
 
             let fm = FileManager.default
-            guard let conversationDirs = try? fm.contentsOfDirectory(
-                at: brainDirectory,
-                includingPropertiesForKeys: [.isDirectoryKey],
-                options: [.skipsHiddenFiles]
-            ) else {
+            var anyReadableSource = false
+            var activePaths = Set<String>()
+            var activeEntries: [(path: String, conversationId: String)] = []
+            var allRecords: [TranscriptRecord] = []
+            var changedByConversation: [String: [TranscriptRecord]] = [:]
+            var conversationIds = Set<String>()
+            var pendingDBChecks: [(sourceIdx: Int, path: String, conversationId: String, currentSig: String, forceCheck: Bool)] = []
+            var changedPaths = Set<String>()
+
+            for (sourceIdx, source) in sources.enumerated() {
+                guard let conversationDirs = try? fm.contentsOfDirectory(
+                    at: source.brainDirectory,
+                    includingPropertiesForKeys: [.isDirectoryKey],
+                    options: [.skipsHiddenFiles]
+                ) else {
+                    continue
+                }
+                anyReadableSource = true
+
+                for dir in conversationDirs {
+                    let transcriptURL = dir
+                        .appendingPathComponent(".system_generated", isDirectory: true)
+                        .appendingPathComponent("logs", isDirectory: true)
+                        .appendingPathComponent("transcript.jsonl", isDirectory: false)
+                    let path = transcriptURL.path
+
+                    // Open with O_NOFOLLOW and verify S_IFREG via fstat on the open descriptor
+                    // to eliminate symlink/FIFO TOCTOU races.
+                    let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+                    guard fd >= 0 else { continue }
+                    defer { _ = Darwin.close(fd) }
+
+                    var st = stat()
+                    guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
+
+                    let conversationId = dir.lastPathComponent
+                    if activePaths.insert(path).inserted {
+                        activeEntries.append((path: path, conversationId: conversationId))
+                    }
+
+                    let inode = UInt64(st.st_ino)
+                    let fileSize = UInt64(max(0, st.st_size))
+                    let mtimeSec = st.st_mtimespec.tv_sec
+                    let mtimeNsec = st.st_mtimespec.tv_nsec
+
+                    var fileChanged = !hasSeededLedger
+                    var transcriptChanged = false
+                    if var cursor = cursors[path] {
+                        let unchangedMeta = cursor.inode == inode
+                            && cursor.byteOffset == fileSize
+                            && cursor.mtimeSec == mtimeSec
+                            && cursor.mtimeNsec == mtimeNsec
+
+                        if !unchangedMeta {
+                            let headData = VersionedJSONFileStore.preadBytes(
+                                fd: fd,
+                                offset: 0,
+                                maxCount: Self.headFingerprintCap
+                            ) ?? Data()
+
+                            let headMismatch: Bool
+                            if cursor.byteOffset > 0 && cursor.headFingerprintLength > 0 {
+                                let compareLen = min(cursor.headFingerprintLength, Self.headFingerprintCap)
+                                if headData.count < compareLen {
+                                    headMismatch = true
+                                } else {
+                                    let prefixHash = VersionedJSONFileStore.fnv1a64(headData.prefix(compareLen))
+                                    headMismatch = (prefixHash != cursor.headFingerprint)
+                                }
+                            } else {
+                                headMismatch = false
+                            }
+
+                            let wasRewritten = cursor.inode != inode
+                                || fileSize < cursor.byteOffset
+                                || headMismatch
+
+                            let upgradedHash = VersionedJSONFileStore.fnv1a64(headData)
+                            let upgradedLen = headData.count
+
+                            if wasRewritten {
+                                var lastModel: String? = nil
+                                let fresh = readSlice(fd: fd, offset: 0, fileSize: fileSize, conversationId: conversationId, lastKnownModel: &lastModel)
+                                cursor = FileCursor(
+                                    inode: inode,
+                                    byteOffset: fresh.newOffset,
+                                    mtimeSec: mtimeSec,
+                                    mtimeNsec: mtimeNsec,
+                                    headFingerprint: upgradedHash,
+                                    headFingerprintLength: upgradedLen,
+                                    records: fresh.records,
+                                    lastKnownModel: lastModel,
+                                    dbSignature: nil
+                                )
+                                fileChanged = true
+                                transcriptChanged = true
+                            } else if fileSize > cursor.byteOffset {
+                                let hadNoModelBefore = (cursor.lastKnownModel == nil)
+                                var lastModel = cursor.lastKnownModel
+                                let delta = readSlice(fd: fd, offset: cursor.byteOffset, fileSize: fileSize, conversationId: conversationId, lastKnownModel: &lastModel)
+                                cursor.byteOffset = delta.newOffset
+                                cursor.mtimeSec = mtimeSec
+                                cursor.mtimeNsec = mtimeNsec
+                                cursor.headFingerprint = upgradedHash
+                                cursor.headFingerprintLength = upgradedLen
+                                cursor.lastKnownModel = lastModel
+                                // Backfill any earlier leading "unknown" records once a real model appears in later steps.
+                                if hadNoModelBefore, let resolvedModel = lastModel {
+                                    cursor.records = cursor.records.map { rec in
+                                        if rec.model.lowercased() == "unknown" {
+                                            return TranscriptRecord(
+                                                timestamp: rec.timestamp,
+                                                model: resolvedModel,
+                                                inputTokens: rec.inputTokens,
+                                                cacheReadTokens: rec.cacheReadTokens,
+                                                outputTokens: rec.outputTokens,
+                                                conversationId: rec.conversationId,
+                                                thinkingTokens: rec.thinkingTokens,
+                                                ttftMs: rec.ttftMs,
+                                                streamingMs: rec.streamingMs
+                                            )
+                                        }
+                                        return rec
+                                    }
+                                }
+                                cursor.records.append(contentsOf: delta.records)
+                                if !delta.records.isEmpty || (hadNoModelBefore && lastModel != nil) {
+                                    fileChanged = true
+                                    transcriptChanged = true
+                                }
+                            } else {
+                                cursor.mtimeSec = mtimeSec
+                                cursor.mtimeNsec = mtimeNsec
+                                cursor.headFingerprint = upgradedHash
+                                cursor.headFingerprintLength = upgradedLen
+                            }
+                        }
+
+                        cursors[path] = cursor
+                        if fileChanged { changedPaths.insert(path) }
+                        if let reader = source.telemetryReader, !cursor.records.isEmpty {
+                            let currentSig = reader.signature(for: conversationId)
+                            if transcriptChanged || cursor.dbSignature != currentSig {
+                                pendingDBChecks.append((
+                                    sourceIdx: sourceIdx,
+                                    path: path,
+                                    conversationId: conversationId,
+                                    currentSig: currentSig,
+                                    forceCheck: transcriptChanged
+                                ))
+                            }
+                        }
+                    } else {
+                        let headData = VersionedJSONFileStore.preadBytes(
+                            fd: fd,
+                            offset: 0,
+                            maxCount: Self.headFingerprintCap
+                        ) ?? Data()
+                        var lastModel: String? = nil
+                        let fresh = readSlice(fd: fd, offset: 0, fileSize: fileSize, conversationId: conversationId, lastKnownModel: &lastModel)
+                        let cursor = FileCursor(
+                            inode: inode,
+                            byteOffset: fresh.newOffset,
+                            mtimeSec: mtimeSec,
+                            mtimeNsec: mtimeNsec,
+                            headFingerprint: VersionedJSONFileStore.fnv1a64(headData),
+                            headFingerprintLength: headData.count,
+                            records: fresh.records,
+                            lastKnownModel: lastModel,
+                            dbSignature: nil
+                        )
+                        cursors[path] = cursor
+                        if !cursor.records.isEmpty {
+                            changedPaths.insert(path)
+                            if let reader = source.telemetryReader {
+                                let currentSig = reader.signature(for: conversationId)
+                                pendingDBChecks.append((
+                                    sourceIdx: sourceIdx,
+                                    path: path,
+                                    conversationId: conversationId,
+                                    currentSig: currentSig,
+                                    forceCheck: true
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !anyReadableSource {
                 state.withLock { $0.cursors.removeAll() }
                 if let ledger {
                     return ledger.mergeAndPersist(liveByConversation: [:])
@@ -205,181 +452,25 @@ public final class TranscriptIndex: Sendable {
                 return ([], 0)
             }
 
-            var activePaths = Set<String>()
-            var allRecords: [TranscriptRecord] = []
-            var changedByConversation: [String: [TranscriptRecord]] = [:]
-            var conversationIds = Set<String>()
-            var pendingDBChecks: [(path: String, conversationId: String, currentSig: String, forceCheck: Bool)] = []
-            var changedPaths = Set<String>()
-
-            for dir in conversationDirs {
-                let transcriptURL = dir
-                    .appendingPathComponent(".system_generated", isDirectory: true)
-                    .appendingPathComponent("logs", isDirectory: true)
-                    .appendingPathComponent("transcript.jsonl", isDirectory: false)
-                let path = transcriptURL.path
-
-                // Open with O_NOFOLLOW and verify S_IFREG via fstat on the open descriptor
-                // to eliminate symlink/FIFO TOCTOU races.
-                let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-                guard fd >= 0 else { continue }
-                defer { _ = Darwin.close(fd) }
-
-                var st = stat()
-                guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
-
-                activePaths.insert(path)
-
-                let conversationId = dir.lastPathComponent
-                let inode = UInt64(st.st_ino)
-                let fileSize = UInt64(max(0, st.st_size))
-                let mtimeSec = st.st_mtimespec.tv_sec
-                let mtimeNsec = st.st_mtimespec.tv_nsec
-
-                var fileChanged = !hasSeededLedger
-                var transcriptChanged = false
-                if var cursor = cursors[path] {
-                    let unchangedMeta = cursor.inode == inode
-                        && cursor.byteOffset == fileSize
-                        && cursor.mtimeSec == mtimeSec
-                        && cursor.mtimeNsec == mtimeNsec
-
-                    if !unchangedMeta {
-                        let headData = VersionedJSONFileStore.preadBytes(
-                            fd: fd,
-                            offset: 0,
-                            maxCount: Self.headFingerprintCap
-                        ) ?? Data()
-
-                        let headMismatch: Bool
-                        if cursor.byteOffset > 0 && cursor.headFingerprintLength > 0 {
-                            let compareLen = min(cursor.headFingerprintLength, Self.headFingerprintCap)
-                            if headData.count < compareLen {
-                                headMismatch = true
-                            } else {
-                                let prefixHash = VersionedJSONFileStore.fnv1a64(headData.prefix(compareLen))
-                                headMismatch = (prefixHash != cursor.headFingerprint)
-                            }
-                        } else {
-                            headMismatch = false
-                        }
-
-                        let wasRewritten = cursor.inode != inode
-                            || fileSize < cursor.byteOffset
-                            || headMismatch
-
-                        let upgradedHash = VersionedJSONFileStore.fnv1a64(headData)
-                        let upgradedLen = headData.count
-
-                        if wasRewritten {
-                            var lastModel: String? = nil
-                            let fresh = readSlice(fd: fd, offset: 0, fileSize: fileSize, conversationId: conversationId, lastKnownModel: &lastModel)
-                            cursor = FileCursor(
-                                inode: inode,
-                                byteOffset: fresh.newOffset,
-                                mtimeSec: mtimeSec,
-                                mtimeNsec: mtimeNsec,
-                                headFingerprint: upgradedHash,
-                                headFingerprintLength: upgradedLen,
-                                records: fresh.records,
-                                lastKnownModel: lastModel,
-                                dbSignature: nil
-                            )
-                            fileChanged = true
-                            transcriptChanged = true
-                        } else if fileSize > cursor.byteOffset {
-                            let hadNoModelBefore = (cursor.lastKnownModel == nil)
-                            var lastModel = cursor.lastKnownModel
-                            let delta = readSlice(fd: fd, offset: cursor.byteOffset, fileSize: fileSize, conversationId: conversationId, lastKnownModel: &lastModel)
-                            cursor.byteOffset = delta.newOffset
-                            cursor.mtimeSec = mtimeSec
-                            cursor.mtimeNsec = mtimeNsec
-                            cursor.headFingerprint = upgradedHash
-                            cursor.headFingerprintLength = upgradedLen
-                            cursor.lastKnownModel = lastModel
-                            // Backfill any earlier leading "unknown" records once a real model appears in later steps.
-                            if hadNoModelBefore, let resolvedModel = lastModel {
-                                cursor.records = cursor.records.map { rec in
-                                    if rec.model.lowercased() == "unknown" {
-                                        return TranscriptRecord(
-                                            timestamp: rec.timestamp,
-                                            model: resolvedModel,
-                                            inputTokens: rec.inputTokens,
-                                            cacheReadTokens: rec.cacheReadTokens,
-                                            outputTokens: rec.outputTokens,
-                                            conversationId: rec.conversationId,
-                                            thinkingTokens: rec.thinkingTokens,
-                                            ttftMs: rec.ttftMs,
-                                            streamingMs: rec.streamingMs
-                                        )
-                                    }
-                                    return rec
-                                }
-                            }
-                            cursor.records.append(contentsOf: delta.records)
-                            if !delta.records.isEmpty || (hadNoModelBefore && lastModel != nil) {
-                                fileChanged = true
-                                transcriptChanged = true
-                            }
-                        } else {
-                            cursor.mtimeSec = mtimeSec
-                            cursor.mtimeNsec = mtimeNsec
-                            cursor.headFingerprint = upgradedHash
-                            cursor.headFingerprintLength = upgradedLen
-                        }
-                    }
-
-                    cursors[path] = cursor
-                    if fileChanged { changedPaths.insert(path) }
-                    if let reader = telemetryReader, !cursor.records.isEmpty {
-                        let currentSig = reader.signature(for: conversationId)
-                        if transcriptChanged || cursor.dbSignature != currentSig {
-                            pendingDBChecks.append((path: path, conversationId: conversationId, currentSig: currentSig, forceCheck: transcriptChanged))
-                        }
-                    }
-                } else {
-                    let headData = VersionedJSONFileStore.preadBytes(
-                        fd: fd,
-                        offset: 0,
-                        maxCount: Self.headFingerprintCap
-                    ) ?? Data()
-                    var lastModel: String? = nil
-                    let fresh = readSlice(fd: fd, offset: 0, fileSize: fileSize, conversationId: conversationId, lastKnownModel: &lastModel)
-                    let cursor = FileCursor(
-                        inode: inode,
-                        byteOffset: fresh.newOffset,
-                        mtimeSec: mtimeSec,
-                        mtimeNsec: mtimeNsec,
-                        headFingerprint: VersionedJSONFileStore.fnv1a64(headData),
-                        headFingerprintLength: headData.count,
-                        records: fresh.records,
-                        lastKnownModel: lastModel,
-                        dbSignature: nil
-                    )
-                    cursors[path] = cursor
-                    if !cursor.records.isEmpty {
-                        changedPaths.insert(path)
-                        if let reader = telemetryReader {
-                            let currentSig = reader.signature(for: conversationId)
-                            pendingDBChecks.append((path: path, conversationId: conversationId, currentSig: currentSig, forceCheck: true))
-                        }
-                    }
-                }
-            }
-
             // Read changed/cold conversation DBs in parallel when >= 4 conversations need enrichment.
-            if let reader = telemetryReader, !pendingDBChecks.isEmpty {
+            if !pendingDBChecks.isEmpty {
                 let dbResults: [ConversationDBReadResult]
                 if pendingDBChecks.count >= 4 {
                     let box = Mutex<[ConversationDBReadResult]>(Array(repeating: .transientFailure, count: pendingDBChecks.count))
                     let jobs = pendingDBChecks
+                    let sourceEntries = sources
                     DispatchQueue.concurrentPerform(iterations: jobs.count) { idx in
-                        let res = reader.readGenMetadata(for: jobs[idx].conversationId)
+                        let job = jobs[idx]
+                        let res = sourceEntries[job.sourceIdx].telemetryReader?.readGenMetadata(for: job.conversationId)
+                            ?? .missing(signature: "missing")
                         box.withLock { $0[idx] = res }
                     }
                     dbResults = box.withLock { $0 }
                 } else {
-                    dbResults = pendingDBChecks.map { reader.readGenMetadata(for: $0.conversationId) }
+                    dbResults = pendingDBChecks.map { job in
+                        sources[job.sourceIdx].telemetryReader?.readGenMetadata(for: job.conversationId)
+                            ?? .missing(signature: "missing")
+                    }
                 }
 
                 for (idx, job) in pendingDBChecks.enumerated() {
@@ -429,14 +520,33 @@ public final class TranscriptIndex: Sendable {
                 cursors.removeValue(forKey: key)
             }
 
-            for path in activePaths {
-                guard let cursor = cursors[path], !cursor.records.isEmpty else { continue }
-                let cid = cursor.records[0].conversationId
-                conversationIds.insert(cid)
-                if changedPaths.contains(path) {
-                    changedByConversation[cid] = cursor.records
+            // Deterministic per-conversation winner selection when multiple sources ever hold the same ID.
+            var winnerByConversation: [String: (path: String, records: [TranscriptRecord], anyChanged: Bool)] = [:]
+            var winnerOrder: [String] = []
+            for entry in activeEntries {
+                guard let cursor = cursors[entry.path], !cursor.records.isEmpty else { continue }
+                let cid = entry.conversationId
+                let isChanged = changedPaths.contains(entry.path)
+                if let existing = winnerByConversation[cid] {
+                    let combinedChanged = existing.anyChanged || isChanged
+                    if Self.shouldPreferRecords(cursor.records, over: existing.records) {
+                        winnerByConversation[cid] = (path: entry.path, records: cursor.records, anyChanged: combinedChanged)
+                    } else if combinedChanged != existing.anyChanged {
+                        winnerByConversation[cid] = (path: existing.path, records: existing.records, anyChanged: combinedChanged)
+                    }
+                } else {
+                    winnerByConversation[cid] = (path: entry.path, records: cursor.records, anyChanged: isChanged)
+                    winnerOrder.append(cid)
                 }
-                allRecords.append(contentsOf: cursor.records)
+            }
+
+            for cid in winnerOrder {
+                guard let winner = winnerByConversation[cid] else { continue }
+                conversationIds.insert(cid)
+                if winner.anyChanged {
+                    changedByConversation[cid] = winner.records
+                }
+                allRecords.append(contentsOf: winner.records)
             }
 
             let forceInitialFlush = !hasSeededLedger
@@ -455,6 +565,15 @@ public final class TranscriptIndex: Sendable {
             }
             return (allRecords, conversationIds.count)
         }
+    }
+
+    private static func shouldPreferRecords(_ candidate: [TranscriptRecord], over existing: [TranscriptRecord]) -> Bool {
+        if candidate.count != existing.count {
+            return candidate.count > existing.count
+        }
+        let candLatest = candidate.last?.timestamp ?? .distantPast
+        let existLatest = existing.last?.timestamp ?? .distantPast
+        return candLatest > existLatest
     }
 
     private func readSlice(

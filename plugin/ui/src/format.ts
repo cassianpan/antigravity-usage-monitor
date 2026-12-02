@@ -264,6 +264,34 @@ export function formatShortDay(dayKey: string): string {
   return `${match[2]}/${match[3]}`;
 }
 
+export function formatTtftMs(ms: number | null | undefined): string | null {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) {
+    return null;
+  }
+  if (ms >= 1000) {
+    return `${(ms / 1000).toFixed(1)}s`;
+  }
+  return `${Math.round(ms)}ms`;
+}
+
+export function formatClockHHMM(timestampMs: number, includeDate = false): string {
+  if (!Number.isFinite(timestampMs)) {
+    return '--:--';
+  }
+  const d = new Date(timestampMs);
+  if (Number.isNaN(d.getTime())) {
+    return '--:--';
+  }
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  if (!includeDate) {
+    return `${hh}:${mm}`;
+  }
+  const mo = String(d.getMonth() + 1).padStart(2, '0');
+  const da = String(d.getDate()).padStart(2, '0');
+  return `${mo}/${da} ${hh}:${mm}`;
+}
+
 export function normalizeStage1Reason(
   item: Stage1ReasonItem,
 ): { reason: string; count: number | null } {

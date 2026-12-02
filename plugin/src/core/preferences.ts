@@ -14,6 +14,7 @@ import { loadVersionedJson, savePrivateFileAtomic } from './fsSafe.ts';
 const VALID_COLLAPSIBLE_SECTIONS = new Set<CollapsibleSectionId>([
   'quota',
   'safety-audit',
+  'output-speed',
   'spend',
   'models',
   'sessions',

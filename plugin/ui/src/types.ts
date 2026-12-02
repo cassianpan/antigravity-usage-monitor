@@ -15,6 +15,7 @@ export type Currency = 'USD' | 'CNY';
 export type CollapsibleSectionId =
   | 'quota'
   | 'safety-audit'
+  | 'output-speed'
   | 'spend'
   | 'models'
   | 'sessions';
@@ -115,10 +116,37 @@ export type SessionSortKey = 'updated' | 'cost' | 'tokens' | 'cache';
 
 export type SortDirection = 'desc' | 'asc';
 
+export interface OutputSpeedSamplePayload {
+  id: number;
+  timestampMs: number;
+  tokensPerSec: number;
+  outputTokens: number;
+  modelDisplayName: string;
+  ttftMs?: number;
+  isExact: boolean;
+}
+
+export interface SessionOutputSpeedPayload {
+  recent5mTokPerSec: number | null;
+  sessionTokPerSec: number | null;
+  displayTokPerSec: number | null;
+  replyCount: number;
+  latestModelName: string | null;
+  samples: OutputSpeedSamplePayload[];
+  isRecentlyActive: boolean;
+  lastResponseAgeSeconds: number | null;
+  isExact: boolean;
+  averageTtftMs: number | null;
+  exactSampleCount: number;
+}
+
+export type SessionSource = 'desktop' | 'cli';
+
 export interface SessionUsagePayload {
   conversationId: string;
   shortId: string;
   title: string;
+  source?: SessionSource;
   primaryModel: string;
   displayModel: string;
   estimatedCostUSD: number;
@@ -137,6 +165,7 @@ export interface SessionUsagePayload {
   lastUpdatedAt: string | number;
   isRunning: boolean;
   subagentCount: number;
+  outputSpeed?: SessionOutputSpeedPayload | null;
 }
 
 export type Stage1ReasonItem =
@@ -219,6 +248,7 @@ export interface UIState {
   selectedSessionId: string | null;
   auxPickerOpen: boolean;
   showAllModels: boolean;
+  showSpeedDotChart: boolean;
   sessionsExpanded: boolean;
   collapsedSections: Set<CollapsibleSectionId>;
   expandedUnusedQuotaGroups: Set<string>;

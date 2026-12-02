@@ -279,7 +279,7 @@ export function getToolDefinitions(): Tool[] {
             type: 'array',
             items: {
               type: 'string',
-              enum: ['quota', 'safety-audit', 'spend', 'models', 'sessions'],
+              enum: ['quota', 'safety-audit', 'output-speed', 'spend', 'models', 'sessions'],
             },
           },
           period: { type: 'string', enum: ['5h', 'today', 'week', 'month'] },

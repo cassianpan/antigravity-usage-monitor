@@ -7,6 +7,18 @@
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-02
+
+### 新增与修复
+
+- **双端补齐 `agy CLI` 会话统计并在插件展示会话来源（#14）**
+  - macOS 客户端（`TranscriptIndex`）与 Antigravity 插件（`paths.ts` / `transcript.ts` / `engine.ts`）同步支持扫描桌面端（`~/.gemini/antigravity/{brain,conversations}`）与 CLI 端（`~/.gemini/antigravity-cli/{brain,conversations}`）两套目录，各自配对同源 SQLite 会话库补齐精确流式耗时、思考 Token 与模型识别，自定义 `AUM_BRAIN_DIR` 保持目录隔离。
+  - 兼容既有 `usage-monitor-ledger-v1.json` 账本，升级后首次刷新自动回填历史 CLI 会话记录。
+  - 插件在焦点会话、会话明细表、窄栏当前会话与切换列表中展示 `CLI` / `桌面` 来源标签，并支持在搜索框按来源筛选。
+- **插件新增输出速度模块并修复窄双栏会话表布局错位**
+  - 插件侧边栏与宽屏左栏新增输出速度模块，展示实时/近 5 分钟输出速度（tok/s）、平均 TTFT 与交互式趋势图。
+  - 修复双栏较窄宽度下右侧「会话明细」标题换行以及 `Tokens` / `缓存` / `估算费用` / `更新` 列重叠挤压问题。
+
 ## [0.3.1] - 2026-12-02
 
 ### 修复与优化

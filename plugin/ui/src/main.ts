@@ -6,17 +6,23 @@ import {
 import type { McpUiHostContext } from '@modelcontextprotocol/ext-apps';
 import {
   WIDE_BREAKPOINT_PX,
+  computeSparklinePoints,
+  computeSpeedDotPoints,
   createInitialUIState,
   filterSessions,
   findUniqueSessionByIdNeedle,
+  formatDotSampleCaption,
+  formatSparkSampleCaption,
   orderedSessions,
   renderAuxPickerList,
   renderDashboard,
   renderErrorState,
   renderLoading,
+  renderOutputSpeedSection,
   renderSessionsTableBody,
   renderTipBubble,
   renderWideFocusSession,
+  resolveFocusedSession,
   resolveHoverTip,
 } from './render';
 import type {
@@ -40,6 +46,7 @@ const TIP_MARGIN_PX = 10;
 const COLLAPSIBLE_IDS = new Set<CollapsibleSectionId>([
   'quota',
   'safety-audit',
+  'output-speed',
   'spend',
   'models',
   'sessions',
@@ -189,6 +196,8 @@ function mount(): void {
   let shownTipKey: string | null = null;
   let tipEnterTimer: ReturnType<typeof setTimeout> | null = null;
   let tipHiddenAtMs = 0;
+  let hoveredSparkIdx: number | null = null;
+  let hoveredDotIdx: number | null = null;
 
   const state: UIState = createInitialUIState(window.innerWidth || 400);
 
@@ -277,6 +286,8 @@ function mount(): void {
   }
 
   function render(): void {
+    hoveredSparkIdx = null;
+    hoveredDotIdx = null;
     // Preserve scroll positions and active search input focus across re-renders (e.g. 30s auto-refresh)
     const auxScrollTop = root.querySelector<HTMLElement>('.aux-stream')?.scrollTop ?? 0;
     const railScrollTop = root.querySelector<HTMLElement>('.rail-scroll')?.scrollTop ?? 0;
@@ -391,7 +402,7 @@ function mount(): void {
   }
 
   const app = new App(
-    { name: 'Antigravity Usage Monitor', version: '0.3.1' },
+    { name: 'Antigravity Usage Monitor', version: '0.3.2' },
     {},
   );
 
@@ -586,8 +597,170 @@ function mount(): void {
     }, TIP_ENTER_DELAY_MS);
   });
 
+  function resetSparkHover(): void {
+    if (hoveredSparkIdx === null) {
+      return;
+    }
+    hoveredSparkIdx = null;
+    const sparkBtn = root.querySelector<HTMLElement>('[data-speed-sparkline]');
+    if (sparkBtn) {
+      sparkBtn.classList.remove('is-hovering');
+      if (payload) {
+        const { session } = resolveFocusedSession(payload, state.selectedSessionId);
+        const samples = session?.outputSpeed?.samples ?? [];
+        const pts = computeSparklinePoints(samples, 104, 30);
+        const last = pts[pts.length - 1];
+        const dotEl = sparkBtn.querySelector<SVGCircleElement>('[data-spark-dot]');
+        if (dotEl && last) {
+          dotEl.setAttribute('cx', last.x.toFixed(2));
+          dotEl.setAttribute('cy', last.y.toFixed(2));
+          dotEl.setAttribute('r', '2.25');
+        }
+      }
+    }
+    const captionEl = root.querySelector<HTMLElement>('[data-speed-spark-caption]');
+    if (captionEl) {
+      captionEl.textContent = captionEl.dataset.defaultCaption ?? '';
+      captionEl.classList.remove('is-preview');
+    }
+  }
+
+  function resetDotHover(): void {
+    if (hoveredDotIdx === null) {
+      return;
+    }
+    const prev = root.querySelector<HTMLElement>(
+      `[data-speed-dot-chart] [data-dot-idx="${hoveredDotIdx}"]`,
+    );
+    if (prev) {
+      prev.classList.remove('is-hovered');
+    }
+    hoveredDotIdx = null;
+    const axisEl = root.querySelector<HTMLElement>('[data-speed-dot-axis]');
+    const hoverEl = root.querySelector<HTMLElement>('[data-speed-dot-hover]');
+    if (axisEl) {
+      axisEl.classList.remove('is-hidden');
+    }
+    if (hoverEl) {
+      hoverEl.textContent = '';
+      hoverEl.classList.add('is-hidden');
+    }
+  }
+
+  root.addEventListener('pointermove', (event) => {
+    if (!payload) {
+      return;
+    }
+    const target = event.target as HTMLElement | null;
+    const sparkBtn = target?.closest<HTMLElement>('[data-speed-sparkline]');
+    if (sparkBtn) {
+      const { session } = resolveFocusedSession(payload, state.selectedSessionId);
+      const samples = session?.outputSpeed?.samples ?? [];
+      const pts = computeSparklinePoints(samples, 104, 30);
+      if (pts.length < 2) {
+        resetSparkHover();
+        return;
+      }
+      const rect = sparkBtn.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / Math.max(1, rect.width)));
+      const idx = Math.round(ratio * (pts.length - 1));
+      if (idx === hoveredSparkIdx) {
+        return;
+      }
+      hoveredSparkIdx = idx;
+      const pt = pts[idx]!;
+      sparkBtn.classList.add('is-hovering');
+      const guideEl = sparkBtn.querySelector<SVGLineElement>('[data-spark-guide]');
+      if (guideEl) {
+        const xStr = pt.x.toFixed(2);
+        guideEl.setAttribute('x1', xStr);
+        guideEl.setAttribute('x2', xStr);
+      }
+      const dotEl = sparkBtn.querySelector<SVGCircleElement>('[data-spark-dot]');
+      if (dotEl) {
+        dotEl.setAttribute('cx', pt.x.toFixed(2));
+        dotEl.setAttribute('cy', pt.y.toFixed(2));
+        dotEl.setAttribute('r', '3');
+      }
+      const captionEl = root.querySelector<HTMLElement>('[data-speed-spark-caption]');
+      if (captionEl) {
+        captionEl.textContent = formatSparkSampleCaption(pt.sample);
+        captionEl.classList.add('is-preview');
+      }
+      return;
+    }
+    if (hoveredSparkIdx !== null) {
+      resetSparkHover();
+    }
+
+    const dotChart = target?.closest<HTMLElement>('[data-speed-dot-chart]');
+    if (dotChart) {
+      const { session } = resolveFocusedSession(payload, state.selectedSessionId);
+      const samples = session?.outputSpeed?.samples ?? [];
+      const pts = computeSpeedDotPoints(samples);
+      if (pts.length === 0) {
+        resetDotHover();
+        return;
+      }
+      const rect = dotChart.getBoundingClientRect();
+      const px = event.clientX - rect.left;
+      const py = event.clientY - rect.top;
+      const w = Math.max(1, rect.width);
+      const h = Math.max(1, rect.height);
+      const innerW = Math.max(0, w - 12);
+      const innerH = Math.max(0, h - 14);
+      let bestIdx: number | null = null;
+      let bestDist = 24;
+      for (let i = 0; i < pts.length; i += 1) {
+        const pt = pts[i]!;
+        const x = 6 + innerW * pt.xNorm;
+        const y = 7 + innerH * (1 - pt.yNorm);
+        const d = Math.hypot(px - x, py - y);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx === hoveredDotIdx) {
+        return;
+      }
+      if (hoveredDotIdx !== null) {
+        const prev = dotChart.querySelector<HTMLElement>(`[data-dot-idx="${hoveredDotIdx}"]`);
+        if (prev) {
+          prev.classList.remove('is-hovered');
+        }
+      }
+      hoveredDotIdx = bestIdx;
+      const axisEl = root.querySelector<HTMLElement>('[data-speed-dot-axis]');
+      const hoverEl = root.querySelector<HTMLElement>('[data-speed-dot-hover]');
+      if (bestIdx === null) {
+        if (axisEl) axisEl.classList.remove('is-hidden');
+        if (hoverEl) {
+          hoverEl.textContent = '';
+          hoverEl.classList.add('is-hidden');
+        }
+        return;
+      }
+      const nextDot = dotChart.querySelector<HTMLElement>(`[data-dot-idx="${bestIdx}"]`);
+      if (nextDot) {
+        nextDot.classList.add('is-hovered');
+      }
+      if (axisEl) axisEl.classList.add('is-hidden');
+      if (hoverEl) {
+        hoverEl.textContent = formatDotSampleCaption(pts[bestIdx]!.sample);
+        hoverEl.classList.remove('is-hidden');
+      }
+      return;
+    }
+    if (hoveredDotIdx !== null) {
+      resetDotHover();
+    }
+  });
+
   root.addEventListener('pointerleave', () => {
     hideTip();
+    resetSparkHover();
+    resetDotHover();
   });
 
   document.addEventListener(
@@ -709,6 +882,13 @@ function mount(): void {
         render();
         break;
       }
+      case 'toggle-speed-chart': {
+        hoveredSparkIdx = null;
+        hoveredDotIdx = null;
+        state.showSpeedDotChart = !state.showSpeedDotChart;
+        render();
+        break;
+      }
       case 'toggle-section': {
         const secId = actionEl.dataset.sectionId;
         if (isCollapsibleSectionId(secId)) {
@@ -794,9 +974,15 @@ function mount(): void {
       );
       if (matched && state.selectedSessionId !== matched.conversationId) {
         state.selectedSessionId = matched.conversationId;
+        hoveredSparkIdx = null;
+        hoveredDotIdx = null;
         const focusEl = root.querySelector<HTMLElement>('[data-focus-zone]');
         if (focusEl) {
           focusEl.innerHTML = renderWideFocusSession(payload, state);
+        }
+        const speedEl = root.querySelector<HTMLElement>('[data-output-speed-zone]');
+        if (speedEl) {
+          speedEl.outerHTML = renderOutputSpeedSection(payload, state, true);
         }
       }
       const { tbodyHtml, countText } = renderSessionsTableBody(
@@ -833,6 +1019,21 @@ function mount(): void {
   root.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
       hideTip();
+      resetSparkHover();
+      resetDotHover();
+      return;
+    }
+    const keyTarget = event.target as HTMLElement | null;
+    if (
+      (event.key === 'Enter' || event.key === ' ') &&
+      keyTarget?.dataset.action === 'toggle-speed-chart' &&
+      keyTarget.tagName !== 'BUTTON'
+    ) {
+      event.preventDefault();
+      hoveredSparkIdx = null;
+      hoveredDotIdx = null;
+      state.showSpeedDotChart = !state.showSpeedDotChart;
+      render();
       return;
     }
     if (event.key !== 'Enter' || !payload) {
