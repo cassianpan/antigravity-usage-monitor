@@ -56,14 +56,14 @@ Syncs fresh official quota silently via an ephemeral `agy --settings` session in
 <tr>
 <td valign="top">
 
-**Spend, cache savings & 14-day trend**<br>
-Parses local `transcript.jsonl` incrementally to compute API-equivalent spend (USD / CNY), cache hit rate, cache savings, per-model breakdown, projected full-quota cost, and a 14-day bar chart.
+**Spend, Thinking share & Orchestrator split**<br>
+Parses local `transcript.jsonl` incrementally and reads conversation DB `gen_metadata` in read-only mode to compute API-equivalent spend (USD / CNY), cache savings, **Thinking token breakdown**, **Orchestrator child-model pricing**, and a 14-day trend bar chart.
 
 </td>
 <td valign="top">
 
 **Native, fast & zero-dependency**<br>
-Built with pure Swift 6 + SwiftUI + AppKit for macOS 15+ (Apple Silicon). Zero third-party Swift packages, translucent dark frosted glass panel, hover tooltips, and optional local alerts.
+Built with pure Swift 6 + SwiftUI + AppKit for macOS 15+ (Apple Silicon). Zero third-party Swift packages, translucent dark frosted glass panel, hover tooltips, **exact streaming output speed (`tok/s`) & mean `TTFT`**, and optional local alerts.
 
 </td>
 </tr>
@@ -107,9 +107,9 @@ Built with pure Swift 6 + SwiftUI + AppKit for macOS 15+ (Apple Silicon). Zero t
 
 ### Antigravity Plugin — MCP App (macOS / Windows / Linux)
 
-Run the usage dashboard right inside Antigravity (left sidebar full-page view, right auxiliary pane `+` menu, and inline chat cards) using the exact same read-only local data contract (requires **Node.js 20+**):
+Run the usage dashboard right inside Antigravity (left sidebar full-page view, right auxiliary pane `+` menu, and inline chat cards) with official quotas, spend, **Thinking token breakdown**, **Orchestrator child-model pricing**, per-session costs, and safety audit overhead (requires **Node.js 20+**, **22.5+** recommended for built-in read-only `node:sqlite`):
 
-- **macOS (One-Click):** Launch **Antigravity Usage Monitor**, open **Settings › General › Antigravity Plugin**, and click **Install** — Antigravity hot-loads the plugin automatically with no restart.
+- **macOS (One-Click Install & Silent Sync):** Launch **Antigravity Usage Monitor**, open **Settings › General › Antigravity Plugin**, and click **Install** — automatically binds your local Node.js 20+ binary (Homebrew / `fnm` / `mise` / `nvm` / `Volta`). Future app upgrades silently sync installed plugins in the background and display a top banner to restart the MCP server or press `⌘R`.
 - **Windows / Linux / Manual:** Download `AntigravityUsageMonitor-Plugin-<version>.zip` from [GitHub Releases](https://github.com/cassianpan/antigravity-usage-monitor/releases/latest) and extract its contents into:
   - macOS / Linux: `~/.gemini/config/plugins/antigravity-usage-monitor/`
   - Windows: `%USERPROFILE%\.gemini\config\plugins\antigravity-usage-monitor\`
@@ -170,6 +170,7 @@ This project strictly separates official quota from local analytics and never to
 | :--- | :--- | :--- |
 | **Official Quota & Plan** | Official `agy` CLI `statusLine` JSON | 5-hour / weekly limits, reset timestamps, plan tier, account email |
 | **Local Usage Analytics** | `~/.gemini/antigravity/brain/**/transcript.jsonl` | Input / cache-read / output tokens, cache hit rate, model split, API-equivalent cost |
+| **Conversation Telemetry** | `~/.gemini/antigravity/conversations/<id>.db` (read-only `gen_metadata`) | Extracts numeric metrics and model enums only (`thinkingTokens`, `ttftMs`, `streamingMs`, child models); never reads prompts or message text; falls back cleanly to `transcript.jsonl` |
 | **Running Agents** | Local SQLite `conversation_summaries.db` (read-only) | Active top-level agent count, session titles, and nested subagent counts |
 | **Safety Audit Overhead** | `~/Library/Logs/Antigravity/language_server.log` & CLI/ACP logs (read-only) | Temporary read-only monitor for background safety-audit overhead; will be removed once fixed upstream |
 | **Network / Credentials** | **None** | Zero packet capture, zero undocumented HTTP endpoints, zero Keychain or OAuth token access |
