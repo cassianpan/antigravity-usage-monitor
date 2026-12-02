@@ -970,6 +970,36 @@ button {
   flex-shrink: 0;
 }
 
+.source-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 4.5px;
+  height: 15px;
+  border-radius: 3.5px;
+  font-size: 9.5px;
+  font-weight: 560;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+
+.source-tag.source-cli {
+  color: var(--color-text-info);
+  background: color-mix(in srgb, var(--color-text-info) 12%, transparent);
+}
+
+.source-tag.source-desktop {
+  color: var(--color-text-tertiary);
+  background: var(--aum-input-bg);
+}
+
+.aux-sub-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
 /* =========================================================
    QUOTA SAFE-PACE TRACK
    ========================================================= */

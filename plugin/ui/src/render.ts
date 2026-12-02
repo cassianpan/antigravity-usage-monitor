@@ -265,6 +265,22 @@ function renderCopySessionIdButton(
   )}" title="${escapeHtml(tip)}">${label}</button>`;
 }
 
+function renderSessionSourceTag(
+  source: SessionUsagePayload['source'],
+  zh: boolean,
+): string {
+  if (source === 'cli') {
+    const tip = zh ? '来源：agy CLI' : 'Source: agy CLI';
+    return `<span class="source-tag source-cli mono" title="${escapeHtml(tip)}">CLI</span>`;
+  }
+  if (source === 'desktop') {
+    const label = zh ? '桌面' : 'Desktop';
+    const tip = zh ? '来源：Antigravity 桌面端' : 'Source: Antigravity Desktop';
+    return `<span class="source-tag source-desktop" title="${escapeHtml(tip)}">${escapeHtml(label)}</span>`;
+  }
+  return '';
+}
+
 export function orderedSessions(payload: DashboardPayload): SessionUsagePayload[] {
   const result: SessionUsagePayload[] = [];
   const seen = new Set<string>();
@@ -344,12 +360,15 @@ export function filterSessions(
     if (!needle && !rawQ) {
       return true;
     }
+    const sourceKeywords =
+      s.source === 'cli' ? 'cli agy' : s.source === 'desktop' ? 'desktop 桌面' : '';
     const haystack = [
       s.title,
       s.displayModel,
       s.primaryModel,
       s.shortId,
       s.conversationId,
+      sourceKeywords,
     ]
       .join(' ')
       .toLowerCase();
@@ -1303,6 +1322,7 @@ export function renderAuxPickerList(
         <div class="aux-picker-left">
           ${dot}
           <span class="aux-picker-name truncate" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+          ${renderSessionSourceTag(item.source, zh)}
           ${isDefault ? `<span class="current-text-mark">${escapeHtml(zh ? '当前' : 'Active')}</span>` : ''}
         </div>
         <div class="aux-picker-right mono">
@@ -1444,7 +1464,7 @@ function renderNarrowCurrentSessionSection(
           <span class="aux-model-text truncate" title="${escapeHtml(s.primaryModel)}">${escapeHtml(
             s.displayModel || s.primaryModel,
           )}</span>
-          <span class="aux-sub-meta mono">${escapeHtml(subMetaText)}</span>
+          <span class="aux-sub-meta mono">${renderSessionSourceTag(s.source, zh)}<span>${escapeHtml(subMetaText)}</span></span>
         </div>
       </div>
       <div class="token-dots-grid">
@@ -1567,6 +1587,7 @@ export function renderWideFocusSession(
         }
       </div>
       <div class="focus-meta-right mono">
+        ${renderSessionSourceTag(sel.source, zh)}
         ${renderCopySessionIdButton(sel, state.copiedSessionId, zh)}
         <span>·</span>
         <span>${escapeHtml(formatRelativeTime(sel.lastUpdatedAt, lang))}</span>
@@ -1724,6 +1745,7 @@ export function renderSessionsTableBody(
               ${isDefault ? `<span class="current-text-mark">${escapeHtml(zh ? '当前' : 'Active')}</span>` : ''}
             </div>
             <span class="cell-sess-sub mono">
+              ${renderSessionSourceTag(s.source, zh)}
               ${renderCopySessionIdButton(s, copiedSessionId, zh)}
               <span>${escapeHtml(subSuffix)}</span>
             </span>

@@ -531,3 +531,178 @@ test('T3 Hardening: untrusted DB modelName rejected (never persisted), and persi
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Multi-source desktop + CLI scanning pairs telemetry DBs, isolates custom env, and tags session sources', async () => {
+  const DatabaseSync = loadNodeSqliteSync();
+  assert.ok(DatabaseSync, 'node:sqlite DatabaseSync must be available');
+
+  // 1) resolvePaths default dual-source vs custom AUM_BRAIN_DIR isolation
+  const defaultResolved = resolvePaths({ platform: 'darwin', homeDir: '/Users/tester', env: {} });
+  assert.equal(defaultResolved.cliBrainDir, '/Users/tester/.gemini/antigravity-cli/brain');
+  assert.equal(defaultResolved.cliConversationsDir, '/Users/tester/.gemini/antigravity-cli/conversations');
+  assert.equal(defaultResolved.transcriptSources.length, 2);
+  assert.deepEqual(
+    defaultResolved.transcriptSources.map((s) => s.source),
+    ['desktop', 'cli'],
+  );
+
+  const customOnly = resolvePaths({
+    platform: 'darwin',
+    homeDir: '/Users/tester',
+    env: { AUM_BRAIN_DIR: '/tmp/custom-brain' },
+  });
+  assert.equal(customOnly.cliBrainDir, null);
+  assert.equal(customOnly.cliConversationsDir, null);
+  assert.equal(customOnly.transcriptSources.length, 1);
+
+  const customDual = resolvePaths({
+    platform: 'darwin',
+    homeDir: '/Users/tester',
+    env: {
+      AUM_BRAIN_DIR: '/tmp/custom-brain',
+      AUM_CONVERSATIONS_DIR: '/tmp/custom-convs',
+      AUM_CLI_BRAIN_DIR: '/tmp/custom-cli-brain',
+      AUM_CLI_CONVERSATIONS_DIR: '/tmp/custom-cli-convs',
+    },
+  });
+  assert.equal(customDual.transcriptSources.length, 2);
+  assert.equal(customDual.transcriptSources[1].brainDir, '/tmp/custom-cli-brain');
+  assert.equal(customDual.transcriptSources[1].conversationsDir, '/tmp/custom-cli-convs');
+
+  // 2) End-to-end UsageMonitorEngine scans both desktop & CLI sources, enriches each from its paired DB, and tags source
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aum-dual-source-'));
+  try {
+    const desktopBrain = path.join(tmp, 'desktop-brain');
+    const desktopConvs = path.join(tmp, 'desktop-convs');
+    const cliBrain = path.join(tmp, 'cli-brain');
+    const cliConvs = path.join(tmp, 'cli-convs');
+
+    writeTranscript(desktopBrain, 'conv-desktop-1', [
+      JSON.stringify({
+        created_at: '2026-12-02T03:10:00Z',
+        model: 'gemini-4-neon-high',
+        input_tokens: 1200,
+        cache_read_tokens: 4000,
+        output_tokens: 200,
+      }),
+    ]);
+    writeSyntheticConvDb(DatabaseSync, path.join(desktopConvs, 'conv-desktop-1.db'), [
+      syntheticGenBlob({
+        input: 1200,
+        cache: 4000,
+        output: 200,
+        thinking: 60,
+        ttftMs: 500,
+        streamingMs: 2000,
+      }),
+    ]);
+
+    writeTranscript(cliBrain, 'conv-cli-1', [
+      JSON.stringify({
+        created_at: '2026-12-02T03:11:00Z',
+        model: 'Orchestrator (Neon)',
+        input_tokens: 2500,
+        cache_read_tokens: 9000,
+        output_tokens: 400,
+      }),
+    ]);
+    writeSyntheticConvDb(DatabaseSync, path.join(cliConvs, 'conv-cli-1.db'), [
+      syntheticGenBlob({
+        modelEnum: 1532,
+        modelName21: 'Gemini 4 Neon (High)',
+        input: 2500,
+        cache: 9000,
+        output: 400,
+        thinking: 150,
+        ttftMs: 800,
+        streamingMs: 3200,
+      }),
+    ]);
+
+    // Duplicate conversationId across both sources: longer list wins deterministically
+    writeTranscript(desktopBrain, 'conv-dup-1', [
+      JSON.stringify({
+        created_at: '2026-12-02T03:12:00Z',
+        model: 'gemini-4-neon-high',
+        input_tokens: 100,
+        cache_read_tokens: 0,
+        output_tokens: 20,
+      }),
+    ]);
+    writeTranscript(cliBrain, 'conv-dup-1', [
+      JSON.stringify({
+        created_at: '2026-12-02T03:12:00Z',
+        model: 'gemini-4-neon-high',
+        input_tokens: 100,
+        cache_read_tokens: 0,
+        output_tokens: 20,
+      }),
+      JSON.stringify({
+        created_at: '2026-12-02T03:12:30Z',
+        model: 'gemini-4-neon-high',
+        input_tokens: 200,
+        cache_read_tokens: 0,
+        output_tokens: 40,
+      }),
+    ]);
+
+    const engine = new UsageMonitorEngine({
+      platform: 'linux',
+      dataDir: path.join(tmp, 'data'),
+      env: {
+        AUM_BRAIN_DIR: desktopBrain,
+        AUM_CONVERSATIONS_DIR: desktopConvs,
+        AUM_CLI_BRAIN_DIR: cliBrain,
+        AUM_CLI_CONVERSATIONS_DIR: cliConvs,
+        AUM_SNAPSHOT_PATH: path.join(tmp, 'missing-snapshot.json'),
+        AUM_DESKTOP_DB_PATH: path.join(tmp, 'missing-desktop.db'),
+        AUM_CLI_DB_PATH: path.join(tmp, 'missing-cli.db'),
+        AUM_DESKTOP_LOG_PATH: path.join(tmp, 'missing.log'),
+        AUM_CLI_LOG_DIR: path.join(tmp, 'missing-cli-logs'),
+      },
+    });
+
+    const payload = await engine.buildPayload({
+      viewMode: 'dashboard',
+      selectedPeriod: 'today',
+      now: new Date('2026-12-02T03:15:00Z'),
+    });
+
+    assert.equal(payload.sessions.length, 3);
+    const desktopSession = payload.sessions.find((s) => s.conversationId === 'conv-desktop-1');
+    const cliSession = payload.sessions.find((s) => s.conversationId === 'conv-cli-1');
+    const dupSession = payload.sessions.find((s) => s.conversationId === 'conv-dup-1');
+
+    assert.ok(desktopSession);
+    assert.equal(desktopSession.source, 'desktop');
+    assert.equal(desktopSession.thinkingTokens, 60);
+
+    assert.ok(cliSession);
+    assert.equal(cliSession.source, 'cli');
+    assert.equal(cliSession.primaryModel, 'Gemini 4 Neon (High)');
+    assert.equal(cliSession.thinkingTokens, 150);
+
+    assert.ok(dupSession);
+    assert.equal(dupSession.turnCount, 2);
+    assert.equal(dupSession.source, 'cli');
+
+    // Missing CLI directory must not wipe desktop cursors
+    const partialIndex = new TranscriptIndex([
+      {
+        source: 'desktop',
+        brainDir: desktopBrain,
+        telemetryReader: new ConversationTelemetryReader(desktopConvs, DatabaseSync),
+      },
+      {
+        source: 'cli',
+        brainDir: path.join(tmp, 'nonexistent-cli-brain'),
+        telemetryReader: null,
+      },
+    ]);
+    const partialScan = partialIndex.refresh({ now: new Date('2026-12-02T03:15:00Z') });
+    assert.equal(partialScan.conversationCount, 2);
+    assert.equal(partialScan.sourcesByConversationId?.get('conv-desktop-1'), 'desktop');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

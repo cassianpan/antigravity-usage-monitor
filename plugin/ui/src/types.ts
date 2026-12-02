@@ -115,10 +115,13 @@ export type SessionSortKey = 'updated' | 'cost' | 'tokens' | 'cache';
 
 export type SortDirection = 'desc' | 'asc';
 
+export type SessionSource = 'desktop' | 'cli';
+
 export interface SessionUsagePayload {
   conversationId: string;
   shortId: string;
   title: string;
+  source?: SessionSource;
   primaryModel: string;
   displayModel: string;
   estimatedCostUSD: number;

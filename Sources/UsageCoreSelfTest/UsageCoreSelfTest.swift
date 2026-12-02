@@ -1684,6 +1684,48 @@ struct UsageCoreSelfTest {
             try writeSyntheticConvDB(at: brokenDB, genRows: [syntheticGenBlob(input: 600, cache: 0, output: 100, thinking: 45)])
             let gRecovered = guardIdx.refresh()
             check(gRecovered.records.first(where: { $0.conversationId == "conv-broken-db" })?.thinkingTokens == 45, "Replacing broken DB with a new signature must reset backoff and enrich")
+
+            // Multi-source desktop + CLI scan with paired telemetry DBs & missing-source resilience
+            let multiRoot = tmp.appendingPathComponent("multi-source", isDirectory: true)
+            let dBrain = multiRoot.appendingPathComponent("desktop/brain", isDirectory: true)
+            let dConvs = multiRoot.appendingPathComponent("desktop/conversations", isDirectory: true)
+            let cBrain = multiRoot.appendingPathComponent("cli/brain", isDirectory: true)
+            let cConvs = multiRoot.appendingPathComponent("cli/conversations", isDirectory: true)
+            let missingBrain = multiRoot.appendingPathComponent("missing/brain", isDirectory: true)
+            let multiLedger = multiRoot.appendingPathComponent("multi-ledger.json", isDirectory: false)
+            try writeSyntheticTranscript(brainDir: dBrain, cid: "conv-desktop", lines: [
+                #"{"created_at":"2026-12-02T03:10:00Z","model":"gemini-4-neon-high","input_tokens":1200,"cache_read_tokens":4000,"output_tokens":200}"#,
+            ])
+            try writeSyntheticConvDB(at: dConvs.appendingPathComponent("conv-desktop.db"), genRows: [
+                syntheticGenBlob(input: 1200, cache: 4000, output: 200, thinking: 60, ttftMs: 500, streamingMs: 2000),
+            ])
+            try writeSyntheticTranscript(brainDir: cBrain, cid: "conv-cli", lines: [
+                #"{"created_at":"2026-12-02T03:11:00Z","model":"Orchestrator (Neon)","input_tokens":2500,"cache_read_tokens":9000,"output_tokens":400}"#,
+            ])
+            try writeSyntheticConvDB(at: cConvs.appendingPathComponent("conv-cli.db"), genRows: [
+                syntheticGenBlob(modelEnum: 1532, modelName21: "Gemini 4 Neon (High)", input: 2500, cache: 9000, output: 400, thinking: 150, ttftMs: 800, streamingMs: 3200),
+            ])
+            let multiIdx = TranscriptIndex(
+                sources: [
+                    TranscriptSource(brainDirectory: dBrain, conversationsDirectory: dConvs),
+                    TranscriptSource(brainDirectory: cBrain, conversationsDirectory: cConvs),
+                    TranscriptSource(brainDirectory: missingBrain, conversationsDirectory: nil),
+                ],
+                ledgerURL: multiLedger
+            )
+            let multiScan = multiIdx.refresh()
+            multiIdx.flushLedger()
+            check(multiScan.conversationCount == 2 && multiScan.records.count == 2, "Multi-source scan merges desktop + CLI conversations while ignoring missing source")
+            let dRec = multiScan.records.first(where: { $0.conversationId == "conv-desktop" })
+            let cRec = multiScan.records.first(where: { $0.conversationId == "conv-cli" })
+            check(dRec?.thinkingTokens == 60 && dRec?.streamingMs == 2000, "Desktop conversation enriches from desktop conversations DB")
+            check(cRec?.model == "Gemini 4 Neon (High)" && cRec?.thinkingTokens == 150 && cRec?.streamingMs == 3200, "CLI conversation enriches from CLI conversations DB")
+            let defaults = TranscriptIndex.defaultSources
+            check(defaults.count == 2
+                && defaults[0].brainDirectory.standardizedFileURL == TranscriptIndex.defaultBrainDirectory.standardizedFileURL
+                && defaults[1].brainDirectory.standardizedFileURL == TranscriptIndex.defaultCLIBrainDirectory.standardizedFileURL
+                && defaults[1].conversationsDirectory?.standardizedFileURL == ConversationTelemetryReader.defaultCLIConversationsDirectory.standardizedFileURL,
+                "TranscriptIndex.defaultSources includes paired desktop and CLI directories")
         }
 
         print("Summary: \(runner.passed) assertions passed, \(runner.failed) failed.")

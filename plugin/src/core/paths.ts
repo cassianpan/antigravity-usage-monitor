@@ -1,5 +1,12 @@
 import os from 'node:os';
 import path from 'node:path';
+import type { SessionSource } from '../shared/types.ts';
+
+export interface TranscriptSourcePaths {
+  source: SessionSource;
+  brainDir: string;
+  conversationsDir: string | null;
+}
 
 export interface ResolvedPaths {
   platform: NodeJS.Platform;
@@ -7,6 +14,9 @@ export interface ResolvedPaths {
   dataDir: string;
   brainDir: string;
   conversationsDir: string | null;
+  cliBrainDir: string | null;
+  cliConversationsDir: string | null;
+  transcriptSources: TranscriptSourcePaths[];
   snapshotPath: string;
   desktopDbCandidates: string[];
   cliDbPath: string;
@@ -57,16 +67,43 @@ export function resolvePaths(options: PathResolverOptions = {}): ResolvedPaths {
 
   const norm = platform === 'win32' ? path.win32.normalize : path.posix.normalize;
   const defaultBrainDir = join(homeDir, '.gemini', 'antigravity', 'brain');
-  const brainDir = env.AUM_BRAIN_DIR?.trim() || defaultBrainDir;
+  const explicitBrainDir = env.AUM_BRAIN_DIR?.trim() || '';
+  const brainDir = explicitBrainDir || defaultBrainDir;
+  const isCustomBrainDir = Boolean(explicitBrainDir) && norm(brainDir) !== norm(defaultBrainDir);
 
   // Align with Swift TranscriptIndex: only fall back to the host's default conversations directory
-  // when brainDir is the default directory; custom AUM_BRAIN_DIR stays isolated unless
-  // AUM_CONVERSATIONS_DIR is explicitly provided.
+  // and CLI source when brainDir is the default directory; custom AUM_BRAIN_DIR stays isolated
+  // unless AUM_CONVERSATIONS_DIR / AUM_CLI_BRAIN_DIR are explicitly provided.
   const conversationsDir: string | null =
     env.AUM_CONVERSATIONS_DIR?.trim() ||
-    (norm(brainDir) === norm(defaultBrainDir)
-      ? join(homeDir, '.gemini', 'antigravity', 'conversations')
-      : null);
+    (!isCustomBrainDir ? join(homeDir, '.gemini', 'antigravity', 'conversations') : null);
+
+  const defaultCliBrainDir = join(homeDir, '.gemini', 'antigravity-cli', 'brain');
+  const explicitCliBrainDir = env.AUM_CLI_BRAIN_DIR?.trim() || '';
+  const cliBrainDir: string | null =
+    explicitCliBrainDir || (!isCustomBrainDir ? defaultCliBrainDir : null);
+
+  const cliConversationsDir: string | null = cliBrainDir
+    ? env.AUM_CLI_CONVERSATIONS_DIR?.trim() ||
+      (norm(cliBrainDir) === norm(defaultCliBrainDir)
+        ? join(homeDir, '.gemini', 'antigravity-cli', 'conversations')
+        : null)
+    : null;
+
+  const transcriptSources: TranscriptSourcePaths[] = [
+    {
+      source: 'desktop',
+      brainDir,
+      conversationsDir,
+    },
+  ];
+  if (cliBrainDir && norm(cliBrainDir) !== norm(brainDir)) {
+    transcriptSources.push({
+      source: 'cli',
+      brainDir: cliBrainDir,
+      conversationsDir: cliConversationsDir,
+    });
+  }
 
   const snapshotPath =
     env.AUM_SNAPSHOT_PATH?.trim() ||
@@ -147,6 +184,9 @@ export function resolvePaths(options: PathResolverOptions = {}): ResolvedPaths {
     dataDir,
     brainDir,
     conversationsDir,
+    cliBrainDir,
+    cliConversationsDir,
+    transcriptSources,
     snapshotPath,
     desktopDbCandidates,
     cliDbPath,
