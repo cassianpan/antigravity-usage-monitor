@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-02
+
+### Added
+
+- **Read-only conversation DB telemetry enrichment (macOS App + Plugin, zero dependencies)**
+  - Keeps `transcript.jsonl` + `UsageLedger` as the primary ledger while reading `~/.gemini/antigravity/conversations/<id>.db` (`gen_metadata`) strictly read-only (`immutable=1` for closed WAL DBs, `mode=ro` for active WALs, symlink refusal, ordered lookahead matching on `(inputTokens, cacheReadTokens, outputTokens)`, silent fallback on missing or malformed DBs).
+  - **Exact streaming output speed & mean TTFT (macOS App)**: Switches from timestamp-diff approximation to exact streaming throughput (dropping the `~` prefix, numerator inclusive of thinking tokens) and displays mean time-to-first-token (`TTFT`) when at least 3 or ≥50% of replies in the last hour carry `streamingMs`; falls back to approximation otherwise.
+  - **Thinking token breakdown (macOS App + Plugin)**: Extracts `thinkingTokens` (`0 < thinking <= output`) and surfaces count and share in macOS App total/output/model tooltips and Plugin model tooltips and focus session (hidden cleanly when zero).
+  - **Orchestrator child-model split pricing (macOS App + Plugin)**: Adds a 27-entry `modelEnums` table to `shared/pricing-catalog.json` verified across Swift and TypeScript parity tests; resolves concrete child models strictly for `Orchestrator` family and `unknown` records via allowlisted `chat.modelName` or `modelEnum` with pricing protection, leaving non-Orchestrator model names unchanged and bare `Orchestrator` / unknown enums unpriced.
+- **Monotonic v1 ledger compatibility & corruption hardening**
+  - Keeps `usage-monitor-ledger-v1.json` at `version = 1` with optional `k/f/s` telemetry fields; invalid or out-of-range optional fields are dropped per-field without affecting base entries, and both runtimes enforce common-prefix monotonic merges, short-scan truncation guards, diverged legacy-sync protection, and 3-strike backoff on persistent DB read failures.
+
 ## [0.2.1] - 2026-12-01
 
 ### Fixed

@@ -7,6 +7,18 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-02
+
+### 新增
+
+- **会话 DB 只读遥测增强（Swift + Plugin 双端，零第三方依赖）**
+  - 在保持 `transcript.jsonl` + `UsageLedger` 为主账本的前提下，只读读取 `~/.gemini/antigravity/conversations/<id>.db` 的 `gen_metadata` 表（闭库 WAL 以 `immutable=1` 打开、活跃 WAL 以只读方式打开，拒跟符号链接，按 `(inputTokens, cacheReadTokens, outputTokens)` 三元组严格有序匹配，缺失或异常时静默回退原统计）。
+  - **精确流式输出速度与平均 TTFT（macOS 客户端）**：当近 1 小时含 `streamingMs` 精确样本达到 `≥ 3` 条或占比 `≥ 50%` 时，输出速度由近似估算切换为精确流式速率（去掉 `~` 前缀，分子含 thinking token）并显示平均首字延迟（`TTFT`）；低于阈值时自动回退原有近似算法。
+  - **Thinking Token 占比（Swift + Plugin 双端）**：提取 `thinkingTokens`（严格校验 `0 < thinking <= output`），在 macOS 客户端总 Token / 输出 / 模型悬浮提示以及插件模型悬浮提示与焦点会话中展示思考 Token 数与占比（无思考数据时保持界面简洁）。
+  - **Orchestrator 子模型拆价（Swift + Plugin 双端）**：在 `shared/pricing-catalog.json` 维护 27 项 `modelEnums` 共享映射并由三端 parity 测试校验；仅对 `Orchestrator` 家族与 `unknown` 记录结合 `chat.modelName` 白名单和 `modelEnum` 解析真实子模型拆价并带定价保护，非 Orchestrator 会话原模型名保持不变，裸 `Orchestrator` 与未知枚举保持未定价。
+- **v1 账本只升不降兼容与抗损坏加固**
+  - `usage-monitor-ledger-v1.json` 保持 `version = 1`，新增可选字段 `k/f/s`（thinking / TTFT / streaming），非法或超范围值逐字段丢弃且不损坏基础条目；双端按公共前缀做只升不降合并并具备短扫描防截断、legacy 非前缀分叉保护与连续失败 3 次退避。
+
 ## [0.2.1] - 2026-12-01
 
 ### 修复

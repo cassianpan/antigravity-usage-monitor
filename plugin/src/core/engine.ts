@@ -22,7 +22,7 @@ import { inspectRunningAgents } from './runningAgents.ts';
 import { SafetyAuditMonitor } from './safetyAudit.ts';
 import { TranscriptIndex } from './transcript.ts';
 
-export const PLUGIN_VERSION = '0.2.1';
+export const PLUGIN_VERSION = '0.3.0';
 
 function readLegacyCalibrationPriorCostUSD(
   calibrationPath: string | null,
