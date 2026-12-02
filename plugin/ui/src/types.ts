@@ -191,6 +191,8 @@ export interface RunningAgentsPayload {
 export interface DashboardPayload {
   schemaVersion: 1;
   pluginVersion: string;
+  runningPluginVersion?: string;
+  pendingPluginVersion?: string;
   platform: string;
   generatedAt: string;
   viewMode: ViewMode;

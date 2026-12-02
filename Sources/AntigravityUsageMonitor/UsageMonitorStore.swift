@@ -213,7 +213,7 @@ final class UsageMonitorStore {
 
         ExchangeRates.shared.refreshIfStale()
         refreshNow()
-        refreshPluginStatus()
+        refreshPluginStatus(autoSyncIfInstalled: true)
         startTimer()
         startAgentPollTimer()
         startSnapshotWatcher()
@@ -943,15 +943,52 @@ final class UsageMonitorStore {
         }
     }
 
-    func refreshPluginStatus() {
+    @ObservationIgnored private var pendingPluginAutoSync: Bool = false
+
+    func refreshPluginStatus(autoSyncIfInstalled: Bool = false) {
+        if autoSyncIfInstalled {
+            pendingPluginAutoSync = true
+        }
+        guard !isManagingPlugin else { return }
+        let shouldConsiderAutoSync = pendingPluginAutoSync
         let installer = pluginInstaller
         pluginStatusTask?.cancel()
         pluginStatusTask = Task { [weak self] in
-            let status = await Task.detached(priority: .utility) {
+            let current = await Task.detached(priority: .utility) {
                 installer.status()
             }.value
             guard !Task.isCancelled, let self else { return }
-            self.pluginStatus = status
+            self.pluginStatus = current
+            self.pendingPluginAutoSync = false
+
+            guard shouldConsiderAutoSync,
+                  !self.isManagingPlugin,
+                  current.isInstalled,
+                  current.isBundledAvailable else {
+                return
+            }
+
+            let isInstalledNewerThanBundled: Bool = {
+                guard let installed = current.installedVersion,
+                      let bundled = current.bundledVersion,
+                      !installed.isEmpty,
+                      !bundled.isEmpty else {
+                    return false
+                }
+                return AppVersionComparator.isNewer(installed, than: bundled)
+            }()
+
+            let shouldAutoSync = current.needsUpdate
+                || (current.configuredNodeBroken && !isInstalledNewerThanBundled)
+            guard shouldAutoSync else { return }
+
+            self.isManagingPlugin = true
+            let synced = await Task.detached(priority: .utility) {
+                _ = try? installer.installOrUpdate()
+                return installer.status()
+            }.value
+            self.isManagingPlugin = false
+            self.pluginStatus = synced
         }
     }
 

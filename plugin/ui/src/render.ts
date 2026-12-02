@@ -2095,6 +2095,7 @@ function renderInlineView(payload: DashboardPayload, state: UIState): string {
         zh ? '立即刷新' : 'Refresh',
       )}">${REFRESH_SVG}</button>
     </div>
+    ${renderPendingUpdateBanner(payload)}
     ${
       state.errorMessage
         ? `<div class="error-bar"><span>${escapeHtml(state.errorMessage)}</span></div>`
@@ -2127,6 +2128,19 @@ function renderInlineView(payload: DashboardPayload, state: UIState): string {
   </div>`;
 }
 
+function renderPendingUpdateBanner(payload: DashboardPayload): string {
+  const pending = payload.pendingPluginVersion?.trim();
+  const running = payload.runningPluginVersion?.trim() || payload.pluginVersion;
+  if (!pending || pending === running) {
+    return '';
+  }
+  const zh = payload.preferences.language === 'zh';
+  const text = zh
+    ? `插件已更新至 v${pending}（当前运行 v${running}）· 请在 MCP Servers 点 ⋮ → Restart 或按 ⌘R 生效`
+    : `Plugin updated to v${pending} (running v${running}) · Restart MCP server or press ⌘R to apply`;
+  return `<div class="update-banner" role="status"><span>${escapeHtml(text)}</span></div>`;
+}
+
 export function renderDashboard(
   payload: DashboardPayload,
   state: UIState,
@@ -2136,6 +2150,7 @@ export function renderDashboard(
   }
 
   const isWide = state.viewportWidth >= WIDE_BREAKPOINT_PX;
+  const updateBannerHtml = renderPendingUpdateBanner(payload);
   const errorHtml = state.errorMessage
     ? `<div class="error-bar"><span>${escapeHtml(state.errorMessage)}</span></div>`
     : '';
@@ -2143,6 +2158,7 @@ export function renderDashboard(
   if (isWide) {
     return `<div class="shell shell-wide" data-view="dashboard-wide">
       ${renderTopBar(payload, state, true)}
+      ${updateBannerHtml}
       ${errorHtml}
       <main class="wide-grid">
         <aside class="wide-col-left">
@@ -2165,6 +2181,7 @@ export function renderDashboard(
 
   return `<div class="shell shell-narrow" data-view="dashboard-narrow">
     ${renderTopBar(payload, state, false)}
+    ${updateBannerHtml}
     ${errorHtml}
     <main class="aux-stream scroll-y">
       ${renderNarrowCurrentSessionSection(payload, state)}

@@ -246,4 +246,87 @@ final class AntigravityPluginInstallerTests: XCTestCase {
         )
         XCTAssertEqual(located?.path, fakeNode.path)
     }
+
+    func testLocateNodeSkipsEphemeralFnmMultishellsPrefersSemVerAndDetectsBrokenConfig() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("aum-node-fnm-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+
+        // Deterministic locateNodeBinary test: skip ephemeral fnm_multishells, prefer v26 over v9, reject < 20
+        let fakeHome = tmp.appendingPathComponent("fake-home", isDirectory: true)
+        let fnmV9 = fakeHome.appendingPathComponent(".local/share/fnm/node-versions/v9.11.2/installation/bin/node")
+        let fnmV26 = fakeHome.appendingPathComponent(".local/share/fnm/node-versions/v26.8.2/installation/bin/node")
+        let ephemeralDir = fakeHome.appendingPathComponent(".local/state/fnm_multishells/88888_456/bin", isDirectory: true)
+        let ephemeralNode = ephemeralDir.appendingPathComponent("node")
+        try fm.createDirectory(at: fnmV9.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createDirectory(at: fnmV26.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createDirectory(at: ephemeralDir, withIntermediateDirectories: true)
+        try "#!/bin/sh\necho v9.11.2\n".write(to: fnmV9, atomically: true, encoding: .utf8)
+        try "#!/bin/sh\necho v26.8.2\n".write(to: fnmV26, atomically: true, encoding: .utf8)
+        try "#!/bin/sh\necho v26.8.2\n".write(to: ephemeralNode, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fnmV9.path)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fnmV26.path)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: ephemeralNode.path)
+
+        let detected = AntigravityPluginInstaller.locateNodeBinary(
+            environmentPath: ephemeralDir.path,
+            homeDirectory: fakeHome,
+            systemSearchPaths: []
+        )
+        XCTAssertEqual(detected?.path, fnmV26.path)
+
+        let oldHome = tmp.appendingPathComponent("old-home", isDirectory: true)
+        let oldNode = oldHome.appendingPathComponent(".nvm/versions/node/v18.20.4/bin/node")
+        try fm.createDirectory(at: oldNode.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "#!/bin/sh\necho v18.20.4\n".write(to: oldNode, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: oldNode.path)
+        XCTAssertNil(
+            AntigravityPluginInstaller.locateNodeBinary(
+                environmentPath: "",
+                homeDirectory: oldHome,
+                systemSearchPaths: []
+            )
+        )
+
+        let fakeNode = tmp.appendingPathComponent("stable-bin/node")
+        try fm.createDirectory(at: fakeNode.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "#!/bin/sh\necho v24.1.0\n".write(to: fakeNode, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeNode.path)
+
+        let bundleV1 = tmp.appendingPathComponent("b1", isDirectory: true)
+        let bundleV2 = tmp.appendingPathComponent("b2", isDirectory: true)
+        try makeBundle(at: bundleV1, version: "0.3.0")
+        try makeBundle(at: bundleV2, version: "0.3.1")
+        let targetDir = tmp.appendingPathComponent("plugins/antigravity-usage-monitor", isDirectory: true)
+
+        let inst1 = AntigravityPluginInstaller(
+            installDirectory: targetDir,
+            bundledSourceDirectory: bundleV1,
+            nodeDetector: { true },
+            nodeLocator: { fakeNode },
+            swapOperation: { a, b in Darwin.renamex_np(a, b, UInt32(RENAME_SWAP)) }
+        )
+        try inst1.installOrUpdate()
+        let inst2 = AntigravityPluginInstaller(
+            installDirectory: targetDir,
+            bundledSourceDirectory: bundleV2,
+            nodeDetector: { true },
+            nodeLocator: { fakeNode },
+            swapOperation: { a, b in Darwin.renamex_np(a, b, UInt32(RENAME_SWAP)) }
+        )
+        try inst2.installOrUpdate()
+
+        let healthy = inst2.status()
+        XCTAssertEqual(healthy.installedVersion, "0.3.1")
+        XCTAssertEqual(healthy.configuredNodePath, fakeNode.path)
+        XCTAssertFalse(healthy.configuredNodeBroken)
+        let rawCfg = try String(contentsOf: targetDir.appendingPathComponent("mcp_config.json"), encoding: .utf8)
+        XCTAssertFalse(rawCfg.contains("\\/"), "mcp_config.json must not escape forward slashes")
+
+        // Removing the bound binary makes configuredNodeBroken = true
+        try fm.removeItem(at: fakeNode)
+        let broken = inst2.status()
+        XCTAssertTrue(broken.configuredNodeBroken)
+    }
 }

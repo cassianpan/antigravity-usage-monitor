@@ -188,6 +188,10 @@ export interface RunningAgentsPayload {
 export interface DashboardPayload {
   schemaVersion: 1;
   pluginVersion: string;
+  /** Disk `plugin.json` version observed when the running MCP server booted. */
+  runningPluginVersion?: string;
+  /** Present when disk `plugin.json` version differs from the running server's boot version. */
+  pendingPluginVersion?: string;
   platform: string;
   generatedAt: string;
   viewMode: ViewMode;

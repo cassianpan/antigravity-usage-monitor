@@ -30,7 +30,7 @@
 
 ### 方式 1：macOS 客户端一键安装（推荐）
 
-在 macOS 版 Antigravity Usage Monitor 客户端打开 **设置 › 通用 › Antigravity 插件**，点击一键安装即可离线部署并热加载。
+在 macOS 版 Antigravity Usage Monitor 客户端打开 **设置 › 通用 › Antigravity 插件**，点击一键安装即可离线部署（自动绑定本机可用的 Node.js 20+ 绝对路径，兼容 Homebrew / `fnm` / `mise` / `nvm` / `Volta`）。后续升级 macOS 客户端后，已安装的插件会在客户端启动时自动静默同步到最新版本；若 Antigravity 正在运行，看板顶部会自动提示点击 MCP Servers 的 **Restart** 或按 **`⌘R`** 切换至新版本。
 
 ### 方式 2：从 GitHub Release 手动安装（macOS / Windows / Linux）
 

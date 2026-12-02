@@ -1114,4 +1114,11 @@ test('model tooltip and focus session render thinking token breakdown only when 
 
   const wideHtml = renderDashboard(withThinking, { ...createInitialUIState(900), isLoading: false });
   assert.match(wideHtml, /含思考 420 \(42%\)/);
+  assert.doesNotMatch(wideHtml, /update-banner/);
+
+  const withPending = makePayload({ runningPluginVersion: '0.3.1-beta.1', pendingPluginVersion: '0.3.1' });
+  const bannerHtml = renderDashboard(withPending, { ...createInitialUIState(900), isLoading: false });
+  assert.match(bannerHtml, /class="update-banner"/);
+  assert.match(bannerHtml, /v0\.3\.1/);
+  assert.match(bannerHtml, /v0\.3\.1-beta\.1/);
 });

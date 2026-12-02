@@ -1,7 +1,7 @@
 # 跨平台 Antigravity 插件（Plugin + MCP App）
 
 - 状态：已对齐
-- 更新时间：2026-12-01
+- 更新时间：2026-12-02
 
 ## 目标
 在本仓库 `plugin/` 目录下新增一个跨平台（macOS / Windows / Linux）的 **Antigravity 插件（Plugin + MCP App）**，以纯本地只读方式读取 Antigravity 本地对话日志、官方 `statusLine` 快照与后台安全审查日志，在 Antigravity 内部提供交互式用量看板和对话内查询工具，同时保持现有 macOS Swift App 的代码结构与发版流程零侵入。
@@ -26,7 +26,7 @@
 - 决定：
   - 插件目录收敛在 `plugin/`，前后端统一使用 TypeScript，共享 `structuredContent` 类型定义。
   - 服务端通过 `esbuild` 打包为单个零外部依赖文件 `dist/server.mjs`，前端基于 `@modelcontextprotocol/ext-apps` 打包为单文件 `dist/app.html`。
-  - `mcp_config.json` 在 macOS / Windows / Linux 统一通过 `node "${PLUGIN_ROOT}/dist/server.mjs" --data-dir "${PLUGIN_DATA}"` 启动，无需用户安装 `node_modules`，也无需维护多套 Shell/PowerShell 启动脚本。
+  - `mcp_config.json` 仓库源码模板与手动安装压缩包保持 `node "${PLUGIN_ROOT}/dist/server.mjs" --data-dir "${PLUGIN_DATA}"`；macOS 客户端一键安装或自动同步落盘时，自动探测本机可用的独立 Node.js 20+ 稳定路径（支持 Homebrew / `fnm` / `mise` / `nvm` / `Volta`）并写入目标 `mcp_config.json` 的 `command` 字段，避免 GUI 宿主脱离 shell `PATH` 触发 `spawn node ENOENT`。
 - 来源：用户确认
 
 ### D3：模型价目表唯一来源与历史账本隔离
@@ -54,7 +54,7 @@
 
 ### D6：客户端一键安装与社区 Windows 对接契约
 - 决定：
-  - **macOS 客户端离线一键安装**：构建 `.app`（`Scripts/build-app.sh` 与 `release.yml`）时将构建好的零依赖插件包内置到 `Antigravity Usage Monitor.app/Contents/Resources/AntigravityPlugin/`；在 App「设置 › 通用」新增 **Antigravity 插件** 区块，展示当前状态（未安装 / 已安装版本 / 可更新）并提供一键安装、一键更新与一键卸载（防符号链接校验 + 原子替换写入 `~/.gemini/config/plugins/antigravity-usage-monitor/`；卸载时同步清空 `plugin_data` 缓存、终止残留 `server.mjs` 进程，并在检测到 Antigravity 运行时提示 `⌘R`（`View → Reload`）或重启应用以清除宿主前端缓存图标；`server.mjs` 同时内置 `plugin.json` 监听自退机制）。
+  - **macOS 客户端离线一键安装与静默同步**：构建 `.app`（`Scripts/build-app.sh` 与 `release.yml`）时将构建好的零依赖插件包内置到 `Antigravity Usage Monitor.app/Contents/Resources/AntigravityPlugin/`；在 App「设置 › 通用」新增 **Antigravity 插件** 区块，展示当前状态（未安装 / 已安装版本 / 可更新 / 已绑定 Node 失效）并提供一键安装、更新与卸载（防符号链接校验 + 优先 `RENAME_SWAP` 单步原子交换写入 `~/.gemini/config/plugins/antigravity-usage-monitor/`；客户端启动时若检测到插件已安装且版本低于内置包，后台自动静默同步，不向运行中旧进程发 `SIGTERM`；卸载时同步清空 `plugin_data` 缓存并清理残留进程；`server.mjs` 启动时冻结内存 `app.html` 防版本错位、内置 500ms 二次复核卸载看门狗，并在磁盘 `plugin.json` 版本变化时于看板顶部提示重启 MCP Server 或按 `⌘R` 生效）。
   - **社区 Windows / 第三方客户端对接契约**：在 `plugin/README.md` 明确记录标准安装目录（`~/.gemini/config/plugins/antigravity-usage-monitor/` / `%USERPROFILE%\.gemini\config\plugins\antigravity-usage-monitor\`）、`plugin.json` 版本号比对方式、GitHub Release `AntigravityUsageMonitor-Plugin-<version>.zip` 命名与 `SHA256SUMS.txt` 校验约定，便于社区 Windows 项目直接实现一键安装与更新。
 - 来源：用户确认
 

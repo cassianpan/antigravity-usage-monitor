@@ -11,7 +11,7 @@ import {
   type Tool,
 } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
-import type { AuditWindowKey, PeriodKey, ViewMode } from './shared/types.ts';
+import type { AuditWindowKey, DashboardPayload, PeriodKey, ViewMode } from './shared/types.ts';
 import {
   formatQuotaAndAuditText,
   formatSessionText,
@@ -304,15 +304,46 @@ export function getToolDefinitions(): Tool[] {
   ];
 }
 
+export function readDiskPluginVersion(manifestPath: string): string | null {
+  try {
+    const st = fs.lstatSync(manifestPath);
+    if (st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > 512 * 1024) {
+      return null;
+    }
+    const raw = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as { version?: unknown };
+    if (typeof raw?.version !== 'string') return null;
+    const trimmed = raw.version.trim().replace(/^v/i, '');
+    return trimmed.length > 0 && trimmed.length <= 64 ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
 export function createUsageMonitorServer(options?: {
   engine?: UsageMonitorEngine;
   pathOptions?: PathResolverOptions;
   serverDir?: string;
+  manifestPath?: string;
   env?: NodeJS.ProcessEnv;
 }): { server: Server; engine: UsageMonitorEngine } {
   const engine = options?.engine ?? new UsageMonitorEngine(options?.pathOptions);
   const serverDir = options?.serverDir ?? path.dirname(fileURLToPath(import.meta.url));
+  const manifestPath = options?.manifestPath ?? path.resolve(serverDir, '..', 'plugin.json');
   const env = options?.env ?? process.env;
+  const hasDevHtmlOverride = Boolean(env.AUM_PLUGIN_APP_HTML?.trim());
+  // Freeze both the matching app.html and the on-disk plugin version observed at server boot.
+  // Comparing subsequent disk reads against bootDiskVersion prevents permanent false-positive banners
+  // if a prerelease tag or bundle build differs from hardcoded PLUGIN_VERSION.
+  const cachedAppHtml = hasDevHtmlOverride ? null : loadAppHtml(serverDir, env);
+  const bootDiskVersion = readDiskPluginVersion(manifestPath) ?? PLUGIN_VERSION;
+
+  const attachPendingVersion = (payload: DashboardPayload): DashboardPayload => {
+    const diskVersion = readDiskPluginVersion(manifestPath);
+    if (diskVersion && diskVersion !== bootDiskVersion) {
+      return { ...payload, runningPluginVersion: bootDiskVersion, pendingPluginVersion: diskVersion };
+    }
+    return payload;
+  };
 
   const server = new Server(
     {
@@ -348,7 +379,7 @@ export function createUsageMonitorServer(options?: {
     if (reqUri !== DASHBOARD_RESOURCE_URI && !LEGACY_DASHBOARD_RESOURCE_URIS.has(reqUri)) {
       throw new Error(`Unknown resource URI: ${reqUri}`);
     }
-    const html = loadAppHtml(serverDir, env);
+    const html = cachedAppHtml ?? loadAppHtml(serverDir, env);
     return {
       contents: [
         {
@@ -375,11 +406,13 @@ export function createUsageMonitorServer(options?: {
 
     if (toolName === 'open_usage_dashboard') {
       const args = OpenDashboardArgs.parse(rawArgs);
-      const payload = await engine.buildPayload({
-        viewMode: 'dashboard',
-        selectedPeriod: (args.period as PeriodKey | undefined) ?? 'today',
-        auditWindow: (args.auditWindow as AuditWindowKey | undefined) ?? 'today',
-      });
+      const payload = attachPendingVersion(
+        await engine.buildPayload({
+          viewMode: 'dashboard',
+          selectedPeriod: (args.period as PeriodKey | undefined) ?? 'today',
+          auditWindow: (args.auditWindow as AuditWindowKey | undefined) ?? 'today',
+        }),
+      );
       return {
         content: [{ type: 'text', text: formatSummaryText(payload) }],
         structuredContent: payload as unknown as Record<string, unknown>,
@@ -388,11 +421,13 @@ export function createUsageMonitorServer(options?: {
 
     if (toolName === 'get_usage_summary') {
       const args = UsageSummaryArgs.parse(rawArgs);
-      const payload = await engine.buildPayload({
-        viewMode: 'inline_summary',
-        selectedPeriod: (args.period as PeriodKey | undefined) ?? 'today',
-        forceRescan: args.forceRescan,
-      });
+      const payload = attachPendingVersion(
+        await engine.buildPayload({
+          viewMode: 'inline_summary',
+          selectedPeriod: (args.period as PeriodKey | undefined) ?? 'today',
+          forceRescan: args.forceRescan,
+        }),
+      );
       return {
         content: [{ type: 'text', text: formatSummaryText(payload) }],
         structuredContent: payload as unknown as Record<string, unknown>,
@@ -401,12 +436,14 @@ export function createUsageMonitorServer(options?: {
 
     if (toolName === 'get_session_usage') {
       const args = SessionUsageArgs.parse(rawArgs);
-      const payload = await engine.buildPayload({
-        viewMode: 'inline_session',
-        selectedPeriod: 'today',
-        conversationId: args.conversationId,
-        sessionLimit: args.limit ?? 20,
-      });
+      const payload = attachPendingVersion(
+        await engine.buildPayload({
+          viewMode: 'inline_session',
+          selectedPeriod: 'today',
+          conversationId: args.conversationId,
+          sessionLimit: args.limit ?? 20,
+        }),
+      );
       return {
         content: [{ type: 'text', text: formatSessionText(payload) }],
         structuredContent: payload as unknown as Record<string, unknown>,
@@ -415,11 +452,13 @@ export function createUsageMonitorServer(options?: {
 
     if (toolName === 'get_quota_and_audit') {
       const args = QuotaAndAuditArgs.parse(rawArgs);
-      const payload = await engine.buildPayload({
-        viewMode: 'inline_quota',
-        selectedPeriod: 'today',
-        auditWindow: (args.auditWindow as AuditWindowKey | undefined) ?? 'today',
-      });
+      const payload = attachPendingVersion(
+        await engine.buildPayload({
+          viewMode: 'inline_quota',
+          selectedPeriod: 'today',
+          auditWindow: (args.auditWindow as AuditWindowKey | undefined) ?? 'today',
+        }),
+      );
       return {
         content: [{ type: 'text', text: formatQuotaAndAuditText(payload) }],
         structuredContent: payload as unknown as Record<string, unknown>,
@@ -428,13 +467,15 @@ export function createUsageMonitorServer(options?: {
 
     if (toolName === 'app_refresh_data') {
       const args = RefreshDataArgs.parse(rawArgs);
-      const payload = await engine.buildPayload({
-        viewMode: (args.viewMode as ViewMode | undefined) ?? 'dashboard',
-        selectedPeriod: (args.period as PeriodKey | undefined) ?? 'today',
-        auditWindow: (args.auditWindow as AuditWindowKey | undefined) ?? 'today',
-        forceRescan: args.forceRescan,
-        conversationId: args.conversationId,
-      });
+      const payload = attachPendingVersion(
+        await engine.buildPayload({
+          viewMode: (args.viewMode as ViewMode | undefined) ?? 'dashboard',
+          selectedPeriod: (args.period as PeriodKey | undefined) ?? 'today',
+          auditWindow: (args.auditWindow as AuditWindowKey | undefined) ?? 'today',
+          forceRescan: args.forceRescan,
+          conversationId: args.conversationId,
+        }),
+      );
       return {
         content: [{ type: 'text', text: formatSummaryText(payload) }],
         structuredContent: payload as unknown as Record<string, unknown>,
@@ -450,12 +491,14 @@ export function createUsageMonitorServer(options?: {
         cnyRate: args.cnyRate,
         collapsedSections: args.collapsedSections,
       });
-      const payload = await engine.buildPayload({
-        viewMode: (args.viewMode as ViewMode | undefined) ?? 'dashboard',
-        selectedPeriod: (args.period as PeriodKey | undefined) ?? 'today',
-        auditWindow: (args.auditWindow as AuditWindowKey | undefined) ?? 'today',
-        conversationId: args.conversationId,
-      });
+      const payload = attachPendingVersion(
+        await engine.buildPayload({
+          viewMode: (args.viewMode as ViewMode | undefined) ?? 'dashboard',
+          selectedPeriod: (args.period as PeriodKey | undefined) ?? 'today',
+          auditWindow: (args.auditWindow as AuditWindowKey | undefined) ?? 'today',
+          conversationId: args.conversationId,
+        }),
+      );
       return {
         content: [{ type: 'text', text: formatSummaryText(payload) }],
         structuredContent: payload as unknown as Record<string, unknown>,
@@ -487,27 +530,43 @@ export function parseDataDirArg(argv: string[]): string | undefined {
 export function startUninstallWatchdog(options: {
   manifestPath: string;
   intervalMs?: number;
+  confirmMs?: number;
   onUninstalled: () => void | Promise<void>;
 }): () => void {
   const intervalMs = Math.max(250, options.intervalMs ?? 2500);
+  const confirmMs = Math.max(50, options.confirmMs ?? 500);
   // Only arm the watchdog if plugin.json existed when the server booted.
   if (fs.lstatSync(options.manifestPath, { throwIfNoEntry: false }) === undefined) {
     return () => {};
   }
   let stopping = false;
+  let confirmTimer: ReturnType<typeof setTimeout> | null = null;
   const timer = setInterval(() => {
-    if (stopping) return;
+    if (stopping || confirmTimer !== null) return;
     const st = fs.lstatSync(options.manifestPath, { throwIfNoEntry: false });
     if (st === undefined) {
-      stopping = true;
-      clearInterval(timer);
-      void Promise.resolve(options.onUninstalled()).catch(() => {});
+      // Double-check after confirmMs to stay immune to transient rename windows during fallback upgrades.
+      confirmTimer = setTimeout(() => {
+        confirmTimer = null;
+        if (stopping) return;
+        const recheck = fs.lstatSync(options.manifestPath, { throwIfNoEntry: false });
+        if (recheck === undefined) {
+          stopping = true;
+          clearInterval(timer);
+          void Promise.resolve(options.onUninstalled()).catch(() => {});
+        }
+      }, confirmMs);
+      confirmTimer.unref();
     }
   }, intervalMs);
   timer.unref();
   return () => {
     stopping = true;
     clearInterval(timer);
+    if (confirmTimer !== null) {
+      clearTimeout(confirmTimer);
+      confirmTimer = null;
+    }
   };
 }
 
