@@ -39,11 +39,74 @@ struct UsageCoreSelfTest {
             if first == CLILoginSupervisor.flag {
                 Darwin.exit(CLILoginSupervisor.run(arguments: Array(cliArgs.dropFirst())))
             }
+            if first == "--smoke-telemetry", cliArgs.count >= 2 {
+                Darwin.exit(runTelemetrySmoke(rootPath: cliArgs[1]))
+            }
         }
 
         MainActor.assumeIsolated {
             runAllTests()
         }
+    }
+
+    private static func runTelemetrySmoke(rootPath: String) -> Int32 {
+        let root = URL(fileURLWithPath: rootPath, isDirectory: true)
+        let brainDir = root.appendingPathComponent("brain", isDirectory: true)
+        let convDir = root.appendingPathComponent("conversations", isDirectory: true)
+        let ledgerURL = root.appendingPathComponent("smoke-ledger.json", isDirectory: false)
+
+        let t0 = Date()
+        let index = TranscriptIndex(
+            brainDirectory: brainDir,
+            ledgerURL: ledgerURL,
+            conversationsDirectory: convDir
+        )
+        let cold = index.refresh()
+        let coldMs = Date().timeIntervalSince(t0) * 1000.0
+
+        let t1 = Date()
+        _ = index.refresh()
+        let hotMs = Date().timeIntervalSince(t1) * 1000.0
+
+        // Compute per-conversation DB match rate on conversations that have both transcript records and a DB file.
+        let reader = ConversationTelemetryReader(conversationsDirectory: convDir)
+        let byConv = Dictionary(grouping: cold.records, by: \.conversationId)
+        var convWithDB = 0
+        var totalRecordsWithDB = 0
+        var matchedRecords = 0
+        var invalidThinkingCount = 0
+        var withThinking = 0
+        var withStreaming = 0
+        var unpricedModels = Set<String>()
+        let pricing = PricingCatalog.default
+
+        for (cid, recs) in byConv {
+            if case .loaded(let rows, _) = reader.readGenMetadata(for: cid), !rows.isEmpty {
+                convWithDB += 1
+                totalRecordsWithDB += recs.count
+                let enriched = ConversationTelemetryReader.enrichRecords(recs, with: rows, pricing: pricing, resolveModels: true)
+                matchedRecords += enriched.matchedCount
+                for rec in enriched.records {
+                    if let k = rec.thinkingTokens {
+                        withThinking += 1
+                        if k > rec.outputTokens { invalidThinkingCount += 1 }
+                    }
+                    if rec.streamingMs != nil { withStreaming += 1 }
+                    if pricing.price(for: rec.model, at: rec.timestamp) == nil {
+                        unpricedModels.insert(rec.model)
+                    }
+                }
+            }
+        }
+
+        let matchRatePct = totalRecordsWithDB > 0
+            ? (Double(matchedRecords) / Double(totalRecordsWithDB)) * 100.0
+            : 0.0
+
+        print(String(format: "SMOKE_STATS conversations=%d convWithDB=%d recordsInDBConvs=%d matched=%d matchRate=%.2f%% invalidThinking=%d withThinking=%d withStreaming=%d unpricedAfterEnrich=%d coldMs=%.1f hotMs=%.1f",
+                     cold.conversationCount, convWithDB, totalRecordsWithDB, matchedRecords, matchRatePct,
+                     invalidThinkingCount, withThinking, withStreaming, unpricedModels.count, coldMs, hotMs))
+        return (invalidThinkingCount == 0 && (totalRecordsWithDB == 0 || matchRatePct >= 95.0)) ? 0 : 1
     }
 
     @MainActor
@@ -1073,6 +1136,7 @@ struct UsageCoreSelfTest {
                     let longOutput: Double?
                 }
                 let version: Int
+                let modelEnums: [String: String]
                 let parityCases: [ParityCase]
             }
 
@@ -1090,6 +1154,17 @@ struct UsageCoreSelfTest {
             let data = try Data(contentsOf: catalogURL)
             let shared = try JSONDecoder().decode(SharedCatalog.self, from: data)
             check(shared.version == 1 && shared.parityCases.count >= 25, "Expected >= 25 parity cases in shared/pricing-catalog.json")
+
+            var sharedEnums: [Int: String] = [:]
+            for (k, v) in shared.modelEnums {
+                if let intKey = Int(k) {
+                    sharedEnums[intKey] = v
+                }
+            }
+            check(
+                ConversationTelemetryReader.knownModelEnums == sharedEnums,
+                "Swift ConversationTelemetryReader.knownModelEnums must match shared/pricing-catalog.json modelEnums 1-to-1"
+            )
 
             let catalog = PricingCatalog.default
             for (idx, item) in shared.parityCases.enumerated() {
@@ -1206,6 +1281,346 @@ struct UsageCoreSelfTest {
                 rejectedUninstall = true
             }
             check(rejectedUninstall && fm.fileExists(atPath: decoy.path), "uninstall must reject symlink target without touching decoy")
+        }
+
+        // MARK: - ConversationTelemetry T1 Tests (Synthetic Fixtures Only)
+
+        func pbVarint(_ value: UInt64) -> Data {
+            var v = value
+            var out = Data()
+            while true {
+                var b = UInt8(v & 0x7F)
+                v >>= 7
+                if v != 0 {
+                    b |= 0x80
+                    out.append(b)
+                } else {
+                    out.append(b)
+                    break
+                }
+            }
+            return out
+        }
+        func pbFieldVarint(_ field: UInt64, _ value: UInt64) -> Data {
+            pbVarint((field << 3) | 0) + pbVarint(value)
+        }
+        func pbFieldBytes(_ field: UInt64, _ payload: Data) -> Data {
+            pbVarint((field << 3) | 2) + pbVarint(UInt64(payload.count)) + payload
+        }
+        func pbDuration(ms: Int) -> Data {
+            var d = Data()
+            let sec = Int64(ms / 1000)
+            let nanos = Int64((ms % 1000) * 1_000_000)
+            if sec != 0 { d.append(pbFieldVarint(1, UInt64(bitPattern: sec))) }
+            if nanos != 0 { d.append(pbFieldVarint(2, UInt64(bitPattern: nanos))) }
+            return d
+        }
+        func syntheticGenBlob(
+            modelEnum: Int? = 1532,
+            modelName19: String? = "gemini-4-neon",
+            modelName21: String? = "Gemini 4 Neon (High)",
+            executionModelEnum: Int? = nil,
+            input: Int,
+            cache: Int,
+            output: Int,
+            thinking: Int = 0,
+            ttftMs: Int? = nil,
+            streamingMs: Int? = nil
+        ) -> Data {
+            var usage = Data()
+            if input > 0 { usage.append(pbFieldVarint(2, UInt64(input))) }
+            if output > 0 { usage.append(pbFieldVarint(3, UInt64(output))) }
+            if cache > 0 { usage.append(pbFieldVarint(5, UInt64(cache))) }
+            if thinking > 0 { usage.append(pbFieldVarint(9, UInt64(thinking))) }
+            var chat = Data()
+            if let modelEnum { chat.append(pbFieldVarint(3, UInt64(modelEnum))) }
+            chat.append(pbFieldBytes(4, usage))
+            if let ttftMs { chat.append(pbFieldBytes(11, pbDuration(ms: ttftMs))) }
+            if let streamingMs { chat.append(pbFieldBytes(12, pbDuration(ms: streamingMs))) }
+            if let modelName19 { chat.append(pbFieldBytes(19, Data(modelName19.utf8))) }
+            if let modelName21 { chat.append(pbFieldBytes(21, Data(modelName21.utf8))) }
+            var gen = pbFieldBytes(1, chat)
+            if let executionModelEnum {
+                let pe = pbFieldVarint(1, UInt64(executionModelEnum))
+                let pc = pbFieldBytes(60, pe)
+                gen.append(pbFieldBytes(3, pc))
+            }
+            return gen
+        }
+        func writeSyntheticConvDB(at url: URL, genRows: [Data]) throws {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            var db: OpaquePointer?
+            check(sqlite3_open(url.path, &db) == SQLITE_OK && db != nil, "Open synthetic conv db")
+            guard let db else { return }
+            defer { sqlite3_close(db) }
+            check(sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER);", nil, nil, nil) == SQLITE_OK, "Create gen_metadata")
+            var stmt: OpaquePointer?
+            check(sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO gen_metadata (idx, data, size) VALUES (?, ?, ?);", -1, &stmt, nil) == SQLITE_OK, "Prepare insert")
+            defer { sqlite3_finalize(stmt) }
+            for (idx, blob) in genRows.enumerated() {
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+                sqlite3_bind_int(stmt, 1, Int32(idx))
+                _ = blob.withUnsafeBytes { raw in
+                    sqlite3_bind_blob(stmt, 2, raw.baseAddress, Int32(blob.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+                }
+                sqlite3_bind_int(stmt, 3, Int32(blob.count))
+                check(sqlite3_step(stmt) == SQLITE_DONE, "Insert gen_metadata row \(idx)")
+            }
+        }
+        func writeSyntheticTranscript(brainDir: URL, cid: String, lines: [String]) throws {
+            let dir = brainDir.appendingPathComponent(cid, isDirectory: true).appendingPathComponent(".system_generated/logs", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try (lines.joined(separator: "\n") + "\n").write(to: dir.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+        }
+
+        runner.runCase("ConversationTelemetry T1: decodes thinkingTokens, enforces thinking<=output, monotonic ledger merge, DB-only re-enrichment, fallback parity") {
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory.appendingPathComponent("aum-selftest-conv-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tmp) }
+
+            let brainDir = tmp.appendingPathComponent("brain", isDirectory: true)
+            let convDir = tmp.appendingPathComponent("conversations", isDirectory: true)
+            let ledgerURL = tmp.appendingPathComponent("ledger.json")
+            let cid = "conv-t1"
+
+            let l1 = #"{"created_at":"2026-12-02T02:50:23Z","model":"gemini-4-neon-high","input_tokens":2000,"cache_read_tokens":20000,"output_tokens":1000}"#
+            let l2 = #"{"created_at":"2026-12-02T02:50:40Z","model":"gemini-4-neon-high","input_tokens":3000,"cache_read_tokens":25000,"output_tokens":500}"#
+            try writeSyntheticTranscript(brainDir: brainDir, cid: cid, lines: [l1, l2])
+            try writeSyntheticConvDB(at: convDir.appendingPathComponent("\(cid).db"), genRows: [
+                syntheticGenBlob(input: 2000, cache: 20000, output: 1000, thinking: 400, ttftMs: 1200, streamingMs: 5000),
+                syntheticGenBlob(input: 999, cache: 0, output: 10, thinking: 5),
+                syntheticGenBlob(input: 3000, cache: 25000, output: 500, thinking: 600, ttftMs: 800, streamingMs: 2500),
+            ])
+
+            let idx = TranscriptIndex(brainDirectory: brainDir, ledgerURL: ledgerURL, conversationsDirectory: convDir)
+            let s1 = idx.refresh()
+            idx.flushLedger()
+            check(s1.records.count == 2, "Should parse 2 records")
+            check(s1.records[0].thinkingTokens == 400 && s1.records[0].streamingMs == 5000 && s1.records[0].ttftMs == 1200, "Row 0 must carry enriched fields")
+            check(s1.records[1].thinkingTokens == nil && s1.records[1].streamingMs == 2500, "Row 1 thinking>output must be dropped while keeping valid streamingMs")
+
+            let now = ISO8601DateParser.parse("2026-12-02T02:51:00Z")!
+            let rep = UsageAggregator().aggregate(records: s1.records, conversationCount: s1.conversationCount, now: now)
+            check(rep.today.thinkingTokens == 400, "Window thinkingTokens should be 400")
+            check(abs(rep.today.thinkingShare - (400.0 / 1500.0)) < 1e-9, "Window thinkingShare should be 400/1500")
+            check(rep.todayByModel.first?.thinkingTokens == 400, "Model thinkingTokens should be 400")
+
+            // Growth + missing DB must NOT downgrade row 0
+            try fm.removeItem(at: convDir.appendingPathComponent("\(cid).db"))
+            let l3 = #"{"created_at":"2026-12-02T02:51:10Z","model":"gemini-4-neon-high","input_tokens":1000,"cache_read_tokens":10000,"output_tokens":200}"#
+            try writeSyntheticTranscript(brainDir: brainDir, cid: cid, lines: [l1, l2, l3])
+            let idx2 = TranscriptIndex(brainDirectory: brainDir, ledgerURL: ledgerURL, conversationsDirectory: convDir)
+            let s2 = idx2.refresh()
+            idx2.flushLedger()
+            check(s2.records.count == 3 && s2.records[0].thinkingTokens == 400 && s2.records[0].streamingMs == 5000, "Monotonic merge on growth must preserve prior enriched fields")
+
+            // Short scan must NOT truncate persisted tail
+            try writeSyntheticTranscript(brainDir: brainDir, cid: cid, lines: [l1])
+            let idx3 = TranscriptIndex(brainDirectory: brainDir, ledgerURL: ledgerURL, conversationsDirectory: convDir)
+            let s3 = idx3.refresh()
+            check(s3.records.count == 3 && s3.records[0].thinkingTokens == 400, "Short scan must not truncate persisted tail records")
+
+            // DB-only late update must trigger re-enrichment
+            let lateCid = "conv-late"
+            try writeSyntheticTranscript(brainDir: brainDir, cid: lateCid, lines: [l1])
+            let lateIdx = TranscriptIndex(brainDirectory: brainDir, ledgerURL: tmp.appendingPathComponent("late-ledger.json"), conversationsDirectory: convDir)
+            let lr1 = lateIdx.refresh()
+            check(lr1.records.first(where: { $0.conversationId == lateCid })?.thinkingTokens == nil, "Before DB arrives, thinkingTokens is nil")
+            try writeSyntheticConvDB(at: convDir.appendingPathComponent("\(lateCid).db"), genRows: [
+                syntheticGenBlob(input: 2000, cache: 20000, output: 1000, thinking: 333, ttftMs: 500, streamingMs: 2000),
+            ])
+            let lr2 = lateIdx.refresh()
+            check(lr2.records.first(where: { $0.conversationId == lateCid })?.thinkingTokens == 333, "Late DB arrival must trigger re-enrichment even when transcript is unchanged")
+        }
+
+        runner.runCase("ConversationTelemetry T2: exact streaming tok/s & TTFT threshold fallback, Level<=2 Orchestrator split pricing, Gemini denominator & non-Orchestrator immutability") {
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory.appendingPathComponent("aum-selftest-t2-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tmp) }
+
+            let brainDir = tmp.appendingPathComponent("brain", isDirectory: true)
+            let convDir = tmp.appendingPathComponent("conversations", isDirectory: true)
+            let ledgerURL = tmp.appendingPathComponent("t2-ledger.json")
+
+            // 1) Non-Orchestrator Level 3 model must NEVER be rewritten even when DB modelName uses a display format.
+            let nonOrchCid = "conv-non-orch"
+            try writeSyntheticTranscript(brainDir: brainDir, cid: nonOrchCid, lines: [
+                #"{"created_at":"2026-12-02T02:55:00Z","model":"gemini-4-neon-high","input_tokens":1000,"cache_read_tokens":9000,"output_tokens":500}"#,
+            ])
+            try writeSyntheticConvDB(at: convDir.appendingPathComponent("\(nonOrchCid).db"), genRows: [
+                syntheticGenBlob(modelEnum: 1532, modelName19: "gemini-4-neon", modelName21: "Gemini 4 Neon (High)", input: 1000, cache: 9000, output: 500, thinking: 100, ttftMs: 1000, streamingMs: 5000),
+            ])
+
+            // 2) Orchestrator (Neon) with DB resolving execution step to Gemini 4 Hydrogen (High) & another to Claude Opus 5.5 (High),
+            //    plus an unpriced DB model name that must keep Orchestrator (Neon) priced, plus bare Orchestrator with unknown enum staying unpriced.
+            let orchCid = "conv-orch"
+            try writeSyntheticTranscript(brainDir: brainDir, cid: orchCid, lines: [
+                #"{"created_at":"2026-12-02T02:56:00Z","model":"Orchestrator (Neon)","input_tokens":1000000,"cache_read_tokens":0,"output_tokens":0}"#,
+                #"{"created_at":"2026-12-02T02:56:20Z","model":"Orchestrator (Neon)","input_tokens":1000000,"cache_read_tokens":0,"output_tokens":0}"#,
+                #"{"created_at":"2026-12-02T02:56:40Z","model":"Orchestrator (Neon)","input_tokens":100000,"cache_read_tokens":0,"output_tokens":1000}"#,
+                #"{"created_at":"2026-12-02T02:57:00Z","model":"Orchestrator","input_tokens":50000,"cache_read_tokens":0,"output_tokens":500}"#,
+            ])
+            try writeSyntheticConvDB(at: convDir.appendingPathComponent("\(orchCid).db"), genRows: [
+                syntheticGenBlob(modelEnum: 1525, modelName19: nil, modelName21: nil, executionModelEnum: 1525, input: 1000000, cache: 0, output: 0, ttftMs: 1200, streamingMs: 4000),
+                syntheticGenBlob(modelEnum: 1402, modelName19: "claude-opus-5-5", modelName21: "Claude Opus 5.5 (High)", executionModelEnum: 1402, input: 1000000, cache: 0, output: 0, ttftMs: 1800, streamingMs: 6000),
+                syntheticGenBlob(modelEnum: 99999, modelName19: "mystery-future-model", modelName21: "Mystery Future Model", input: 100000, cache: 0, output: 1000, ttftMs: 900, streamingMs: 10000),
+                syntheticGenBlob(modelEnum: 99998, modelName19: "Orchestrator", modelName21: "Orchestrator", input: 50000, cache: 0, output: 500, ttftMs: 1100, streamingMs: 5000),
+            ])
+
+            let idx = TranscriptIndex(brainDirectory: brainDir, ledgerURL: ledgerURL, conversationsDirectory: convDir)
+            let scan = idx.refresh()
+            idx.flushLedger()
+
+            let nonOrchRec = scan.records.first(where: { $0.conversationId == nonOrchCid })
+            check(nonOrchRec?.model == "gemini-4-neon-high", "Non-Orchestrator Level 3 model must stay 'gemini-4-neon-high' (got \(nonOrchRec?.model ?? "nil"))")
+
+            let orchRecs = scan.records.filter { $0.conversationId == orchCid }.sorted { $0.timestamp < $1.timestamp }
+            check(orchRecs.count == 4, "Expected 4 orchestrator records")
+            check(orchRecs[0].model == "Gemini 4 Hydrogen (High)", "Row 0 should resolve to Hydrogen (got \(orchRecs[0].model))")
+            check(orchRecs[1].model == "Claude Opus 5.5 (High)", "Row 1 should resolve to Claude Opus 5.5 (got \(orchRecs[1].model))")
+            check(orchRecs[2].model == "Orchestrator (Neon)", "Row 2 unpriced candidate must keep priced Orchestrator (Neon) (got \(orchRecs[2].model))")
+            check(orchRecs[3].model == "Orchestrator", "Row 3 bare Orchestrator with unknown enum must stay unpriced Orchestrator (got \(orchRecs[3].model))")
+
+            // Fallback scan when DB vanishes must NOT revert Hydrogen / Claude back to Orchestrator (Neon)
+            try fm.removeItem(at: convDir.appendingPathComponent("\(orchCid).db"))
+            let idxFallback = TranscriptIndex(brainDirectory: brainDir, ledgerURL: ledgerURL, conversationsDirectory: convDir)
+            let fbScan = idxFallback.refresh()
+            let fbOrch = fbScan.records.filter { $0.conversationId == orchCid }.sorted { $0.timestamp < $1.timestamp }
+            check(fbOrch[0].model == "Gemini 4 Hydrogen (High)" && fbOrch[1].model == "Claude Opus 5.5 (High)", "Fallback scan without DB must not downgrade resolved Orchestrator child models")
+
+            // Verify Gemini family denominator: Row 0 Hydrogen ($1.50) + Row 2 Neon ($0.30 + $0.015) are Gemini; Row 1 Claude ($4.00) is NOT Gemini; Row 3 bare Orchestrator is unpriced & NOT Gemini
+            let now = ISO8601DateParser.parse("2026-12-02T03:00:00Z")!
+            let orchReport = UsageAggregator().aggregate(records: orchRecs, conversationCount: 1, now: now)
+            check(abs(orchReport.today.geminiCostUSD - (1.50 + 0.30 + 0.015)) < 1e-6, "Gemini denominator cost must reflect Hydrogen + Neon only (got \(orchReport.today.geminiCostUSD))")
+            check(orchReport.today.geminiUncachedInputTokens == 1_100_000, "Gemini uncached input must be 1,100,000 (got \(orchReport.today.geminiUncachedInputTokens))")
+            check(orchReport.today.unpricedModels == ["Orchestrator"], "Bare Orchestrator must stay flagged as unpriced")
+
+            // Exact streaming speed + TTFT threshold verification:
+            // 3 exact records with outputTokens = 500 + 1000 + 500 = 2000, streamingMs = 5000 + 10000 + 5000 = 20000ms => exact 100.0 tok/s, avg TTFT = (1000+900+1100)/3 = 1000ms
+            let speedReport = UsageAggregator().aggregate(records: scan.records, conversationCount: scan.conversationCount, now: now)
+            check(speedReport.outputSpeed.isExact == true, "3 exact streaming samples must enable exact output speed mode")
+            check(abs((speedReport.outputSpeed.recent1hTokPerSec ?? 0) - 100.0) < 0.01, "Weighted streaming speed should be 100.0 tok/s (got \(speedReport.outputSpeed.recent1hTokPerSec ?? -1))")
+            check(abs((speedReport.outputSpeed.averageTtftMs ?? 0) - 1000.0) < 0.1, "Average TTFT should be 1000ms (got \(speedReport.outputSpeed.averageTtftMs ?? -1))")
+
+            // Below threshold (1 exact sample out of 5 total output replies -> 20% < 50% and count 1 < 3) must fall back to approximate mode
+            var mixedRecs: [TranscriptRecord] = [
+                TranscriptRecord(timestamp: now.addingTimeInterval(-100), model: "gemini-4-neon-high", inputTokens: 100, cacheReadTokens: 0, outputTokens: 500, conversationId: "mix", streamingMs: 5000),
+            ]
+            for i in 1...4 {
+                mixedRecs.append(TranscriptRecord(timestamp: now.addingTimeInterval(Double(-100 + i * 10)), model: "gemini-4-neon-high", inputTokens: 100, cacheReadTokens: 0, outputTokens: 300, conversationId: "mix"))
+            }
+            let mixedReport = UsageAggregator().aggregate(records: mixedRecs, conversationCount: 1, now: now)
+            check(mixedReport.outputSpeed.isExact == false, "1/5 exact samples must fall back to approximate mode")
+        }
+
+        runner.runCase("ConversationTelemetry Hardening: overflow k/f/s no-trap, untrusted modelName rejected, symlink/corrupt fallback, transientFailure backoff") {
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory.appendingPathComponent("aum-selftest-hardening-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tmp) }
+
+            // 1) Extreme/overflow t, k, f, s values (1e300, 1e306, 5e18, 1e30, -1e30) must NEVER trap or produce non-finite t,
+            // must drop only invalid optional fields, allow re-persistence, and never overflow UsageAggregator output speed sums.
+            let overflowJSON = """
+            {
+              "version": 1,
+              "updatedAt": "2026-12-02T03:00:00Z",
+              "conversations": {
+                "conv-overflow": [
+                  {"t": 1796179823, "m": "gemini-4-neon-high", "i": 100, "c": 200, "o": 50, "k": 1e30, "f": -1e30, "s": 1e25},
+                  {"t": 1796179824, "m": "gemini-4-neon-high", "i": 100, "c": 200, "o": 50, "k": 999, "f": -10, "s": 0},
+                  {"t": 1e300, "m": "gemini-4-neon-high", "i": 100, "c": 200, "o": 50},
+                  {"t": 1e306, "m": "gemini-4-neon-high", "i": 100, "c": 200, "o": 50},
+                  {"t": 1796179825, "m": "gemini-4-neon-high", "i": 100, "c": 200, "o": 50, "f": 5000000000000000000, "s": 5000000000000000000},
+                  {"t": 1796179826, "m": "gemini-4-neon-high", "i": 100, "c": 200, "o": 50, "f": 5000000000000000000, "s": 5000000000000000000}
+                ]
+              }
+            }
+            """
+            let overflowLedgerURL = tmp.appendingPathComponent("overflow-ledger.json")
+            try overflowJSON.write(to: overflowLedgerURL, atomically: true, encoding: .utf8)
+            let overflowLedger = UsageLedger(fileURL: overflowLedgerURL)
+            let loadedOverflow = overflowLedger.mergeAndPersist(liveByConversation: [:])
+            check(loadedOverflow.records.count == 6, "Overflow optional/timestamp fields must keep all 6 base entries intact")
+            check(loadedOverflow.records.allSatisfy { $0.thinkingTokens == nil && $0.ttftMs == nil && $0.streamingMs == nil }, "All invalid/overflow/above-24h optional fields must be dropped")
+            check(loadedOverflow.records.allSatisfy { $0.timestamp.timeIntervalSince1970.isFinite }, "Normalized timestamps must always stay finite")
+            // Merging back against live entries with sameIdentity + 1 new entry and flushing must neither trap nor fail JSON encoding.
+            var nextLive = loadedOverflow.records
+            nextLive.append(TranscriptRecord(timestamp: Date(timeIntervalSince1970: 1_796_179_830), model: "gemini-4-neon-high", inputTokens: 100, cacheReadTokens: 200, outputTokens: 50, conversationId: "conv-overflow"))
+            let mergedAgain = overflowLedger.mergeAndPersist(liveByConversation: ["conv-overflow": nextLive])
+            overflowLedger.flush()
+            check(mergedAgain.records.count == 7, "Re-merging normalized entries via sameIdentity must not trap")
+            let reEncodedRaw = try String(contentsOf: overflowLedgerURL, encoding: .utf8)
+            check(reEncodedRaw.contains("1796179830"), "Ledger with extreme t must still persist valid JSON after normalization")
+            // Aggregating same-hour records with maximum valid 24h streamingMs must never overflow.
+            let aggNow = Date(timeIntervalSince1970: 1_796_180_000)
+            let maxValidRecs = [
+                TranscriptRecord(timestamp: aggNow.addingTimeInterval(-120), model: "gemini-4-neon-high", inputTokens: 100, cacheReadTokens: 0, outputTokens: 1000, conversationId: "c-max", ttftMs: 86_400_000, streamingMs: 86_400_000),
+                TranscriptRecord(timestamp: aggNow.addingTimeInterval(-60), model: "gemini-4-neon-high", inputTokens: 100, cacheReadTokens: 0, outputTokens: 1000, conversationId: "c-max", ttftMs: 86_400_000, streamingMs: 86_400_000),
+                TranscriptRecord(timestamp: aggNow.addingTimeInterval(-30), model: "gemini-4-neon-high", inputTokens: 100, cacheReadTokens: 0, outputTokens: 1000, conversationId: "c-max", ttftMs: 86_400_000, streamingMs: 86_400_000),
+            ]
+            let aggReport = UsageAggregator().aggregate(records: maxValidRecs, conversationCount: 1, now: aggNow)
+            check(aggReport.outputSpeed.isExact == true && (aggReport.outputSpeed.recent1hTokPerSec ?? 0).isFinite, "Aggregator exact speed must remain finite at max duration")
+
+            // 2) Untrusted DB modelName (prompt text with newline, >64 chars, or arbitrary unpriced text) must NEVER replace bare Orchestrator or unknown.
+            let brainDir = tmp.appendingPathComponent("brain", isDirectory: true)
+            let convDir = tmp.appendingPathComponent("conversations", isDirectory: true)
+            let ledgerURL = tmp.appendingPathComponent("privacy-ledger.json")
+            try writeSyntheticTranscript(brainDir: brainDir, cid: "conv-untrusted", lines: [
+                #"{"created_at":"2026-12-02T02:50:00Z","model":"Orchestrator","input_tokens":1000,"cache_read_tokens":0,"output_tokens":200}"#,
+                #"{"created_at":"2026-12-02T02:52:00Z","model":"Orchestrator","input_tokens":1200,"cache_read_tokens":0,"output_tokens":200}"#,
+            ])
+            try writeSyntheticConvDB(at: convDir.appendingPathComponent("conv-untrusted.db"), genRows: [
+                syntheticGenBlob(modelEnum: nil, modelName19: nil, modelName21: "SECRET_PROMPT_TEXT\nLINE2", input: 1000, cache: 0, output: 200, thinking: 50),
+                syntheticGenBlob(modelEnum: 1525, modelName19: nil, modelName21: "user prompt with /path/secret", input: 1200, cache: 0, output: 200, thinking: 50),
+            ])
+            try writeSyntheticTranscript(brainDir: brainDir, cid: "conv-untrusted-unknown", lines: [
+                #"{"created_at":"2026-12-02T02:51:00Z","model":"unknown","input_tokens":1100,"cache_read_tokens":0,"output_tokens":200}"#,
+            ])
+            try writeSyntheticConvDB(at: convDir.appendingPathComponent("conv-untrusted-unknown.db"), genRows: [
+                syntheticGenBlob(modelEnum: nil, modelName19: nil, modelName21: String(repeating: "a", count: 80), input: 1100, cache: 0, output: 200, thinking: 50),
+            ])
+            let privacyIdx = TranscriptIndex(brainDirectory: brainDir, ledgerURL: ledgerURL, conversationsDirectory: convDir)
+            let pScan = privacyIdx.refresh()
+            privacyIdx.flushLedger()
+            let pRecs = pScan.records.filter { $0.conversationId == "conv-untrusted" }.sorted { $0.timestamp < $1.timestamp }
+            let uRec = pScan.records.first(where: { $0.conversationId == "conv-untrusted-unknown" })
+            check(pRecs.count == 2, "Expected 2 records in conv-untrusted")
+            check(pRecs[0].model == "Orchestrator", "Newline/secret prompt text must not replace bare Orchestrator (got \(pRecs[0].model))")
+            check(uRec?.model == "unknown", "Overlong >64 char text must not replace unknown (got \(uRec?.model ?? "nil"))")
+            check(pRecs[1].model == "Gemini 4 Hydrogen (High)", "Untrusted modelName should be ignored and fall through to known modelEnum 1525 (got \(pRecs[1].model))")
+            let persistedRaw = try String(contentsOf: ledgerURL, encoding: .utf8)
+            check(!persistedRaw.contains("SECRET_PROMPT_TEXT") && !persistedRaw.contains("/path/secret"), "Ledger must never persist untrusted prompt/path strings")
+
+            // 3) Symlink DB refusal & corrupt DB backoff (persistent failure stops retrying after 3 attempts until signature changes).
+            try writeSyntheticTranscript(brainDir: brainDir, cid: "conv-sym", lines: [
+                #"{"created_at":"2026-12-02T02:50:00Z","model":"gemini-4-neon-high","input_tokens":500,"cache_read_tokens":0,"output_tokens":100}"#,
+            ])
+            let targetDB = tmp.appendingPathComponent("real-target.db")
+            try writeSyntheticConvDB(at: targetDB, genRows: [syntheticGenBlob(input: 500, cache: 0, output: 100, thinking: 40)])
+            try fm.createSymbolicLink(at: convDir.appendingPathComponent("conv-sym.db"), withDestinationURL: targetDB)
+
+            try writeSyntheticTranscript(brainDir: brainDir, cid: "conv-broken-db", lines: [
+                #"{"created_at":"2026-12-02T02:50:00Z","model":"gemini-4-neon-high","input_tokens":600,"cache_read_tokens":0,"output_tokens":100}"#,
+            ])
+            let brokenDB = convDir.appendingPathComponent("conv-broken-db.db")
+            try Data("NOT_A_VALID_SQLITE_HEADER".utf8).write(to: brokenDB)
+
+            let guardIdx = TranscriptIndex(brainDirectory: brainDir, ledgerURL: tmp.appendingPathComponent("guard-ledger.json"), conversationsDirectory: convDir)
+            let g1 = guardIdx.refresh()
+            check(g1.records.first(where: { $0.conversationId == "conv-sym" })?.thinkingTokens == nil, "Symlink DB must be refused")
+            check(g1.records.first(where: { $0.conversationId == "conv-broken-db" })?.thinkingTokens == nil, "Corrupt SQLite file must degrade safely")
+            // Trigger 3 consecutive failures so backoff parks on the broken signature, then replace with valid DB (new signature) -> must recover!
+            _ = guardIdx.refresh()
+            _ = guardIdx.refresh()
+            _ = guardIdx.refresh()
+            try fm.removeItem(at: brokenDB)
+            try writeSyntheticConvDB(at: brokenDB, genRows: [syntheticGenBlob(input: 600, cache: 0, output: 100, thinking: 45)])
+            let gRecovered = guardIdx.refresh()
+            check(gRecovered.records.first(where: { $0.conversationId == "conv-broken-db" })?.thinkingTokens == 45, "Replacing broken DB with a new signature must reset backoff and enrich")
         }
 
         print("Summary: \(runner.passed) assertions passed, \(runner.failed) failed.")

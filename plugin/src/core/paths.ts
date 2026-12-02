@@ -6,6 +6,7 @@ export interface ResolvedPaths {
   homeDir: string;
   dataDir: string;
   brainDir: string;
+  conversationsDir: string | null;
   snapshotPath: string;
   desktopDbCandidates: string[];
   cliDbPath: string;
@@ -54,9 +55,18 @@ export function resolvePaths(options: PathResolverOptions = {}): ResolvedPaths {
     env.AUM_DATA_DIR?.trim() ||
     join(homeDir, '.gemini', 'antigravity', 'plugin-data', 'antigravity-usage-monitor');
 
-  const brainDir =
-    env.AUM_BRAIN_DIR?.trim() ||
-    join(homeDir, '.gemini', 'antigravity', 'brain');
+  const norm = platform === 'win32' ? path.win32.normalize : path.posix.normalize;
+  const defaultBrainDir = join(homeDir, '.gemini', 'antigravity', 'brain');
+  const brainDir = env.AUM_BRAIN_DIR?.trim() || defaultBrainDir;
+
+  // Align with Swift TranscriptIndex: only fall back to the host's default conversations directory
+  // when brainDir is the default directory; custom AUM_BRAIN_DIR stays isolated unless
+  // AUM_CONVERSATIONS_DIR is explicitly provided.
+  const conversationsDir: string | null =
+    env.AUM_CONVERSATIONS_DIR?.trim() ||
+    (norm(brainDir) === norm(defaultBrainDir)
+      ? join(homeDir, '.gemini', 'antigravity', 'conversations')
+      : null);
 
   const snapshotPath =
     env.AUM_SNAPSHOT_PATH?.trim() ||
@@ -136,6 +146,7 @@ export function resolvePaths(options: PathResolverOptions = {}): ResolvedPaths {
     homeDir,
     dataDir,
     brainDir,
+    conversationsDir,
     snapshotPath,
     desktopDbCandidates,
     cliDbPath,

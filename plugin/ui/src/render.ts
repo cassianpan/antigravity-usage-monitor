@@ -1623,6 +1623,19 @@ export function renderWideFocusSession(
             <span class="token-dot output"></span>
             <span>${escapeHtml(zh ? '输出' : 'Output')}</span>
             <strong class="mono">${escapeHtml(formatCompactTokens(output))}</strong>
+            ${
+              typeof sel.thinkingTokens === 'number' && sel.thinkingTokens > 0
+                ? `<span class="cost-dim mono">${escapeHtml(
+                    zh
+                      ? `含思考 ${formatCompactTokens(sel.thinkingTokens)} (${Math.round(
+                          clamp01(sel.thinkingShare ?? (output > 0 ? sel.thinkingTokens / output : 0)) * 100,
+                        )}%)`
+                      : `think ${formatCompactTokens(sel.thinkingTokens)} (${Math.round(
+                          clamp01(sel.thinkingShare ?? (output > 0 ? sel.thinkingTokens / output : 0)) * 100,
+                        )}%)`,
+                  )}</span>`
+                : ''
+            }
             ${formatCostDim(sel.outputCostUSD)}
           </span>
           <span class="inline-tok">
@@ -2451,6 +2464,16 @@ export function resolveHoverTip(
           dot: 'cache',
         },
       );
+      if (typeof m.thinkingTokens === 'number' && m.thinkingTokens > 0) {
+        const outTok = m.outputTokens ?? 0;
+        const sharePct = Math.round(
+          clamp01(m.thinkingShare ?? (outTok > 0 ? m.thinkingTokens / outTok : 0)) * 100,
+        );
+        rows.push({
+          label: zh ? '思考 Token' : 'Thinking',
+          value: `${formatCompactTokens(m.thinkingTokens)} (${sharePct}%)`,
+        });
+      }
     } else {
       rows.push({
         label: 'Tokens',

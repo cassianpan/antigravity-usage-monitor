@@ -78,6 +78,8 @@ export interface PeriodSummary {
   uncachedInputTokens: number;
   cacheReadTokens: number;
   outputTokens: number;
+  thinkingTokens?: number;
+  thinkingShare?: number;
   totalTokens: number;
   cacheHitRate: number;
   requestCount: number;
@@ -96,6 +98,8 @@ export interface ModelBreakdownItem {
   uncachedInputTokens?: number;
   cacheReadTokens?: number;
   outputTokens?: number;
+  thinkingTokens?: number;
+  thinkingShare?: number;
   cacheSavingsUSD?: number;
   cacheHitRate: number;
   requestCount: number;
@@ -123,6 +127,8 @@ export interface SessionUsageItem {
   uncachedInputTokens: number;
   cacheReadTokens: number;
   outputTokens: number;
+  thinkingTokens?: number;
+  thinkingShare?: number;
   totalTokens: number;
   cacheHitRate: number;
   turnCount: number;
@@ -204,4 +210,7 @@ export interface TranscriptRecord {
   cacheReadTokens: number;
   outputTokens: number;
   conversationId: string;
+  thinkingTokens?: number;
+  ttftMs?: number;
+  streamingMs?: number;
 }

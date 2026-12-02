@@ -6,6 +6,11 @@ import type {
   ViewMode,
 } from '../shared/types.ts';
 import { aggregateUsage } from './aggregator.ts';
+import {
+  ConversationTelemetryReader,
+  loadNodeSqliteAsync,
+  loadNodeSqliteSync,
+} from './conversationTelemetry.ts';
 import { compactTokens, formatMoney, formatPercentage } from './formatting.ts';
 import { readRegularFileLimited } from './fsSafe.ts';
 import { UsageLedger } from './ledger.ts';
@@ -65,6 +70,7 @@ export class UsageMonitorEngine {
   private readonly quotaEvaluator: QuotaEvaluator;
   private readonly safetyAuditMonitor: SafetyAuditMonitor;
   private readonly preferencesStore: PreferencesStore;
+  private telemetryReaderInitialized = false;
 
   constructor(options?: PathResolverOptions) {
     this.paths = resolvePaths(options);
@@ -72,7 +78,15 @@ export class UsageMonitorEngine {
       this.paths.pluginLedgerPath,
       this.paths.legacyMacLedgerPath,
     );
-    this.transcriptIndex = new TranscriptIndex(this.paths.brainDir, this.ledger);
+    const syncSqlite = this.paths.conversationsDir ? loadNodeSqliteSync() : null;
+    const initialReader =
+      this.paths.conversationsDir && syncSqlite
+        ? new ConversationTelemetryReader(this.paths.conversationsDir, syncSqlite)
+        : null;
+    if (!this.paths.conversationsDir || syncSqlite) {
+      this.telemetryReaderInitialized = true;
+    }
+    this.transcriptIndex = new TranscriptIndex(this.paths.brainDir, this.ledger, initialReader);
     this.quotaEvaluator = new QuotaEvaluator({ platform: this.paths.platform });
     this.safetyAuditMonitor = new SafetyAuditMonitor({
       desktopLogCandidates: this.paths.desktopLogCandidates,
@@ -103,6 +117,18 @@ export class UsageMonitorEngine {
     const selectedPeriod: PeriodKey = options.selectedPeriod ?? defaultPeriod;
     const auditWindow: AuditWindowKey =
       options.auditWindow ?? macDefaults?.safetyAuditTab ?? 'today';
+
+    if (!this.telemetryReaderInitialized) {
+      this.telemetryReaderInitialized = true;
+      if (this.paths.conversationsDir) {
+        const sqliteCtor = await loadNodeSqliteAsync();
+        if (sqliteCtor) {
+          this.transcriptIndex.setTelemetryReader(
+            new ConversationTelemetryReader(this.paths.conversationsDir, sqliteCtor),
+          );
+        }
+      }
+    }
 
     const quotaCtx = this.quotaEvaluator.loadAndEvaluate(this.paths.snapshotPath, now);
     const scanResult = this.transcriptIndex.refresh({

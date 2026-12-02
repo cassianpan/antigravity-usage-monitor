@@ -105,6 +105,7 @@ function summarizeRecords(
   let uncached = 0;
   let cacheRead = 0;
   let output = 0;
+  let thinking = 0;
   let cost = 0;
   let savings = 0;
   let geminiCost = 0;
@@ -115,6 +116,9 @@ function summarizeRecords(
     uncached += rec.inputTokens;
     cacheRead += rec.cacheReadTokens;
     output += rec.outputTokens;
+    if (typeof rec.thinkingTokens === 'number' && rec.thinkingTokens > 0) {
+      thinking += rec.thinkingTokens;
+    }
     const isGemini = isGeminiQuotaFamily(rec.model);
     if (isGemini) {
       geminiUncached += rec.inputTokens;
@@ -170,6 +174,10 @@ function summarizeRecords(
     geminiCostUSD: geminiCost,
     geminiUncachedInputTokens: geminiUncached,
   };
+  if (thinking > 0) {
+    summary.thinkingTokens = thinking;
+    summary.thinkingShare = output > 0 ? Math.min(1, thinking / output) : 0;
+  }
   if (projectedCostUSD !== null && proj) {
     summary.projectedTokens = projectedTokens;
     summary.projectionIsRunRate = proj.isRunRate;
@@ -182,6 +190,7 @@ function summarizeByModel(records: TranscriptRecord[]): ModelBreakdownItem[] {
     uncached: number;
     cacheRead: number;
     output: number;
+    thinking: number;
     count: number;
     costUSD: number;
     savingsUSD: number;
@@ -196,6 +205,7 @@ function summarizeByModel(records: TranscriptRecord[]): ModelBreakdownItem[] {
         uncached: 0,
         cacheRead: 0,
         output: 0,
+        thinking: 0,
         count: 0,
         costUSD: 0,
         savingsUSD: 0,
@@ -206,6 +216,9 @@ function summarizeByModel(records: TranscriptRecord[]): ModelBreakdownItem[] {
     acc.uncached += rec.inputTokens;
     acc.cacheRead += rec.cacheReadTokens;
     acc.output += rec.outputTokens;
+    if (typeof rec.thinkingTokens === 'number' && rec.thinkingTokens > 0) {
+      acc.thinking += rec.thinkingTokens;
+    }
     acc.count += 1;
 
     const price = priceFor(rec.model, rec.timestampMs);
@@ -219,7 +232,7 @@ function summarizeByModel(records: TranscriptRecord[]): ModelBreakdownItem[] {
   const rows = Array.from(grouped.entries()).map(([modelId, acc]) => {
     const totalInput = acc.uncached + acc.cacheRead;
     const totalTokens = totalInput + acc.output;
-    return {
+    const item: Omit<ModelBreakdownItem, 'share'> = {
       modelId,
       displayName: displayName(modelId),
       costUSD: acc.anyPriced ? acc.costUSD : 0,
@@ -232,6 +245,11 @@ function summarizeByModel(records: TranscriptRecord[]): ModelBreakdownItem[] {
       requestCount: acc.count,
       isUnpriced: !acc.anyPriced,
     };
+    if (acc.thinking > 0) {
+      item.thinkingTokens = acc.thinking;
+      item.thinkingShare = acc.output > 0 ? Math.min(1, acc.thinking / acc.output) : 0;
+    }
+    return item;
   });
 
   rows.sort((a, b) => {
@@ -306,6 +324,7 @@ function buildSessions(
     uncached: number;
     cacheRead: number;
     output: number;
+    thinking: number;
     costUSD: number;
     uncachedInputCostUSD: number;
     outputCostUSD: number;
@@ -325,6 +344,7 @@ function buildSessions(
         uncached: 0,
         cacheRead: 0,
         output: 0,
+        thinking: 0,
         costUSD: 0,
         uncachedInputCostUSD: 0,
         outputCostUSD: 0,
@@ -340,6 +360,9 @@ function buildSessions(
     acc.uncached += rec.inputTokens;
     acc.cacheRead += rec.cacheReadTokens;
     acc.output += rec.outputTokens;
+    if (typeof rec.thinkingTokens === 'number' && rec.thinkingTokens > 0) {
+      acc.thinking += rec.thinkingTokens;
+    }
     acc.turnCount += 1;
     if (rec.timestampMs >= acc.lastUpdatedMs) {
       acc.lastUpdatedMs = rec.timestampMs;
@@ -386,7 +409,7 @@ function buildSessions(
     const totalInput = acc.uncached + acc.cacheRead;
     const totalTokens = totalInput + acc.output;
 
-    return {
+    const item: SessionUsageItem = {
       conversationId,
       shortId,
       title,
@@ -407,6 +430,11 @@ function buildSessions(
       isRunning: meta?.isRunning ?? false,
       subagentCount: meta?.subagentCount ?? 0,
     };
+    if (acc.thinking > 0) {
+      item.thinkingTokens = acc.thinking;
+      item.thinkingShare = acc.output > 0 ? Math.min(1, acc.thinking / acc.output) : 0;
+    }
+    return item;
   });
 
   allSessions.sort((a, b) => {

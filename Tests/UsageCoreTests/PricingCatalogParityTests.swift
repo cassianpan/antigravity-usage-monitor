@@ -18,6 +18,7 @@ final class PricingCatalogParityTests: XCTestCase {
         }
 
         let version: Int
+        let modelEnums: [String: String]
         let parityCases: [ParityCase]
     }
 
@@ -45,6 +46,18 @@ final class PricingCatalogParityTests: XCTestCase {
         let shared = try JSONDecoder().decode(SharedPricingCatalog.self, from: raw)
         XCTAssertEqual(shared.version, 1)
         XCTAssertGreaterThanOrEqual(shared.parityCases.count, 25, "Expected full parity matrix in shared/pricing-catalog.json")
+
+        var sharedEnums: [Int: String] = [:]
+        for (k, v) in shared.modelEnums {
+            if let intKey = Int(k) {
+                sharedEnums[intKey] = v
+            }
+        }
+        XCTAssertEqual(
+            ConversationTelemetryReader.knownModelEnums,
+            sharedEnums,
+            "Swift ConversationTelemetryReader.knownModelEnums must match shared/pricing-catalog.json modelEnums"
+        )
 
         let catalog = PricingCatalog.default
 

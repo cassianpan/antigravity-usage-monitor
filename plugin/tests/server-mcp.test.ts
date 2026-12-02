@@ -95,6 +95,7 @@ test('MCP server exposes required tools, _meta entrypoints/visibility, resource,
         dataDir,
         env: {
           AUM_BRAIN_DIR: brainDir,
+          AUM_CONVERSATIONS_DIR: path.join(root, 'no-conversations'),
           AUM_SNAPSHOT_PATH: path.join(root, 'no-snapshot.json'),
           AUM_DESKTOP_DB_PATH: path.join(root, 'no-desktop.db'),
           AUM_CLI_DB_PATH: path.join(root, 'no-cli.db'),

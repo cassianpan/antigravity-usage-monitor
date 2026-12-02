@@ -9,9 +9,18 @@ public struct TranscriptRecord: Sendable, Equatable, Codable {
     public let inputTokens: Int
     /// Cached input tokens (`cache_read_tokens` in transcript.jsonl).
     public let cacheReadTokens: Int
-    /// Output tokens (`output_tokens` in transcript.jsonl).
+    /// Output tokens (`output_tokens` in transcript.jsonl, inclusive of thinking tokens).
     public let outputTokens: Int
     public let conversationId: String
+    /// Optional thinking tokens enriched from `conversations/<id>.db` (`gen_metadata`), strictly `<= outputTokens`.
+    public let thinkingTokens: Int?
+    /// Optional time-to-first-token in milliseconds from `gen_metadata`.
+    public let ttftMs: Int?
+    /// Optional actual streaming generation duration in milliseconds from `gen_metadata`.
+    public let streamingMs: Int?
+
+    /// Upper bound for per-turn TTFT / streaming duration telemetry (24 hours in ms).
+    public static let maxTelemetryDurationMs = 86_400_000
 
     public init(
         timestamp: Date,
@@ -19,7 +28,10 @@ public struct TranscriptRecord: Sendable, Equatable, Codable {
         inputTokens: Int,
         cacheReadTokens: Int,
         outputTokens: Int,
-        conversationId: String
+        conversationId: String,
+        thinkingTokens: Int? = nil,
+        ttftMs: Int? = nil,
+        streamingMs: Int? = nil
     ) {
         self.timestamp = timestamp
         self.model = model
@@ -27,6 +39,21 @@ public struct TranscriptRecord: Sendable, Equatable, Codable {
         self.cacheReadTokens = max(0, cacheReadTokens)
         self.outputTokens = max(0, outputTokens)
         self.conversationId = conversationId
+        if let t = thinkingTokens, t > 0, t <= self.outputTokens {
+            self.thinkingTokens = t
+        } else {
+            self.thinkingTokens = nil
+        }
+        if let f = ttftMs, f >= 0, f <= Self.maxTelemetryDurationMs {
+            self.ttftMs = f
+        } else {
+            self.ttftMs = nil
+        }
+        if let s = streamingMs, s > 0, s <= Self.maxTelemetryDurationMs {
+            self.streamingMs = s
+        } else {
+            self.streamingMs = nil
+        }
     }
 
     public var totalInputTokens: Int {
@@ -44,6 +71,7 @@ public struct UsageWindowSummary: Sendable, Equatable {
     public let uncachedInputTokens: Int
     public let cacheReadTokens: Int
     public let outputTokens: Int
+    public let thinkingTokens: Int
     public let requestCount: Int
     public let estimatedCostUSD: Double
     public let cacheSavingsUSD: Double
@@ -57,6 +85,7 @@ public struct UsageWindowSummary: Sendable, Equatable {
         uncachedInputTokens: Int = 0,
         cacheReadTokens: Int = 0,
         outputTokens: Int = 0,
+        thinkingTokens: Int = 0,
         requestCount: Int = 0,
         estimatedCostUSD: Double = 0,
         cacheSavingsUSD: Double = 0,
@@ -67,6 +96,7 @@ public struct UsageWindowSummary: Sendable, Equatable {
         self.uncachedInputTokens = uncachedInputTokens
         self.cacheReadTokens = cacheReadTokens
         self.outputTokens = outputTokens
+        self.thinkingTokens = max(0, thinkingTokens)
         self.requestCount = requestCount
         self.estimatedCostUSD = estimatedCostUSD
         self.cacheSavingsUSD = cacheSavingsUSD
@@ -90,6 +120,12 @@ public struct UsageWindowSummary: Sendable, Equatable {
         return Double(cacheReadTokens) / Double(denom)
     }
 
+    /// Share of output tokens spent on thinking in [0, 1].
+    public var thinkingShare: Double {
+        guard outputTokens > 0, thinkingTokens > 0 else { return 0 }
+        return min(1.0, Double(thinkingTokens) / Double(outputTokens))
+    }
+
     public var hasUnpricedModels: Bool {
         !unpricedModels.isEmpty
     }
@@ -102,6 +138,7 @@ public struct ModelUsageSummary: Sendable, Equatable, Identifiable {
     public let uncachedInputTokens: Int
     public let cacheReadTokens: Int
     public let outputTokens: Int
+    public let thinkingTokens: Int
     public let requestCount: Int
     public let estimatedCostUSD: Double?
     public let cacheSavingsUSD: Double?
@@ -112,6 +149,7 @@ public struct ModelUsageSummary: Sendable, Equatable, Identifiable {
         uncachedInputTokens: Int,
         cacheReadTokens: Int,
         outputTokens: Int,
+        thinkingTokens: Int = 0,
         requestCount: Int,
         estimatedCostUSD: Double?,
         cacheSavingsUSD: Double?
@@ -121,6 +159,7 @@ public struct ModelUsageSummary: Sendable, Equatable, Identifiable {
         self.uncachedInputTokens = uncachedInputTokens
         self.cacheReadTokens = cacheReadTokens
         self.outputTokens = outputTokens
+        self.thinkingTokens = max(0, thinkingTokens)
         self.requestCount = requestCount
         self.estimatedCostUSD = estimatedCostUSD
         self.cacheSavingsUSD = cacheSavingsUSD
@@ -138,6 +177,12 @@ public struct ModelUsageSummary: Sendable, Equatable, Identifiable {
         let denom = totalInputTokens
         guard denom > 0 else { return 0 }
         return Double(cacheReadTokens) / Double(denom)
+    }
+
+    /// Share of output tokens spent on thinking in [0, 1].
+    public var thinkingShare: Double {
+        guard outputTokens > 0, thinkingTokens > 0 else { return 0 }
+        return min(1.0, Double(thinkingTokens) / Double(outputTokens))
     }
 
     public var isPriced: Bool {
@@ -197,13 +242,25 @@ public struct OutputSpeedSample: Sendable, Equatable, Identifiable {
     public let tokensPerSec: Double
     public let outputTokens: Int
     public let modelDisplayName: String
+    public let ttftMs: Int?
+    public let isExact: Bool
 
-    public init(id: Int, timestamp: Date, tokensPerSec: Double, outputTokens: Int, modelDisplayName: String) {
+    public init(
+        id: Int,
+        timestamp: Date,
+        tokensPerSec: Double,
+        outputTokens: Int,
+        modelDisplayName: String,
+        ttftMs: Int? = nil,
+        isExact: Bool = false
+    ) {
         self.id = id
         self.timestamp = timestamp
         self.tokensPerSec = tokensPerSec
         self.outputTokens = outputTokens
         self.modelDisplayName = modelDisplayName
+        self.ttftMs = ttftMs
+        self.isExact = isExact
     }
 }
 
@@ -216,6 +273,12 @@ public struct OutputSpeedSnapshot: Sendable, Equatable {
     public let samples: [OutputSpeedSample]
     public let isRecentlyActive: Bool
     public let lastResponseAgeSeconds: TimeInterval?
+    /// True when computed from exact streaming durations (`streamingMs`) meeting the sample threshold.
+    public let isExact: Bool
+    /// Mean time-to-first-token (ms) across exact 1-hour streaming samples, if available.
+    public let averageTtftMs: Double?
+    /// Number of exact streaming samples in the 1-hour window.
+    public let exactSampleCount: Int
 
     public init(
         recent5mTokPerSec: Double? = nil,
@@ -225,7 +288,10 @@ public struct OutputSpeedSnapshot: Sendable, Equatable {
         sparkline: [Double] = [],
         samples: [OutputSpeedSample] = [],
         isRecentlyActive: Bool = false,
-        lastResponseAgeSeconds: TimeInterval? = nil
+        lastResponseAgeSeconds: TimeInterval? = nil,
+        isExact: Bool = false,
+        averageTtftMs: Double? = nil,
+        exactSampleCount: Int = 0
     ) {
         self.recent5mTokPerSec = recent5mTokPerSec
         self.recent1hTokPerSec = recent1hTokPerSec
@@ -235,6 +301,9 @@ public struct OutputSpeedSnapshot: Sendable, Equatable {
         self.samples = samples
         self.isRecentlyActive = isRecentlyActive
         self.lastResponseAgeSeconds = lastResponseAgeSeconds
+        self.isExact = isExact
+        self.averageTtftMs = averageTtftMs
+        self.exactSampleCount = exactSampleCount
     }
 
     public var displayTokPerSec: Double? {

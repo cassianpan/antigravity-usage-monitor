@@ -14,3 +14,5 @@
 | MCP App 插件（Antigravity Plugin） | 位于仓库 `plugin/` 的跨平台 Antigravity 插件包（含 `plugin.json`、`mcp_config.json`、`skills/` 与单文件 MCP Server/HTML UI），通过 `global`、`aux_pane` 和对话内联卡片在 Antigravity 内部呈现用量监控 | 纯本地只读，状态写入 `${PLUGIN_DATA}` |
 | 共享价目表（Pricing Catalog JSON） | 仓库根目录 `shared/pricing-catalog.json`，定义各模型公开 API 单价、日期生效规则与长上下文阶梯阈值 | 由插件构建内联，并与 Swift `PricingCatalog.swift` 在 CI 中做一致性校验 |
 | 单会话估算开销（Session Estimated Spend） | 基于单个 `conversation-id` 的 `transcript.jsonl` 汇总得到的输入/缓存/输出 Token、缓存命中率与按公开价目表折算的等效 API 费用 | 仅包含数字指标与会话标题，不读取对话正文 |
+| 首字延迟（TTFT / Time To First Token） | 从发起模型请求到收到首个流式输出分片的耗时，只读提取自本地 `conversations/<id>.db` 的 `gen_metadata` | 仅在精确流式样本达到阈值时展示，无 DB 时静默隐藏 |
+| 思考 Token（Thinking Token） | 模型输出中用于内部推理链路的 Token 数量（`thinkingTokens ≤ outputTokens`，已包含在总输出 Token 与输出计费口径内），只读提取自本地 `conversations/<id>.db` 的 `gen_metadata` | 持久化账本（`UsageLedger` v1）以可选字段 `k` 只升不降保留 |
