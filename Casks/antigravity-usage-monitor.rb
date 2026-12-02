@@ -1,6 +1,6 @@
 cask "antigravity-usage-monitor" do
-  version "0.2.1"
-  sha256 "659024cc975467bf631b789e17f08b26120a608a7164b0c0e96fa296ea4015ed"
+  version "0.3.0"
+  sha256 "6501d20a39585385823887a4ebe3fe3192256f79bc0de0043814aca2daeda805"
 
   url "https://github.com/cassianpan/antigravity-usage-monitor/releases/download/v#{version}/AntigravityUsageMonitor-#{version}-macOS-arm64.zip"
   name "Antigravity Usage Monitor"
