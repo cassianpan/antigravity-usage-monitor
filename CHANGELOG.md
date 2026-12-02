@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-02
+
+### Added & Improved
+
+- **Desktop + `agy CLI` dual-source transcript scanning & session source tags (#14)**
+  - Both the macOS app (`TranscriptIndex`) and the Antigravity plugin (`paths.ts` / `transcript.ts` / `engine.ts`) now scan `~/.gemini/antigravity/{brain,conversations}` alongside `~/.gemini/antigravity-cli/{brain,conversations}`, pairing each session with its same-source SQLite DB for exact streaming telemetry, thinking tokens, and model resolution while keeping custom `AUM_BRAIN_DIR` overrides isolated.
+  - Existing `usage-monitor-ledger-v1.json` remains backward compatible and automatically backfills historical CLI sessions on first refresh.
+  - The plugin dashboard surfaces compact `CLI` / `Desktop` source tags on the focused session, sessions table, narrow current session, and session switcher, and supports filtering sessions by source (`cli` / `desktop`).
+- **Plugin output speed telemetry section & narrow dual-column layout fix**
+  - Adds the per-session Output Speed section (recent tok/s, average TTFT, interactive sparkline/dot plot) to the Antigravity plugin sidebar and wide rail.
+  - Fixes narrow two-column dashboard layout clipping in the Sessions section so the header stays single-line and numeric columns (`Tokens`, `Cache`, `Est. Cost`, `Updated`) never overlap.
+
 ## [0.3.1] - 2026-12-02
 
 ### Fixed & Improved

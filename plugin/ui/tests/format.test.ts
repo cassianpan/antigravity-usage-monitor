@@ -69,7 +69,7 @@ function makePeriod(
 function makePayload(overrides: Partial<DashboardPayload> = {}): DashboardPayload {
   const base: DashboardPayload = {
     schemaVersion: 1,
-    pluginVersion: '0.3.1',
+    pluginVersion: '0.3.2',
     platform: 'darwin',
     generatedAt: '2026-12-01T10:00:00.000Z',
     viewMode: 'dashboard',
@@ -556,7 +556,7 @@ test('renders all three responsive states cleanly (inline, narrow side pane, wid
   // Footer drops "纯本地只读" and shows version
   assert.doesNotMatch(narrowHtml, /纯本地只读/);
   assert.doesNotMatch(narrowHtml, /Local read-only/i);
-  assert.match(narrowHtml, /v0\.3\.1/);
+  assert.match(narrowHtml, /v0\.3\.2/);
   assert.doesNotMatch(narrowHtml, /Fix SQLite read-only path/);
 
   // Opening narrow inline session switcher reveals picker search & second session
@@ -1384,4 +1384,38 @@ test('renderDashboard renders CLI and Desktop session source tags and supports f
   const desktopFiltered = filterSessions(payload, '桌面');
   assert.equal(desktopFiltered.length, 1);
   assert.equal(desktopFiltered[0]?.conversationId, 'desk-conv-33334444');
+});
+
+test('wide sessions table emits semantic column classes and inline responsive model label safely', () => {
+  const base = makePayload();
+  const xssSession = {
+    ...base.sessions[0]!,
+    primaryModel: '<b>raw</b>',
+    displayModel: '<script>inlineModelXss()</script>',
+  };
+  const payload = makePayload({
+    activeSession: xssSession,
+    sessions: [xssSession, base.sessions[1]!],
+  });
+
+  const narrowWideHtml = renderDashboard(payload, {
+    ...createInitialUIState(775),
+    isLoading: false,
+  });
+  assert.match(narrowWideHtml, /data-view="dashboard-wide"/);
+  assert.doesNotMatch(narrowWideHtml, /<colgroup>/);
+  assert.match(narrowWideHtml, /<th class="col-sess">/);
+  assert.match(narrowWideHtml, /<th class="col-model">/);
+  assert.match(narrowWideHtml, /<th class="num col-tokens">/);
+  assert.match(narrowWideHtml, /<th class="num col-cache">/);
+  assert.match(narrowWideHtml, /<th class="num col-cost">/);
+  assert.match(narrowWideHtml, /<th class="num col-updated">/);
+  assert.match(narrowWideHtml, /<td class="col-sess">/);
+  assert.match(narrowWideHtml, /<td class="col-model">/);
+  assert.match(narrowWideHtml, /<span class="cell-sess-suffix truncate">/);
+  assert.match(
+    narrowWideHtml,
+    /<span class="cell-sess-model truncate" title="&lt;b&gt;raw&lt;\/b&gt;">&lt;script&gt;inlineModelXss\(\)&lt;\/script&gt;<\/span>/,
+  );
+  assert.doesNotMatch(narrowWideHtml, /<script>/i);
 });

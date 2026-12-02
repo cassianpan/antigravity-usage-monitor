@@ -2205,9 +2205,9 @@ button {
 .session-table thead th.col-sess { width: auto; }
 .session-table thead th.col-model { width: 20%; }
 .session-table thead th.col-tokens { width: 68px; }
-.session-table thead th.col-cache { width: 56px; }
+.session-table thead th.col-cache { width: 58px; }
 .session-table thead th.col-cost { width: 80px; }
-.session-table thead th.col-updated { width: 72px; }
+.session-table thead th.col-updated { width: 74px; }
 
 .session-table thead th:first-child { padding-left: 10px; }
 .session-table thead th:last-child { padding-right: 6px; }
@@ -2351,7 +2351,7 @@ button {
     padding: 0 16px 12px;
   }
   .session-table {
-    min-width: 368px;
+    min-width: 372px;
   }
   .session-table thead th {
     padding: 6px 5px 7px;
@@ -2375,9 +2375,9 @@ button {
     display: block;
   }
   .session-table thead th.col-tokens { width: 62px; }
-  .session-table thead th.col-cache { width: 54px; }
-  .session-table thead th.col-cost { width: 70px; }
-  .session-table thead th.col-updated { width: 66px; }
+  .session-table thead th.col-cache { width: 56px; }
+  .session-table thead th.col-cost { width: 72px; }
+  .session-table thead th.col-updated { width: 70px; }
 }
 
 .cell-model {
