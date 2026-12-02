@@ -1,5 +1,6 @@
 ---
 high_risk_paths:
+  - "Package.swift"
   - "shared/pricing-catalog.json"
   - "Sources/UsageCore/PricingCatalog.swift"
   - "Sources/UsageCore/TranscriptParser.swift"
@@ -12,6 +13,10 @@ high_risk_paths:
   - "Sources/UsageCore/AntigravityPluginInstaller.swift"
   - "Sources/UsageCore/RunningAgentDetector.swift"
   - "Sources/AntigravityUsageMonitor/NotificationManager.swift"
+  - "plugin/package.json"
+  - "plugin/ui/package.json"
+  - "plugin/src/core/paths.ts"
+  - "plugin/src/core/engine.ts"
   - "plugin/src/core/pricing.ts"
   - "plugin/src/core/transcript.ts"
   - "plugin/src/core/conversationTelemetry.ts"

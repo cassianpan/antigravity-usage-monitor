@@ -48,7 +48,7 @@
 - 来源：用户确认
 
 ### D7：会话 DB 遥测增强（Issue #9）
-- 决定：双端以 `transcript.jsonl` + `UsageLedger`（`version: 1`，可选字段 `k/f/s` 只升不降）为基准，只读接入 `conversations/<id>.db`（`gen_metadata` 表）补齐三项能力：macOS 原生 App 升级真实流式 `tok/s` 与 `TTFT`（近 1h 精确样本 `≥ 3` 条或占比 `≥ 50%` 时启用，分子含 thinking token）、Thinking Token 占比、Orchestrator 子模型拆价（仅针对 Orchestrator 家族或 `unknown` 记录，裸名与未知 enum 遵守 D5 保持未定价）；插件端同步补齐 Thinking 占比与 Orchestrator 拆价。
+- 决定：双端以 `transcript.jsonl` + `UsageLedger`（`version: 1`，可选字段 `k/f/s` 只升不降）为基准，只读接入 `conversations/<id>.db`（`gen_metadata` 表）补齐三项能力：macOS 原生 App 升级真实流式 `tok/s` 与 `TTFT`（近 1h 精确样本 `≥ 3` 条或占比 `≥ 50%` 时启用，分子含 thinking token）、Thinking Token 占比、Orchestrator 子模型拆价（仅针对 Orchestrator 家族或 `unknown` 记录，裸名与未知 enum 遵守 D5 保持未定价）；插件端同步补齐 Thinking 占比（展示于模型悬浮提示与焦点会话，`PeriodSummary` payload 提供该字段，周期汇总三列保持精简）与 Orchestrator 拆价。
 - 理由：在不破坏历史账本稳定性与隐私边界的前提下，显著提升输出速度精度、推理档位成本透明度与 Orchestrator 会话计价准确性。
 - 来源：用户确认（Issue #9）
 

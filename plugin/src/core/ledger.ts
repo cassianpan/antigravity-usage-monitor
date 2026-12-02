@@ -235,6 +235,38 @@ function mergeConversationEntries(
 }
 
 /**
+ * Read-only merge from macOS legacy ledger: preserves plugin history whenever
+ * legacy diverges (non-prefix) and is not strictly longer, while still merging
+ * monotonically when legacy is an identity prefix or strictly longer.
+ */
+function mergeLegacyConversationEntries(
+  existing: CompactEntry[] | undefined,
+  legacyEntries: CompactEntry[],
+): CompactEntry[] {
+  if (!existing || existing.length === 0) {
+    return legacyEntries;
+  }
+  if (legacyEntries.length <= existing.length) {
+    let isIdentityPrefix = true;
+    for (let idx = 0; idx < legacyEntries.length; idx += 1) {
+      if (!sameIdentity(existing[idx], legacyEntries[idx])) {
+        isIdentityPrefix = false;
+        break;
+      }
+    }
+    if (!isIdentityPrefix) {
+      return existing;
+    }
+    const merged = existing.slice();
+    for (let idx = 0; idx < legacyEntries.length; idx += 1) {
+      merged[idx] = mergeMonotonicEntry(existing[idx], legacyEntries[idx]);
+    }
+    return merged;
+  }
+  return mergeConversationEntries(existing, legacyEntries);
+}
+
+/**
  * Privacy-safe numeric-only local usage ledger stored inside `${PLUGIN_DATA}`.
  * Optionally performs a strictly read-only merge from the macOS menu-bar App's
  * legacy ledger without ever writing to the legacy directory.
@@ -377,7 +409,7 @@ export class UsageLedger {
     for (const [convId, legacyEntries] of Object.entries(legacy.data.conversations)) {
       if (legacyEntries.length === 0) continue;
       const existing = this.conversations[convId];
-      const merged = mergeConversationEntries(existing, legacyEntries);
+      const merged = mergeLegacyConversationEntries(existing, legacyEntries);
 
       if (!entriesContentEqual(existing, merged)) {
         this.conversations[convId] = merged;

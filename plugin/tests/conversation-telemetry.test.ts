@@ -489,6 +489,44 @@ test('T3 Hardening: untrusted DB modelName rejected (never persisted), and persi
       env: { AUM_BRAIN_DIR: '/tmp/custom-brain', AUM_CONVERSATIONS_DIR: '/tmp/custom-convs' },
     });
     assert.equal(explicitResolved.conversationsDir, '/tmp/custom-convs');
+
+    // syncFromLegacyReadOnly must NOT overwrite a longer/equal plugin history when legacy diverges (non-prefix)
+    const pluginLedgerPath = path.join(tmp, 'diverge-plugin-ledger.json');
+    const legacyLedgerPath = path.join(tmp, 'diverge-legacy-ledger.json');
+    fs.writeFileSync(
+      pluginLedgerPath,
+      JSON.stringify({
+        version: 1,
+        updatedAt: '2026-12-02T03:00:00Z',
+        conversations: {
+          'conv-deleted': [
+            { t: 1796179800, m: 'gemini-4-neon-high', i: 1000, c: 2000, o: 300, k: 120 },
+            { t: 1796179860, m: 'gemini-4-neon-high', i: 1200, c: 3000, o: 400, k: 150 },
+          ],
+        },
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      legacyLedgerPath,
+      JSON.stringify({
+        version: 1,
+        updatedAt: '2026-12-02T03:05:00Z',
+        conversations: {
+          'conv-deleted': [
+            // Diverged identity (different i=999) and shorter length (1 < 2)
+            { t: 1796179800, m: 'gemini-4-neon-high', i: 999, c: 2000, o: 300 },
+          ],
+        },
+      }),
+      'utf8',
+    );
+    const divergeLedger = new UsageLedger(pluginLedgerPath, legacyLedgerPath);
+    const divergeResult = divergeLedger.mergeAndPersist({});
+    assert.equal(divergeResult.records.length, 2, 'Diverged shorter legacy must not overwrite deleted plugin history');
+    assert.equal(divergeResult.records[0].inputTokens, 1000);
+    assert.equal(divergeResult.records[0].thinkingTokens, 120);
+    assert.equal(divergeResult.records[1].outputTokens, 400);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
