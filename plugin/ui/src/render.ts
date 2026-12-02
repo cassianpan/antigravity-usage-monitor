@@ -2,6 +2,7 @@ import {
   clamp01,
   escapeHtml,
   extractSessionNeedle,
+  formatClockHHMM,
   formatCompactChars,
   formatCompactTokens,
   formatCountdown,
@@ -11,6 +12,7 @@ import {
   formatMultiplier,
   formatPercent,
   formatRelativeTime,
+  formatTtftMs,
   normalizeStage1Reason,
   safeFinite,
 } from './format';
@@ -22,10 +24,12 @@ import type {
   DashboardPayload,
   Language,
   ModelBreakdownPayload,
+  OutputSpeedSamplePayload,
   PeriodKey,
   PeriodSummaryPayload,
   QuotaBucketPayload,
   SafetyAuditWindowPayload,
+  SessionOutputSpeedPayload,
   SessionSortKey,
   SessionUsagePayload,
   SortDirection,
@@ -58,6 +62,9 @@ const SLIDERS_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none"
 
 /** SF Symbol `magnifyingglass` */
 const SEARCH_SVG = `<svg class="search-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><circle cx="7.1" cy="7.1" r="4.4"/><path d="M10.5 10.5L13.6 13.6"/></svg>`;
+
+/** SF Symbol `waveform.path.ecg` */
+const WAVEFORM_SVG = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.5 8.5h2.4l1.5-4.3 2.4 7.6 1.8-4.8 1.2 1.5h3.7"/></svg>`;
 
 const SORT_DESC_SVG = `<svg width="9" height="9" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 3.6L5 6.8L7.8 3.6"/></svg>`;
 const SORT_ASC_SVG = `<svg width="9" height="9" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 6.4L5 3.2L7.8 6.4"/></svg>`;
@@ -157,6 +164,7 @@ export function createInitialUIState(viewportWidth = 400): UIState {
     selectedSessionId: null,
     auxPickerOpen: false,
     showAllModels: false,
+    showSpeedDotChart: false,
     sessionsExpanded: false,
     collapsedSections: new Set<CollapsibleSectionId>(),
     expandedUnusedQuotaGroups: new Set<string>(),
@@ -1713,10 +1721,11 @@ export function renderSessionsTableBody(
       const subSuffix = zh
         ? `· ${turns} 轮${subagents > 0 ? ` · ${subagents} 个子任务` : ''}`
         : `· ${turns} turns${subagents > 0 ? ` · ${subagents} sub` : ''}`;
+      const modelLabel = s.displayModel || s.primaryModel;
       return `<tr class="${isSelected ? 'selected' : ''}" data-action="select-session" data-session-id="${escapeHtml(
         s.conversationId,
       )}">
-        <td>
+        <td class="col-sess">
           <div class="cell-sess">
             <div class="cell-sess-top">
               ${s.isRunning ? '<span class="live-dot" style="width:5px;height:5px"></span>' : ''}
@@ -1725,19 +1734,20 @@ export function renderSessionsTableBody(
             </div>
             <span class="cell-sess-sub mono">
               ${renderCopySessionIdButton(s, copiedSessionId, zh)}
-              <span>${escapeHtml(subSuffix)}</span>
+              <span class="cell-sess-suffix truncate">${escapeHtml(subSuffix)}</span>
             </span>
+            <span class="cell-sess-model truncate" title="${escapeHtml(s.primaryModel)}">${escapeHtml(modelLabel)}</span>
           </div>
         </td>
-        <td><div class="cell-model truncate" title="${escapeHtml(s.primaryModel)}">${escapeHtml(
-          s.displayModel || s.primaryModel,
+        <td class="col-model"><div class="cell-model truncate" title="${escapeHtml(s.primaryModel)}">${escapeHtml(
+          modelLabel,
         )}</div></td>
-        <td class="num mono">${escapeHtml(formatCompactTokens(s.totalTokens))}</td>
-        <td class="num mono muted">${escapeHtml(formatPercent(s.cacheHitRate, 0))}</td>
-        <td class="num mono cell-cost">${escapeHtml(
+        <td class="num mono col-tokens">${escapeHtml(formatCompactTokens(s.totalTokens))}</td>
+        <td class="num mono muted col-cache">${escapeHtml(formatPercent(s.cacheHitRate, 0))}</td>
+        <td class="num mono cell-cost col-cost">${escapeHtml(
           formatMoney(s.estimatedCostUSD, currency, cnyRate),
         )}</td>
-        <td class="num cell-time">${escapeHtml(formatRelativeTime(s.lastUpdatedAt, lang))}</td>
+        <td class="num cell-time col-updated">${escapeHtml(formatRelativeTime(s.lastUpdatedAt, lang))}</td>
       </tr>`;
     })
     .join('');
@@ -1814,22 +1824,14 @@ function renderWideSessionsSection(
         ? ''
         : `<div class="table-scroll scroll-y">
       <table class="session-table">
-        <colgroup>
-          <col style="width:39%" />
-          <col style="width:23%" />
-          <col style="width:11%" />
-          <col style="width:8%" />
-          <col style="width:10%" />
-          <col style="width:9%" />
-        </colgroup>
         <thead>
           <tr>
-            <th>${escapeHtml(zh ? '会话' : 'Session')}</th>
-            <th>${escapeHtml(zh ? '主模型' : 'Model')}</th>
-            <th class="num">${renderSortHeaderButton('tokens', 'Tokens', state)}</th>
-            <th class="num">${renderSortHeaderButton('cache', zh ? '缓存' : 'Cache', state)}</th>
-            <th class="num">${renderSortHeaderButton('cost', zh ? '估算费用' : 'Est. Cost', state)}</th>
-            <th class="num">${renderSortHeaderButton('updated', zh ? '更新' : 'Updated', state)}</th>
+            <th class="col-sess">${escapeHtml(zh ? '会话' : 'Session')}</th>
+            <th class="col-model">${escapeHtml(zh ? '主模型' : 'Model')}</th>
+            <th class="num col-tokens">${renderSortHeaderButton('tokens', 'Tokens', state)}</th>
+            <th class="num col-cache">${renderSortHeaderButton('cache', zh ? '缓存' : 'Cache', state)}</th>
+            <th class="num col-cost">${renderSortHeaderButton('cost', zh ? '估算费用' : 'Est. Cost', state)}</th>
+            <th class="num col-updated">${renderSortHeaderButton('updated', zh ? '更新' : 'Updated', state)}</th>
           </tr>
         </thead>
         <tbody data-sessions-table-body>${tbodyHtml}</tbody>
@@ -1837,6 +1839,377 @@ function renderWideSessionsSection(
     </div>`
     }
   </div>`;
+}
+
+export interface SparklinePoint {
+  x: number;
+  y: number;
+  sample: OutputSpeedSamplePayload;
+}
+
+export interface SpeedDotPoint {
+  xNorm: number;
+  yNorm: number;
+  diameter: number;
+  alpha: number;
+  isLatest: boolean;
+  sample: OutputSpeedSamplePayload;
+}
+
+function safeRoundedSpeed(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.round(value));
+}
+
+export function computeSparklinePoints(
+  samples: OutputSpeedSamplePayload[],
+  width = 104,
+  height = 30,
+): SparklinePoint[] {
+  const recent = samples.slice(-18);
+  if (recent.length < 2) {
+    return [];
+  }
+  const values = recent.map((s) =>
+    Number.isFinite(s.tokensPerSec) ? Math.max(0, s.tokensPerSec) : 0,
+  );
+  const minVal = Math.min(...values) * 0.85;
+  const maxVal = Math.max(minVal + 1, Math.max(...values) * 1.05);
+  const denom = maxVal - minVal;
+  return recent.map((sample, idx) => {
+    const val = values[idx] ?? 0;
+    const x = (width * idx) / (recent.length - 1);
+    const norm = (val - minVal) / denom;
+    const y = height - norm * (height - 6) - 3;
+    return { x, y, sample };
+  });
+}
+
+function buildMonotoneCubicPath(points: SparklinePoint[]): string {
+  const n = points.length;
+  if (n === 0) return '';
+  if (n === 1) return `M${points[0]!.x.toFixed(2)},${points[0]!.y.toFixed(2)}`;
+  if (n === 2) {
+    return `M${points[0]!.x.toFixed(2)},${points[0]!.y.toFixed(2)} L${points[1]!.x.toFixed(2)},${points[1]!.y.toFixed(2)}`;
+  }
+
+  const h = new Array<number>(n - 1);
+  const slope = new Array<number>(n - 1);
+  for (let i = 0; i < n - 1; i += 1) {
+    h[i] = points[i + 1]!.x - points[i]!.x;
+    slope[i] = h[i]! > 0 ? (points[i + 1]!.y - points[i]!.y) / h[i]! : 0;
+  }
+
+  const sgn = (x: number): number => (x > 0 ? 1 : x < 0 ? -1 : 0);
+  const endTangent = (s: number, neighbor: number): number => {
+    const t = (3 * s - neighbor) / 2;
+    if (sgn(t) !== sgn(s)) return 0;
+    if (Math.abs(t) > 3 * Math.abs(s)) return 3 * s;
+    return t;
+  };
+
+  const tangent = new Array<number>(n).fill(0);
+  for (let i = 1; i < n - 1; i += 1) {
+    const s0 = slope[i - 1]!;
+    const s1 = slope[i]!;
+    const denom = h[i - 1]! + h[i]!;
+    const mean = denom > 0 ? (s0 * h[i]! + s1 * h[i - 1]!) / denom : 0;
+    const limit = Math.min(Math.abs(s0), Math.abs(s1), Math.abs(mean) / 2);
+    tangent[i] = (sgn(s0) + sgn(s1)) * limit;
+  }
+  tangent[0] = endTangent(slope[0]!, tangent[1]!);
+  tangent[n - 1] = endTangent(slope[n - 2]!, tangent[n - 2]!);
+
+  const segs: string[] = [`M${points[0]!.x.toFixed(2)},${points[0]!.y.toFixed(2)}`];
+  for (let i = 0; i < n - 1; i += 1) {
+    const dx = h[i]! / 3;
+    const p0 = points[i]!;
+    const p1 = points[i + 1]!;
+    const c1x = p0.x + dx;
+    const c1y = p0.y + dx * tangent[i]!;
+    const c2x = p1.x - dx;
+    const c2y = p1.y - dx * tangent[i + 1]!;
+    segs.push(
+      `C${c1x.toFixed(2)},${c1y.toFixed(2)} ${c2x.toFixed(2)},${c2y.toFixed(2)} ${p1.x.toFixed(2)},${p1.y.toFixed(2)}`,
+    );
+  }
+  return segs.join(' ');
+}
+
+export function computeSpeedDotPoints(
+  samples: OutputSpeedSamplePayload[],
+): SpeedDotPoint[] {
+  if (samples.length === 0) {
+    return [];
+  }
+  const speeds = samples.map((s) =>
+    Number.isFinite(s.tokensPerSec) ? Math.max(0, s.tokensPerSec) : 0,
+  );
+  const minSpeed = Math.max(0, Math.min(...speeds) * 0.8);
+  const maxSpeed = Math.max(minSpeed + 10, Math.max(...speeds) * 1.1);
+  const maxOut = Math.max(1, ...samples.map((s) => Math.max(0, safeFinite(s.outputTokens))));
+  const minTs = samples[0]!.timestampMs;
+  const maxTs = samples[samples.length - 1]!.timestampMs;
+  const spanMs = maxTs - minTs;
+  const lastIdx = samples.length - 1;
+
+  return samples.map((sample, idx) => {
+    const xNorm =
+      samples.length === 1
+        ? 0.5
+        : spanMs > 0
+          ? clamp01((sample.timestampMs - minTs) / spanMs)
+          : idx / lastIdx;
+    const safeSpeed = speeds[idx] ?? 0;
+    const yNorm = clamp01((safeSpeed - minSpeed) / (maxSpeed - minSpeed));
+    const sizeRatio = Math.sqrt(Math.max(0, safeFinite(sample.outputTokens)) / maxOut);
+    const diameter = 4.5 + sizeRatio * 5.0;
+    const alpha = 0.25 + 0.45 * xNorm;
+    return {
+      xNorm,
+      yNorm,
+      diameter,
+      alpha,
+      isLatest: idx === lastIdx,
+      sample,
+    };
+  });
+}
+
+export function formatSparkSampleCaption(sample: OutputSpeedSamplePayload): string {
+  const pfx = sample.isExact ? '' : '~';
+  const speedStr = safeRoundedSpeed(sample.tokensPerSec).toLocaleString('en-US');
+  const ttft = formatTtftMs(sample.ttftMs);
+  const ttftPart = ttft ? ` · TTFT ${ttft}` : '';
+  return `${formatClockHHMM(sample.timestampMs)} · ${pfx}${speedStr} tok/s · ${formatCompactTokens(
+    sample.outputTokens,
+  )}${ttftPart}`;
+}
+
+export function formatDotSampleCaption(sample: OutputSpeedSamplePayload): string {
+  const pfx = sample.isExact ? '' : '~';
+  const speedStr = safeRoundedSpeed(sample.tokensPerSec).toLocaleString('en-US');
+  const modelPart = sample.modelDisplayName ? ` · ${sample.modelDisplayName}` : '';
+  return `${formatClockHHMM(sample.timestampMs)} · ${pfx}${speedStr} tok/s · ${formatCompactTokens(
+    sample.outputTokens,
+  )} tokens${modelPart}`;
+}
+
+function resolveFocusedOutputSpeed(
+  payload: DashboardPayload,
+  selectedSessionId: string | null,
+): { session: SessionUsagePayload | null; speed: SessionOutputSpeedPayload | null } {
+  const { session } = resolveFocusedSession(payload, selectedSessionId);
+  const speed = session?.outputSpeed ?? null;
+  return { session, speed };
+}
+
+/** Narrow Output Speed section focused on the currently selected session (shared by narrow sidebar and wide left rail). */
+export function renderOutputSpeedSection(
+  payload: DashboardPayload,
+  state: UIState,
+  isWide = false,
+): string {
+  const lang = payload.preferences.language;
+  const zh = lang === 'zh';
+  const collapsed = isSectionCollapsed(state, 'output-speed');
+  const { session, speed } = resolveFocusedOutputSpeed(payload, state.selectedSessionId);
+
+  const hasSpeed =
+    speed !== null &&
+    speed.displayTokPerSec !== null &&
+    Number.isFinite(speed.displayTokPerSec) &&
+    speed.samples.length > 0;
+
+  const approxPrefix = hasSpeed && !speed.isExact ? '~' : '';
+  const roundedDisplay = hasSpeed ? safeRoundedSpeed(speed.displayTokPerSec as number) : 0;
+  const ttftStr =
+    hasSpeed && speed.isExact ? formatTtftMs(speed.averageTtftMs) : null;
+
+  let headRightHtml = '';
+  if (collapsed) {
+    if (hasSpeed) {
+      headRightHtml = `<span class="collapsed-summary mono">
+        <strong style="color:var(--color-text-primary)">${approxPrefix}${roundedDisplay.toLocaleString('en-US')}</strong>
+        <span class="subtle">tok/s</span>
+        ${ttftStr ? `<span class="subtle">· ${escapeHtml(ttftStr)}</span>` : ''}
+      </span>`;
+    } else {
+      headRightHtml = `<span class="section-meta">--</span>`;
+    }
+  } else if (
+    hasSpeed &&
+    speed.isRecentlyActive &&
+    speed.lastResponseAgeSeconds !== null &&
+    Number.isFinite(speed.lastResponseAgeSeconds)
+  ) {
+    const ageSec = Math.max(0, Math.round(Math.min(speed.lastResponseAgeSeconds, 86_400)));
+    headRightHtml = `<span class="speed-live-badge tabular">
+      <span class="live-dot"></span>
+      <span>${escapeHtml(zh ? `生成活跃 · ${ageSec}s 前` : `Active · ${ageSec}s ago`)}</span>
+    </span>`;
+  } else if (isWide && session) {
+    const title = session.title?.trim() || session.shortId || session.conversationId;
+    headRightHtml = `<span class="section-meta speed-session-hint truncate" title="${escapeHtml(title)}">${escapeHtml(
+      title,
+    )}</span>`;
+  }
+
+  let bodyHtml = '';
+  if (!collapsed) {
+    if (!hasSpeed) {
+      bodyHtml = `<div class="quiet-notice">
+        <div class="quiet-icon-box" aria-hidden="true">${WAVEFORM_SVG}</div>
+        <div class="setup-hint">
+          <div class="setup-title">${escapeHtml(
+            zh ? '当前会话暂无输出速度样本' : 'No output speed samples yet',
+          )}</div>
+          <p class="setup-desc">${escapeHtml(
+            zh
+              ? '所选会话产生回复后，这里显示每秒输出 token 与回复散点图'
+              : 'Tokens per second and reply dot plot appear here after a reply',
+          )}</p>
+        </div>
+      </div>`;
+    } else {
+      const samples = speed.samples;
+      const replyCount = Math.max(samples.length, Math.round(safeFinite(speed.replyCount)));
+      const sessionAvg =
+        speed.sessionTokPerSec !== null && Number.isFinite(speed.sessionTokPerSec)
+          ? safeRoundedSpeed(speed.sessionTokPerSec)
+          : roundedDisplay;
+      const windowLabel =
+        speed.recent5mTokPerSec !== null && Number.isFinite(speed.recent5mTokPerSec)
+          ? zh
+            ? '近 5 分钟'
+            : 'Last 5 min'
+          : zh
+            ? '本会话'
+            : 'This session';
+      const modelSuffix = speed.latestModelName ? ` · ${speed.latestModelName}` : '';
+      const defaultSubLine = `${windowLabel}${modelSuffix}`;
+
+      let rightChartHtml = '';
+      if (state.showSpeedDotChart || samples.length < 2) {
+        const toggleTitle = state.showSpeedDotChart
+          ? zh
+            ? '点击切换回紧凑折线图'
+            : 'Click to switch back to sparkline'
+          : zh
+            ? '点击展开回复散点热力图'
+            : 'Click to expand reply dot plot';
+        rightChartHtml = `<button type="button" class="speed-summary-btn" data-action="toggle-speed-chart" aria-expanded="${state.showSpeedDotChart}" title="${escapeHtml(
+          toggleTitle,
+        )}">
+          <span class="speed-summary-val mono">${approxPrefix}${sessionAvg.toLocaleString('en-US')} tok/s</span>
+          <span class="speed-summary-sub tabular">${escapeHtml(
+            zh ? `本会话 · ${replyCount} 次` : `Session · ${replyCount}`,
+          )}</span>
+        </button>`;
+      } else {
+        const sparkPts = computeSparklinePoints(samples, 104, 30);
+        const pathD = buildMonotoneCubicPath(sparkPts);
+        const lastPt = sparkPts[sparkPts.length - 1]!;
+        rightChartHtml = `<button type="button" class="speed-spark-btn" data-action="toggle-speed-chart" data-speed-sparkline aria-expanded="false" title="${escapeHtml(
+          zh ? '点击展开回复散点热力图' : 'Click to expand reply dot plot',
+        )}" aria-label="${escapeHtml(
+          zh ? '输出速度折线图，点击切换散点图' : 'Output speed sparkline, click to toggle dot plot',
+        )}">
+          <svg class="speed-spark-svg" width="104" height="30" viewBox="0 0 104 30" fill="none" aria-hidden="true">
+            <line class="speed-spark-guide" data-spark-guide x1="${lastPt.x.toFixed(2)}" y1="0" x2="${lastPt.x.toFixed(2)}" y2="30" />
+            <path class="speed-spark-path" d="${pathD}" />
+            <circle class="speed-spark-dot" data-spark-dot cx="${lastPt.x.toFixed(2)}" cy="${lastPt.y.toFixed(2)}" r="2.25" />
+          </svg>
+        </button>`;
+      }
+
+      let dotChartHtml = '';
+      if (state.showSpeedDotChart && samples.length > 0) {
+        const dotPts = computeSpeedDotPoints(samples);
+        const minTs = samples[0]!.timestampMs;
+        const maxTs = samples[samples.length - 1]!.timestampMs;
+        const multiDay =
+          new Date(minTs).toDateString() !== new Date(maxTs).toDateString();
+        const startAxis = formatClockHHMM(minTs, multiDay);
+        const endAxis = speed.isRecentlyActive
+          ? zh
+            ? '现在'
+            : 'Now'
+          : formatClockHHMM(maxTs, multiDay);
+        const centerHint =
+          samples.length >= 2
+            ? zh
+              ? '点击图表切换折线'
+              : 'Click to toggle sparkline'
+            : zh
+              ? '点击收起'
+              : 'Click to collapse';
+
+        const dotsHtml = dotPts
+          .map(
+            (pt, idx) =>
+              `<span class="speed-dot${pt.isLatest ? ' is-latest' : ''}" data-dot-idx="${idx}" style="left:calc(6px + (100% - 12px) * ${pt.xNorm.toFixed(
+                4,
+              )});top:calc(7px + (100% - 14px) * ${(1 - pt.yNorm).toFixed(
+                4,
+              )});--dot-size:${pt.diameter.toFixed(1)}px;--dot-alpha:${pt.alpha.toFixed(3)}"></span>`,
+          )
+          .join('');
+
+        dotChartHtml = `<div class="speed-dot-block">
+          <div class="speed-dot-chart" role="button" tabindex="0" data-action="toggle-speed-chart" data-speed-dot-chart aria-label="${escapeHtml(
+            zh ? '当前会话回复速度散点热力图，点击切换折线图' : 'Session reply speed dot plot, click to toggle sparkline',
+          )}">
+            <div class="speed-grid-lines" aria-hidden="true">
+              <span class="speed-grid-line"></span>
+              <span class="speed-grid-line"></span>
+              <span class="speed-grid-line"></span>
+            </div>
+            ${dotsHtml}
+          </div>
+          <div class="speed-dot-footer">
+            <div class="speed-dot-axis" data-speed-dot-axis>
+              <span class="mono">${escapeHtml(startAxis)}</span>
+              <span class="speed-dot-hint">${escapeHtml(centerHint)}</span>
+              <span class="mono">${escapeHtml(endAxis)}</span>
+            </div>
+            <div class="speed-dot-hover mono truncate is-hidden" data-speed-dot-hover></div>
+          </div>
+        </div>`;
+      }
+
+      bodyHtml = `<div class="speed-body">
+        <div class="speed-main-row">
+          <div class="speed-hero-left" data-tip-key="speed" data-tip-align="leading">
+            <div class="speed-num-line">
+              <span class="speed-amount mono">${approxPrefix}${roundedDisplay.toLocaleString('en-US')}</span>
+              <span class="speed-unit">tok/s</span>
+              ${ttftStr ? `<span class="speed-ttft mono">· TTFT ${escapeHtml(ttftStr)}</span>` : ''}
+            </div>
+            <div class="speed-sub-line truncate" data-speed-spark-caption data-default-caption="${escapeHtml(
+              defaultSubLine,
+            )}">${escapeHtml(defaultSubLine)}</div>
+          </div>
+          ${rightChartHtml}
+        </div>
+        ${dotChartHtml}
+      </div>`;
+    }
+  }
+
+  return `<section class="section${collapsed ? ' is-collapsed' : ''}" data-section="output-speed" data-output-speed-zone>
+    <div class="section-head">
+      <button type="button" class="section-toggle${collapsed ? ' section-toggle-full' : ''}" data-action="toggle-section" data-section-id="output-speed" aria-expanded="${!collapsed}">
+        <span class="section-title">
+          <span>${escapeHtml(zh ? '输出速度' : 'Output speed')}</span>
+          ${renderChevron(collapsed)}
+        </span>
+        ${collapsed ? headRightHtml : ''}
+      </button>
+      ${collapsed ? '' : headRightHtml}
+    </div>
+    ${bodyHtml}
+  </section>`;
 }
 
 function renderTopBar(payload: DashboardPayload, state: UIState, isWide: boolean): string {
@@ -2163,6 +2536,7 @@ export function renderDashboard(
       <main class="wide-grid">
         <aside class="wide-col-left">
           <div class="rail-scroll scroll-y">
+            ${renderOutputSpeedSection(payload, state, true)}
             ${renderQuotaSection(payload, state)}
             ${renderSafetyAuditSection(payload, state)}
             ${renderSpendSection(payload, state, true)}
@@ -2185,6 +2559,7 @@ export function renderDashboard(
     ${errorHtml}
     <main class="aux-stream scroll-y">
       ${renderNarrowCurrentSessionSection(payload, state)}
+      ${renderOutputSpeedSection(payload, state, false)}
       ${renderQuotaSection(payload, state)}
       ${renderSafetyAuditSection(payload, state)}
       ${renderSpendSection(payload, state, true)}
@@ -2564,6 +2939,53 @@ export function resolveHoverTip(
         : zh
           ? '结合多点斜率与历史周期基准推算用满 100% 周额度时的大致总量，仅供体感参考。'
           : 'Calibrated from active-cycle slope and prior-cycle history assuming 100% weekly quota usage.',
+    };
+  }
+
+  // 5. Focused session output speed breakdown
+  if (tipKey === 'speed') {
+    const { speed } = resolveFocusedOutputSpeed(payload, state.selectedSessionId);
+    if (!speed || speed.displayTokPerSec === null || !Number.isFinite(speed.displayTokPerSec)) {
+      return null;
+    }
+    const approxPrefix = speed.isExact ? '' : '~';
+    const rows: HoverTipRow[] = [];
+    if (speed.recent5mTokPerSec !== null && Number.isFinite(speed.recent5mTokPerSec)) {
+      rows.push({
+        label: zh ? '近 5 分钟均值' : 'Last 5 min avg',
+        value: `${approxPrefix}${safeRoundedSpeed(speed.recent5mTokPerSec).toLocaleString('en-US')} tok/s`,
+      });
+    }
+    if (speed.sessionTokPerSec !== null && Number.isFinite(speed.sessionTokPerSec)) {
+      const replyCount = Math.max(speed.samples.length, Math.round(safeFinite(speed.replyCount)));
+      rows.push({
+        label: zh ? '本会话均值' : 'Session avg',
+        value: `${approxPrefix}${safeRoundedSpeed(speed.sessionTokPerSec).toLocaleString('en-US')} tok/s · ${replyCount}`,
+      });
+    }
+    const ttftStr = speed.isExact ? formatTtftMs(speed.averageTtftMs) : null;
+    if (ttftStr) {
+      rows.push({
+        label: zh ? '平均首字延迟 (TTFT)' : 'Mean TTFT',
+        value: ttftStr,
+      });
+    }
+    return {
+      title: speed.isExact
+        ? zh
+          ? '流式输出速度'
+          : 'Streaming output speed'
+        : zh
+          ? '近似输出速度'
+          : 'Approximate output speed',
+      rows,
+      note: speed.isExact
+        ? zh
+          ? '基于当前会话本地 DB 真实流式生成耗时加权计算（含思考 Token）。点击右侧图表可切换散点热力图。'
+          : 'Weighted from this session’s local DB streaming durations (including thinking tokens). Click the chart to toggle dot plot.'
+        : zh
+          ? '按当前会话相邻回复时间间隔估算。点击右侧图表可在「折线图」与「回复散点热力图」间切换。'
+          : 'Estimated from inter-reply intervals in this session. Click the chart to toggle between sparkline and dot plot.',
     };
   }
 

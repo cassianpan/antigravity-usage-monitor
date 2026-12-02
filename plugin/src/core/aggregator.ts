@@ -1,13 +1,23 @@
 import type {
   DailyTrendPoint,
   ModelBreakdownItem,
+  OutputSpeedSample,
   PeriodKey,
   PeriodSummary,
+  SessionOutputSpeed,
   SessionUsageItem,
   TranscriptRecord,
 } from '../shared/types.ts';
 import { formatDayKey, formatMonthDay, formatPeriodDateTime } from './formatting.ts';
-import { cacheSavingsUSD, costUSD, displayName, effectiveRates, isGeminiQuotaFamily, priceFor } from './pricing.ts';
+import {
+  cacheSavingsUSD,
+  costUSD,
+  displayName,
+  effectiveRates,
+  isGeminiQuotaFamily,
+  normalizePricingKey,
+  priceFor,
+} from './pricing.ts';
 import type { ConversationMeta } from './runningAgents.ts';
 
 export interface AggregationInput {
@@ -312,8 +322,221 @@ function buildDailyTrend(records: TranscriptRecord[], now: Date, days = 14): Dai
   });
 }
 
+const MAX_SESSION_SPEED_SAMPLES = 120;
+
+function medianSorted(sorted: number[]): number {
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) {
+    return sorted[mid];
+  }
+  return (sorted[mid - 1] + sorted[mid]) * 0.5;
+}
+
+/**
+ * Computes output speed metrics focused on a single conversation.
+ * Exact streaming telemetry & MAD approximate fallback rules mirror Swift
+ * `UsageAggregator.estimateOutputSpeed`, scoped to one conversation's turns.
+ */
+export function estimateSessionOutputSpeed(
+  records: TranscriptRecord[],
+  nowMs: number,
+): SessionOutputSpeed | null {
+  const sorted = records
+    .filter((rec) => rec.timestampMs <= nowMs && rec.outputTokens > 0)
+    .sort((a, b) => a.timestampMs - b.timestampMs);
+
+  if (sorted.length === 0) {
+    return null;
+  }
+
+  const latest = sorted[sorted.length - 1];
+  const lastResponseAgeSeconds = Math.max(0, (nowMs - latest.timestampMs) / 1000);
+  const isRecentlyActive = lastResponseAgeSeconds <= 60;
+  const fiveMinutesAgoMs = nowMs - 300_000;
+  const latestModelName = displayName(latest.model);
+
+  const exactRecords = sorted.filter((rec) => {
+    if (typeof rec.streamingMs !== 'number' || !Number.isFinite(rec.streamingMs) || rec.streamingMs <= 0) {
+      return false;
+    }
+    const rate = (rec.outputTokens * 1000) / rec.streamingMs;
+    return Number.isFinite(rate) && rate > 0;
+  });
+
+  const meetsExactThreshold =
+    exactRecords.length >= 3 ||
+    (exactRecords.length > 0 && exactRecords.length * 2 >= sorted.length);
+
+  if (meetsExactThreshold) {
+    let totalTokensAll = 0;
+    let totalMsAll = 0;
+    let totalTokens5m = 0;
+    let totalMs5m = 0;
+    let ttftSum = 0;
+    let ttftCount = 0;
+
+    for (const rec of exactRecords) {
+      const ms = rec.streamingMs as number;
+      totalTokensAll += rec.outputTokens;
+      totalMsAll += ms;
+      if (rec.timestampMs >= fiveMinutesAgoMs) {
+        totalTokens5m += rec.outputTokens;
+        totalMs5m += ms;
+      }
+      if (typeof rec.ttftMs === 'number' && Number.isFinite(rec.ttftMs) && rec.ttftMs >= 0) {
+        ttftSum += rec.ttftMs;
+        ttftCount += 1;
+      }
+    }
+
+    const recentSlice =
+      exactRecords.length > MAX_SESSION_SPEED_SAMPLES
+        ? exactRecords.slice(-MAX_SESSION_SPEED_SAMPLES)
+        : exactRecords;
+
+    const samples: OutputSpeedSample[] = recentSlice.map((rec, idx) => {
+      const ms = rec.streamingMs as number;
+      const rate = (rec.outputTokens * 1000) / ms;
+      const sample: OutputSpeedSample = {
+        id: idx,
+        timestampMs: rec.timestampMs,
+        tokensPerSec: Math.round(rate * 10) / 10,
+        outputTokens: rec.outputTokens,
+        modelDisplayName: displayName(rec.model),
+        isExact: true,
+      };
+      if (typeof rec.ttftMs === 'number' && Number.isFinite(rec.ttftMs) && rec.ttftMs >= 0) {
+        sample.ttftMs = Math.round(rec.ttftMs);
+      }
+      return sample;
+    });
+
+    const recent5mTokPerSec = totalMs5m > 0 ? (totalTokens5m * 1000) / totalMs5m : null;
+    const sessionTokPerSec = totalMsAll > 0 ? (totalTokensAll * 1000) / totalMsAll : null;
+    const displayTokPerSec = recent5mTokPerSec ?? sessionTokPerSec;
+    const averageTtftMs = ttftCount > 0 ? ttftSum / ttftCount : null;
+
+    return {
+      recent5mTokPerSec,
+      sessionTokPerSec,
+      displayTokPerSec,
+      replyCount: exactRecords.length,
+      latestModelName,
+      samples,
+      isRecentlyActive,
+      lastResponseAgeSeconds,
+      isExact: true,
+      averageTtftMs,
+      exactSampleCount: exactRecords.length,
+    };
+  }
+
+  interface RawSpeedSample {
+    timestampMs: number;
+    rate: number;
+    outputTokens: number;
+    modelKey: string;
+    modelDisplayName: string;
+  }
+
+  const rawSamples: RawSpeedSample[] = [];
+  for (let i = 0; i < sorted.length; i += 1) {
+    const rec = sorted[i];
+    const dt =
+      i > 0
+        ? (rec.timestampMs - sorted[i - 1].timestampMs) / 1000
+        : Math.max(3.0, rec.outputTokens / 45.0);
+    if (dt < 2.0 || dt > 90.0) continue;
+    const rate = rec.outputTokens / dt;
+    if (!Number.isFinite(rate) || rate < 1.0 || rate > 400.0) continue;
+    rawSamples.push({
+      timestampMs: rec.timestampMs,
+      rate,
+      outputTokens: rec.outputTokens,
+      modelKey: normalizePricingKey(rec.model),
+      modelDisplayName: displayName(rec.model),
+    });
+  }
+
+  if (rawSamples.length === 0) {
+    return null;
+  }
+
+  const byModel = new Map<string, number[]>();
+  for (const item of rawSamples) {
+    let list = byModel.get(item.modelKey);
+    if (!list) {
+      list = [];
+      byModel.set(item.modelKey, list);
+    }
+    list.push(item.rate);
+  }
+
+  const modelUpperBound = new Map<string, number>();
+  for (const [modelKey, rates] of byModel.entries()) {
+    if (rates.length < 5) continue;
+    const sortedRates = rates.slice().sort((a, b) => a - b);
+    const med = medianSorted(sortedRates);
+    const deviations = sortedRates.map((r) => Math.abs(r - med)).sort((a, b) => a - b);
+    const mad = medianSorted(deviations);
+    modelUpperBound.set(modelKey, Math.max(8.0 * med, med + 12.0 * mad));
+  }
+
+  const kept: RawSpeedSample[] = [];
+  for (const item of rawSamples) {
+    const bound = modelUpperBound.get(item.modelKey);
+    if (bound !== undefined && item.rate > bound) continue;
+    kept.push(item);
+  }
+
+  if (kept.length === 0) {
+    return null;
+  }
+
+  let sumAll = 0;
+  let sum5m = 0;
+  let count5m = 0;
+  for (const item of kept) {
+    sumAll += item.rate;
+    if (item.timestampMs >= fiveMinutesAgoMs) {
+      sum5m += item.rate;
+      count5m += 1;
+    }
+  }
+
+  const recent5mTokPerSec = count5m > 0 ? sum5m / count5m : null;
+  const sessionTokPerSec = sumAll / kept.length;
+  const displayTokPerSec = recent5mTokPerSec ?? sessionTokPerSec;
+
+  const recentSlice =
+    kept.length > MAX_SESSION_SPEED_SAMPLES ? kept.slice(-MAX_SESSION_SPEED_SAMPLES) : kept;
+  const samples: OutputSpeedSample[] = recentSlice.map((item, idx) => ({
+    id: idx,
+    timestampMs: item.timestampMs,
+    tokensPerSec: Math.round(item.rate * 10) / 10,
+    outputTokens: item.outputTokens,
+    modelDisplayName: item.modelDisplayName,
+    isExact: false,
+  }));
+
+  return {
+    recent5mTokPerSec,
+    sessionTokPerSec,
+    displayTokPerSec,
+    replyCount: kept.length,
+    latestModelName,
+    samples,
+    isRecentlyActive,
+    lastResponseAgeSeconds,
+    isExact: false,
+    averageTtftMs: null,
+    exactSampleCount: 0,
+  };
+}
+
 function buildSessions(
   records: TranscriptRecord[],
+  nowMs: number,
   conversationsById: Map<string, ConversationMeta>,
   snapshotConversationId: string | null,
   snapshotConversationTitle: string | null,
@@ -321,6 +544,7 @@ function buildSessions(
   focusConversationId: string | null,
 ): { sessions: SessionUsageItem[]; activeSession: SessionUsageItem | null } {
   interface SessionAcc {
+    records: TranscriptRecord[];
     uncached: number;
     cacheRead: number;
     output: number;
@@ -341,6 +565,7 @@ function buildSessions(
     let acc = byConv.get(rec.conversationId);
     if (!acc) {
       acc = {
+        records: [],
         uncached: 0,
         cacheRead: 0,
         output: 0,
@@ -357,6 +582,7 @@ function buildSessions(
       };
       byConv.set(rec.conversationId, acc);
     }
+    acc.records.push(rec);
     acc.uncached += rec.inputTokens;
     acc.cacheRead += rec.cacheReadTokens;
     acc.output += rec.outputTokens;
@@ -477,6 +703,16 @@ function buildSessions(
   const limited = allSessions.slice(0, Math.max(1, sessionLimit));
   if (activeSession && !limited.some((s) => s.conversationId === activeSession!.conversationId)) {
     limited.unshift(activeSession);
+  }
+
+  for (const session of limited) {
+    const convRecords = byConv.get(session.conversationId)?.records;
+    if (convRecords && convRecords.length > 0) {
+      const speed = estimateSessionOutputSpeed(convRecords, nowMs);
+      if (speed) {
+        session.outputSpeed = speed;
+      }
+    }
   }
 
   return { sessions: limited, activeSession };
@@ -661,6 +897,7 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
   const dailyTrend = buildDailyTrend(input.records, now, 14);
   const { sessions, activeSession } = buildSessions(
     input.records,
+    nowMs,
     input.conversationsById ?? new Map(),
     input.snapshotConversationId ?? null,
     input.snapshotConversationTitle ?? null,

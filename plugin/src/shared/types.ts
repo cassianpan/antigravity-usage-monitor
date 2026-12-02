@@ -17,6 +17,7 @@ export type QuotaWindowKind = 'fiveHour' | 'weekly' | 'other';
 export type CollapsibleSectionId =
   | 'quota'
   | 'safety-audit'
+  | 'output-speed'
   | 'spend'
   | 'models'
   | 'sessions';
@@ -113,6 +114,30 @@ export interface DailyTrendPoint {
   requestCount: number;
 }
 
+export interface OutputSpeedSample {
+  id: number;
+  timestampMs: number;
+  tokensPerSec: number;
+  outputTokens: number;
+  modelDisplayName: string;
+  ttftMs?: number;
+  isExact: boolean;
+}
+
+export interface SessionOutputSpeed {
+  recent5mTokPerSec: number | null;
+  sessionTokPerSec: number | null;
+  displayTokPerSec: number | null;
+  replyCount: number;
+  latestModelName: string | null;
+  samples: OutputSpeedSample[];
+  isRecentlyActive: boolean;
+  lastResponseAgeSeconds: number | null;
+  isExact: boolean;
+  averageTtftMs: number | null;
+  exactSampleCount: number;
+}
+
 export interface SessionUsageItem {
   conversationId: string;
   shortId: string;
@@ -135,6 +160,7 @@ export interface SessionUsageItem {
   lastUpdatedAt: string;
   isRunning: boolean;
   subagentCount: number;
+  outputSpeed?: SessionOutputSpeed | null;
 }
 
 export interface SafetyAuditReasonItem {

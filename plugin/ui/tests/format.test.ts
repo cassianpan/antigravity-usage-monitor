@@ -4,6 +4,7 @@ import {
   clamp01,
   escapeHtml,
   extractSessionNeedle,
+  formatClockHHMM,
   formatCompactChars,
   formatCompactTokens,
   formatCountdown,
@@ -14,17 +15,23 @@ import {
   formatPercent,
   formatRelativeTime,
   formatShortDay,
+  formatTtftMs,
   normalizeStage1Reason,
   safeRate,
 } from '../src/format';
 import {
+  computeSparklinePoints,
+  computeSpeedDotPoints,
   createInitialUIState,
   filterSessions,
   findUniqueSessionByIdNeedle,
+  formatDotSampleCaption,
+  formatSparkSampleCaption,
   orderedSessions,
   renderDashboard,
   renderErrorState,
   renderLoading,
+  renderOutputSpeedSection,
   renderSessionsTableBody,
   renderTipBubble,
   resolveHoverTip,
@@ -1121,4 +1128,219 @@ test('model tooltip and focus session render thinking token breakdown only when 
   assert.match(bannerHtml, /class="update-banner"/);
   assert.match(bannerHtml, /v0\.3\.1/);
   assert.match(bannerHtml, /v0\.3\.1-beta\.1/);
+});
+
+test('narrow and wide-rail output speed section tracks focused session, toggles dot plot, collapses cleanly, and sanitizes XSS', () => {
+  assert.equal(formatTtftMs(420), '420ms');
+  assert.equal(formatTtftMs(9720), '9.7s');
+  assert.equal(formatTtftMs(-5), null);
+  assert.equal(formatTtftMs(null), null);
+  assert.match(formatClockHHMM(Date.parse('2026-12-02T08:13:00Z')), /^\d{2}:\d{2}$/);
+  assert.match(formatClockHHMM(Date.parse('2026-12-02T08:13:00Z'), true), /^\d{2}\/\d{2} \d{2}:\d{2}$/);
+
+  const base = makePayload();
+  const s1Speed = {
+    recent5mTokPerSec: 151.4,
+    sessionTokPerSec: 148.2,
+    displayTokPerSec: 151.4,
+    replyCount: 163,
+    latestModelName: 'Gemini 4 Neon High',
+    samples: [
+      {
+        id: 0,
+        timestampMs: Date.parse('2026-12-01T09:10:00.000Z'),
+        tokensPerSec: 120.5,
+        outputTokens: 320,
+        modelDisplayName: 'Gemini 4 Neon High',
+        ttftMs: 1800,
+        isExact: true,
+      },
+      {
+        id: 1,
+        timestampMs: Date.parse('2026-12-01T09:40:00.000Z'),
+        tokensPerSec: 182.0,
+        outputTokens: 840,
+        modelDisplayName: 'Gemini 4 Neon High',
+        ttftMs: 900,
+        isExact: true,
+      },
+      {
+        id: 2,
+        timestampMs: Date.parse('2026-12-01T09:59:45.000Z'),
+        tokensPerSec: 151.4,
+        outputTokens: 436,
+        modelDisplayName: 'Gemini 4 Neon High',
+        ttftMs: 9700,
+        isExact: true,
+      },
+    ],
+    isRecentlyActive: true,
+    lastResponseAgeSeconds: 15,
+    isExact: true,
+    averageTtftMs: 9700,
+    exactSampleCount: 163,
+  };
+  const s2Speed = {
+    recent5mTokPerSec: null,
+    sessionTokPerSec: 64.2,
+    displayTokPerSec: 64.2,
+    replyCount: 7,
+    latestModelName: 'Claude Sonnet 4.5',
+    samples: [
+      {
+        id: 0,
+        timestampMs: Date.parse('2026-12-01T08:00:00.000Z'),
+        tokensPerSec: 58.0,
+        outputTokens: 500,
+        modelDisplayName: 'Claude Sonnet 4.5',
+        isExact: false,
+      },
+      {
+        id: 1,
+        timestampMs: Date.parse('2026-12-01T08:15:00.000Z'),
+        tokensPerSec: 70.4,
+        outputTokens: 650,
+        modelDisplayName: 'Claude Sonnet 4.5',
+        isExact: false,
+      },
+    ],
+    isRecentlyActive: false,
+    lastResponseAgeSeconds: 6300,
+    isExact: false,
+    averageTtftMs: null,
+    exactSampleCount: 0,
+  };
+
+  const payload = makePayload({
+    activeSession: { ...base.sessions[0]!, outputSpeed: s1Speed },
+    sessions: [
+      { ...base.sessions[0]!, outputSpeed: s1Speed },
+      { ...base.sessions[1]!, outputSpeed: s2Speed },
+    ],
+  });
+
+  // 1. Narrow sidebar places Output Speed between Current Session and Quota with compact sparkline by default
+  const narrowHtml = renderDashboard(payload, { ...createInitialUIState(420), isLoading: false });
+  assert.match(narrowHtml, /data-section="output-speed"/);
+  assert.ok(
+    narrowHtml.indexOf('data-section="sessions"') <
+      narrowHtml.indexOf('data-section="output-speed"') &&
+      narrowHtml.indexOf('data-section="output-speed"') <
+        narrowHtml.indexOf('data-section="quota"'),
+  );
+  assert.match(narrowHtml, />151<\/span>/);
+  assert.match(narrowHtml, /TTFT 9\.7s/);
+  assert.match(narrowHtml, /生成活跃 · 15s 前/);
+  assert.match(narrowHtml, /data-speed-sparkline/);
+  assert.doesNotMatch(narrowHtml, /data-speed-dot-chart/);
+
+  // 2. Expanding dot plot renders scatter dots + session summary button
+  const dotHtml = renderDashboard(payload, {
+    ...createInitialUIState(420),
+    isLoading: false,
+    showSpeedDotChart: true,
+  });
+  assert.match(dotHtml, /data-speed-dot-chart/);
+  assert.match(dotHtml, /data-dot-idx="2"/);
+  assert.match(dotHtml, /148 tok\/s/);
+  assert.match(dotHtml, /本会话 · 163 次/);
+  assert.doesNotMatch(dotHtml, /data-speed-sparkline/);
+
+  // 3. Wide view places narrow Output Speed inside left rail and follows clicked session selection
+  const wideDefaultHtml = renderDashboard(payload, {
+    ...createInitialUIState(1080),
+    isLoading: false,
+    showSpeedDotChart: true,
+  });
+  assert.ok(
+    wideDefaultHtml.indexOf('class="wide-col-left"') <
+      wideDefaultHtml.indexOf('data-section="output-speed"') &&
+      wideDefaultHtml.indexOf('data-section="output-speed"') <
+        wideDefaultHtml.indexOf('class="wide-col-right"'),
+  );
+  assert.match(wideDefaultHtml, />151<\/span>/);
+
+  const wideSelectedSecond = renderDashboard(payload, {
+    ...createInitialUIState(1080),
+    isLoading: false,
+    showSpeedDotChart: true,
+    selectedSessionId: base.sessions[1]!.conversationId,
+  });
+  assert.match(wideSelectedSecond, />~64<\/span>/);
+  assert.match(wideSelectedSecond, /Claude Sonnet 4\.5/);
+  assert.match(wideSelectedSecond, /本会话 · 7 次/);
+  assert.doesNotMatch(wideSelectedSecond, /TTFT 9\.7s/);
+  assert.match(wideSelectedSecond, /Fix SQLite read-only path/);
+
+  // 4. Collapsing output-speed shows compact inline summary and hides chart body
+  const collapsedHtml = renderOutputSpeedSection(
+    payload,
+    {
+      ...createInitialUIState(420),
+      isLoading: false,
+      collapsedSections: new Set(['output-speed']),
+    },
+    false,
+  );
+  assert.match(collapsedHtml, /is-collapsed/);
+  assert.match(collapsedHtml, /151/);
+  assert.match(collapsedHtml, /9\.7s/);
+  assert.doesNotMatch(collapsedHtml, /class="speed-body"/);
+
+  // 5. Sparkline & dot geometry + hover captions + speed hover tip
+  assert.equal(computeSparklinePoints(s1Speed.samples).length, 3);
+  const dotPts = computeSpeedDotPoints(s1Speed.samples);
+  assert.equal(dotPts.length, 3);
+  assert.equal(dotPts[2]!.isLatest, true);
+  assert.match(formatSparkSampleCaption(s1Speed.samples[2]!), /151 tok\/s · 436 · TTFT 9\.7s/);
+  assert.match(
+    formatDotSampleCaption(s1Speed.samples[2]!),
+    /151 tok\/s · 436 tokens · Gemini 4 Neon High/,
+  );
+
+  const speedTip = resolveHoverTip(payload, { ...createInitialUIState(420), isLoading: false }, 'speed');
+  assert.ok(speedTip);
+  const tipHtml = renderTipBubble(speedTip);
+  assert.match(tipHtml, /流式输出速度/);
+  assert.match(tipHtml, /近 5 分钟均值/);
+  assert.match(tipHtml, /本会话均值/);
+  assert.match(tipHtml, /平均首字延迟 \(TTFT\)/);
+
+  // 6. Empty speed state & XSS sanitization
+  const noSpeedPayload = makePayload({
+    activeSession: { ...base.sessions[0]!, outputSpeed: null },
+    sessions: [{ ...base.sessions[0]!, outputSpeed: null }],
+  });
+  const emptySpeedHtml = renderOutputSpeedSection(
+    noSpeedPayload,
+    { ...createInitialUIState(420), isLoading: false },
+    false,
+  );
+  assert.match(emptySpeedHtml, /当前会话暂无输出速度样本/);
+
+  const xssPayload = makePayload({
+    activeSession: {
+      ...base.sessions[0]!,
+      outputSpeed: {
+        ...s1Speed,
+        latestModelName: '<script>speedXss()</script>',
+      },
+    },
+    sessions: [
+      {
+        ...base.sessions[0]!,
+        outputSpeed: {
+          ...s1Speed,
+          latestModelName: '<script>speedXss()</script>',
+        },
+      },
+    ],
+  });
+  const xssHtml = renderOutputSpeedSection(
+    xssPayload,
+    { ...createInitialUIState(420), isLoading: false },
+    false,
+  );
+  assert.doesNotMatch(xssHtml, /<script>/i);
+  assert.match(xssHtml, /&lt;script&gt;speedXss\(\)&lt;\/script&gt;/);
 });

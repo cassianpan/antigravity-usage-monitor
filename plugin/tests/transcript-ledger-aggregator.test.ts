@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { aggregateUsage } from '../src/core/aggregator.ts';
+import { aggregateUsage, estimateSessionOutputSpeed } from '../src/core/aggregator.ts';
 import { ensurePrivateDir, savePrivateFileAtomic } from '../src/core/fsSafe.ts';
 import { UsageLedger } from '../src/core/ledger.ts';
 import { resolvePaths } from '../src/core/paths.ts';
@@ -331,4 +331,110 @@ test('ensurePrivateDir and savePrivateFileAtomic reject dangling symlinks in tar
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('estimateSessionOutputSpeed computes exact streaming metrics, MAD approximate fallback, and per-session isolation', () => {
+  const nowMs = Date.parse('2026-12-02T17:00:00Z');
+
+  // 1. Exact streaming telemetry: weighted avg across session vs recent 5m, plus TTFT mean
+  const exactRecords = [
+    {
+      timestampMs: nowMs - 20 * 60 * 1000,
+      model: 'gemini-4-neon-high',
+      inputTokens: 1000,
+      cacheReadTokens: 0,
+      outputTokens: 600,
+      streamingMs: 6000, // 100 tok/s
+      ttftMs: 1200,
+      conversationId: 'conv-exact',
+    },
+    {
+      timestampMs: nowMs - 2 * 60 * 1000,
+      model: 'gemini-4-neon-high',
+      inputTokens: 1000,
+      cacheReadTokens: 0,
+      outputTokens: 400,
+      streamingMs: 2000, // 200 tok/s
+      ttftMs: 800,
+      conversationId: 'conv-exact',
+    },
+    {
+      timestampMs: nowMs - 30 * 1000,
+      model: 'gemini-4-neon-high',
+      inputTokens: 1000,
+      cacheReadTokens: 0,
+      outputTokens: 600,
+      streamingMs: 2000, // 300 tok/s
+      ttftMs: 1000,
+      conversationId: 'conv-exact',
+    },
+  ];
+  const exactSpeed = estimateSessionOutputSpeed(exactRecords, nowMs);
+  assert.ok(exactSpeed);
+  assert.equal(exactSpeed.isExact, true);
+  assert.equal(exactSpeed.replyCount, 3);
+  assert.equal(exactSpeed.exactSampleCount, 3);
+  assert.equal(exactSpeed.isRecentlyActive, true);
+  assert.equal(exactSpeed.lastResponseAgeSeconds, 30);
+  // Session weighted: (600 + 400 + 600) / (6 + 2 + 2)s = 160 tok/s
+  assert.ok(Math.abs((exactSpeed.sessionTokPerSec ?? 0) - 160) < 1e-6);
+  // Recent 5m weighted: (400 + 600) / (2 + 2)s = 250 tok/s
+  assert.ok(Math.abs((exactSpeed.recent5mTokPerSec ?? 0) - 250) < 1e-6);
+  assert.ok(Math.abs((exactSpeed.displayTokPerSec ?? 0) - 250) < 1e-6);
+  assert.ok(Math.abs((exactSpeed.averageTtftMs ?? 0) - 1000) < 1e-6);
+  assert.equal(exactSpeed.samples.length, 3);
+  assert.equal(exactSpeed.samples[2].ttftMs, 1000);
+
+  // 2. Approximate fallback with per-model MAD outlier quarantine on an older session (> 1h ago)
+  const oldBase = nowMs - 3 * 3600 * 1000;
+  const approxRecords = [
+    { timestampMs: oldBase, model: 'claude-sonnet-4-5', inputTokens: 100, cacheReadTokens: 0, outputTokens: 120, conversationId: 'conv-old' },
+    { timestampMs: oldBase + 10_000, model: 'claude-sonnet-4-5', inputTokens: 100, cacheReadTokens: 0, outputTokens: 200, conversationId: 'conv-old' }, // 20 tok/s
+    { timestampMs: oldBase + 20_000, model: 'claude-sonnet-4-5', inputTokens: 100, cacheReadTokens: 0, outputTokens: 220, conversationId: 'conv-old' }, // 22 tok/s
+    { timestampMs: oldBase + 30_000, model: 'claude-sonnet-4-5', inputTokens: 100, cacheReadTokens: 0, outputTokens: 190, conversationId: 'conv-old' }, // 19 tok/s
+    { timestampMs: oldBase + 40_000, model: 'claude-sonnet-4-5', inputTokens: 100, cacheReadTokens: 0, outputTokens: 210, conversationId: 'conv-old' }, // 21 tok/s
+    { timestampMs: oldBase + 42_000, model: 'claude-sonnet-4-5', inputTokens: 100, cacheReadTokens: 0, outputTokens: 780, conversationId: 'conv-old' }, // 390 tok/s outlier -> quarantined
+  ];
+  const approxSpeed = estimateSessionOutputSpeed(approxRecords, nowMs);
+  assert.ok(approxSpeed);
+  assert.equal(approxSpeed.isExact, false);
+  assert.equal(approxSpeed.isRecentlyActive, false);
+  assert.equal(approxSpeed.recent5mTokPerSec, null);
+  assert.equal(approxSpeed.averageTtftMs, null);
+  // 390 tok/s spike should be dropped by MAD bound
+  assert.ok(approxSpeed.samples.every((s) => s.tokensPerSec < 100));
+  assert.equal(approxSpeed.displayTokPerSec, approxSpeed.sessionTokPerSec);
+
+  // 3. aggregateUsage attaches isolated outputSpeed per session without cross-session leakage
+  const agg = aggregateUsage({
+    records: [...exactRecords, ...approxRecords],
+    now: new Date(nowMs),
+    billingDay: 0,
+  });
+  const sExact = agg.sessions.find((s) => s.conversationId === 'conv-exact');
+  const sOld = agg.sessions.find((s) => s.conversationId === 'conv-old');
+  assert.ok(sExact?.outputSpeed);
+  assert.ok(sOld?.outputSpeed);
+  assert.equal(sExact.outputSpeed.isExact, true);
+  assert.equal(sExact.outputSpeed.replyCount, 3);
+  assert.equal(sOld.outputSpeed.isExact, false);
+  assert.equal(sOld.outputSpeed.recent5mTokPerSec, null);
+  assert.ok((sOld.outputSpeed.displayTokPerSec ?? 0) > 10 && (sOld.outputSpeed.displayTokPerSec ?? 0) < 50);
+
+  // 4. Cap samples at 120 while preserving total replyCount
+  const manyRecords = Array.from({ length: 150 }, (_, idx) => ({
+    timestampMs: nowMs - (150 - idx) * 5000,
+    model: 'gemini-4-neon-high',
+    inputTokens: 100,
+    cacheReadTokens: 0,
+    outputTokens: 300,
+    streamingMs: 2000,
+    conversationId: 'conv-many',
+  }));
+  const cappedSpeed = estimateSessionOutputSpeed(manyRecords, nowMs);
+  assert.ok(cappedSpeed);
+  assert.equal(cappedSpeed.replyCount, 150);
+  assert.equal(cappedSpeed.samples.length, 120);
+  assert.equal(cappedSpeed.samples[0].id, 0);
+  assert.equal(cappedSpeed.samples[119].id, 119);
 });
