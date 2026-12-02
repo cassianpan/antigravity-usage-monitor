@@ -7,6 +7,20 @@
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-02
+
+### 修复与优化
+
+- **修复通知权限回调触发 Swift 6 隔离断言启动崩溃（#7）**
+  - 将 `UNUserNotificationCenter.getNotificationSettings` 回调收敛至 `nonisolated` 辅助方法，避免在非主线程回调队列上触发 `_dispatch_assert_queue_fail`（`SIGTRAP`）。
+- **加固 Antigravity 插件升级、防版本错位与静默同步**
+  - `server.mjs` 启动时冻结本进程对应的 `app.html` 与磁盘启动版本（保留 `AUM_PLUGIN_APP_HTML` 开发热读），杜绝升级后「旧进程 + 新 UI」错位；当磁盘 `plugin.json` 版本变化时在插件看板顶部提示前往 MCP Servers 点击 **Restart** 或按 **`⌘R`** 生效。
+  - `AntigravityPluginInstaller` 覆盖插件目录时优先使用 macOS 原生 `RENAME_SWAP` 单步原子交换（不支持时回退备份两步 `rename`），配合 `startUninstallWatchdog` 的 `500ms` 二次复核防抖，避免升级空窗误触发卸载退出。
+  - macOS 客户端启动时自动静默同步已安装且版本低于内置包的插件（带防降级与操作互斥保护）。
+- **补齐 `fnm` / `mise` Node.js 探测、绝对路径绑定与设置窗口防裁切**
+  - `locateNodeBinary()` 补齐 `~/Library/Application Support/fnm`、`~/.local/share/fnm`、`~/.local/share/mise` 等路径，改用 SemVer 数值降序并跳过临时 `fnm_multishells` 路径，在干净环境下校验 Node.js 20+ 可独立执行；安装落盘时向 `mcp_config.json` 注入稳定 Node 绝对路径并在「设置 › 通用」巡检失效路径。
+  - 设置窗口开启垂直滚动条并增高至 `520px`，解决告警条与更新反馈同时显示时底部文案被截断的问题。
+
 ## [0.3.0] - 2026-12-02
 
 ### 新增

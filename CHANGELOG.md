@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-02
+
+### Fixed & Improved
+
+- **Fixed Swift 6 MainActor isolation crash on launch (#7)**
+  - Moves the `UNUserNotificationCenter.getNotificationSettings` callback into a `nonisolated` helper so callbacks on UserNotifications' background queue no longer trigger `_dispatch_assert_queue_fail` (`SIGTRAP`).
+- **Hardened Antigravity plugin upgrades, version-skew protection & silent sync**
+  - Freezes the matching `app.html` and boot `plugin.json` version in memory at MCP server startup (preserving `AUM_PLUGIN_APP_HTML` dev hot-read) to eliminate old-server + new-UI skew, and surfaces a non-blocking top banner whenever the on-disk plugin version changes.
+  - Uses macOS native single-syscall `RENAME_SWAP` in `AntigravityPluginInstaller.installOrUpdate()` (falling back to two-step backup swap on `ENOTSUP`) paired with a `500ms` confirmation re-check in `startUninstallWatchdog`.
+  - Automatically syncs an already-installed plugin in the background when the macOS app launches with a newer bundled plugin (with downgrade protection and operation serialization).
+- **Improved `fnm` / `mise` Node.js discovery, absolute path binding & Settings layout**
+  - Expands `locateNodeBinary()` to cover `~/Library/Application Support/fnm`, `~/.local/share/fnm`, and `~/.local/share/mise`, sorts versioned installs by numeric SemVer descending while skipping ephemeral `fnm_multishells` paths, validates standalone execution (`>= 20`), injects the resolved stable Node path into the installed `mcp_config.json`, and flags broken configured paths in Settings.
+  - Enables vertical scroll indicators and increases Settings window height to `520px` so warnings and plugin update feedback are never clipped.
+
 ## [0.3.0] - 2026-12-02
 
 ### Added

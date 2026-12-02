@@ -1,6 +1,6 @@
 {
   "name": "antigravity-usage-monitor-plugin",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "type": "module",
   "description": "Cross-platform Antigravity Usage Monitor MCP App plugin server",
