@@ -17,7 +17,7 @@ enum VersionedJSONLoadResult<Payload: Sendable>: Sendable {
 }
 
 /// Shared versioned, symlink-safe, atomic `0600` JSON file persistence helper
-/// used by `UsageLedger`, `QuotaEstimator`, and `SafetyAuditMonitor`.
+/// used by `UsageLedger` and `QuotaEstimator`.
 enum VersionedJSONFileStore {
     private struct VersionProbe: Decodable {
         let version: Int

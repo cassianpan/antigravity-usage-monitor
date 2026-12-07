@@ -1,4 +1,4 @@
-import type { Currency, Language, Stage1ReasonItem } from './types';
+import type { Currency, Language } from './types';
 
 const FALLBACK_CNY_RATE = 7.2;
 const MAX_SAFE_SECONDS = 4_503_599_627_370_496;
@@ -290,34 +290,6 @@ export function formatClockHHMM(timestampMs: number, includeDate = false): strin
   const mo = String(d.getMonth() + 1).padStart(2, '0');
   const da = String(d.getDate()).padStart(2, '0');
   return `${mo}/${da} ${hh}:${mm}`;
-}
-
-export function normalizeStage1Reason(
-  item: Stage1ReasonItem,
-): { reason: string; count: number | null } {
-  if (typeof item === 'string') {
-    return { reason: item, count: null };
-  }
-  if (Array.isArray(item)) {
-    const count =
-      typeof item[1] === 'number' && Number.isFinite(item[1]) ? item[1] : null;
-    return { reason: String(item[0] ?? ''), count };
-  }
-  if (item && typeof item === 'object') {
-    const reason =
-      'reason' in item
-        ? String(item.reason ?? '')
-        : 'label' in item
-          ? String(item.label ?? '')
-          : '';
-    const rawCount = 'count' in item ? item.count : null;
-    const count =
-      typeof rawCount === 'number' && Number.isFinite(rawCount)
-        ? rawCount
-        : null;
-    return { reason, count };
-  }
-  return { reason: '', count: null };
 }
 
 /**

@@ -7,6 +7,18 @@
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-07
+
+### 移除
+
+- **下架临时「后台安全审查额外损耗」监控模块（#16）**
+  - 随着 Antigravity 服务端已停止触发后台安全审查链路（`agy_tool_safety` / `sir_flash_lite` / `severe_internal_risks_agy`），按原定计划整体移除 macOS 客户端与 Antigravity 插件中的日志轮询解析器、面板「后台审查损耗」区块、菜单栏 `AUDIT` 列及对应设置项。
+  - 插件 MCP 工具 `get_quota_and_audit` 精简更名为 `get_quota`（服务端同时兼容旧名称调用），MCP App 资源 URI 升级为 `dashboard-v7.html`。
+  - **遗留本地账本清理提示**：旧版本生成的安全审查纯数字账本文件 `usage-monitor-safety-audit-v1.json` 已不再读写，可按需手动删除以释放磁盘空间：
+    - macOS 客户端：`rm -f ~/Library/Application\ Support/AntigravityUsageMonitor/usage-monitor-safety-audit-v1.json`
+    - 插件（macOS / Linux）：`rm -f ~/.gemini/antigravity/plugin_data/antigravity-usage-monitor/usage-monitor-safety-audit-v1.json ~/.gemini/antigravity/plugin-data/antigravity-usage-monitor/usage-monitor-safety-audit-v1.json`
+    - 插件（Windows PowerShell）：`Remove-Item -ErrorAction SilentlyContinue "$env:USERPROFILE\.gemini\antigravity\plugin_data\antigravity-usage-monitor\usage-monitor-safety-audit-v1.json", "$env:USERPROFILE\.gemini\antigravity\plugin-data\antigravity-usage-monitor\usage-monitor-safety-audit-v1.json"`
+
 ## [0.3.2] - 2026-12-02
 
 ### 新增与修复

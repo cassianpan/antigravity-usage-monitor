@@ -26,7 +26,6 @@ import {
   resolveHoverTip,
 } from './render';
 import type {
-  AuditWindowKey,
   CollapsibleSectionId,
   DashboardPayload,
   Language,
@@ -45,7 +44,6 @@ const TIP_MARGIN_PX = 10;
 
 const COLLAPSIBLE_IDS = new Set<CollapsibleSectionId>([
   'quota',
-  'safety-audit',
   'output-speed',
   'spend',
   'models',
@@ -109,10 +107,6 @@ function isDashboardPeriodKey(v: unknown): v is 'month' | 'week' | 'today' {
 
 function normalizeDashboardPeriod(v: unknown): PeriodKey {
   return isDashboardPeriodKey(v) ? v : 'month';
-}
-
-function isAuditWindowKey(v: unknown): v is AuditWindowKey {
-  return v === '5h' || v === 'today' || v === 'week';
 }
 
 function inferLanguageFromLocale(locale: string | undefined): Language {
@@ -357,9 +351,6 @@ function mount(): void {
     state.errorMessage = null;
     if (!preserveLocalTabs) {
       state.period = normalizeDashboardPeriod(next.selectedPeriod);
-      if (isAuditWindowKey(next.safetyAudit.selectedWindow)) {
-        state.auditWindow = next.safetyAudit.selectedWindow;
-      }
       if (Array.isArray(next.preferences.collapsedSections)) {
         state.collapsedSections = new Set(
           next.preferences.collapsedSections.filter(isCollapsibleSectionId),
@@ -402,7 +393,7 @@ function mount(): void {
   }
 
   const app = new App(
-    { name: 'Antigravity Usage Monitor', version: '0.3.2' },
+    { name: 'Antigravity Usage Monitor', version: '0.3.3' },
     {},
   );
 
@@ -441,7 +432,6 @@ function mount(): void {
       const currentViewMode = payload?.viewMode ?? 'dashboard';
       const args: Record<string, unknown> = {
         period: state.period,
-        auditWindow: state.auditWindow,
         forceRescan,
         viewMode: currentViewMode,
       };
@@ -478,7 +468,6 @@ function mount(): void {
         name: 'app_refresh_data',
         arguments: {
           period: state.period,
-          auditWindow: state.auditWindow,
           forceRescan: false,
           viewMode: 'dashboard',
         },
@@ -528,9 +517,6 @@ function mount(): void {
       const rec = args as Record<string, unknown>;
       if (isDashboardPeriodKey(rec.period)) {
         state.period = rec.period;
-      }
-      if (isAuditWindowKey(rec.auditWindow)) {
-        state.auditWindow = rec.auditWindow;
       }
     }
     if (!payload) {
@@ -794,14 +780,6 @@ function mount(): void {
         }
         break;
       }
-      case 'set-audit-window': {
-        const nextWin = actionEl.dataset.auditWindow;
-        if (isAuditWindowKey(nextWin) && nextWin !== state.auditWindow) {
-          state.auditWindow = nextWin;
-          render();
-        }
-        break;
-      }
       case 'toggle-sessions':
       case 'toggle-aux-picker': {
         const nextOpen = !(state.auxPickerOpen || state.sessionsExpanded);
@@ -903,7 +881,6 @@ function mount(): void {
           const persistArgs: Record<string, unknown> = {
             collapsedSections: Array.from(state.collapsedSections),
             period: state.period,
-            auditWindow: state.auditWindow,
             viewMode: currentViewMode,
           };
           if (

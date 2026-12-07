@@ -6,15 +6,12 @@ export type ViewMode =
 
 export type PeriodKey = '5h' | 'today' | 'week' | 'month' | 'all';
 
-export type AuditWindowKey = '5h' | 'today' | 'week';
-
 export type Language = 'zh' | 'en';
 
 export type Currency = 'USD' | 'CNY';
 
 export type CollapsibleSectionId =
   | 'quota'
-  | 'safety-audit'
   | 'output-speed'
   | 'spend'
   | 'models'
@@ -168,48 +165,6 @@ export interface SessionUsagePayload {
   outputSpeed?: SessionOutputSpeedPayload | null;
 }
 
-export type Stage1ReasonItem =
-  | { reason: string; count: number }
-  | { label: string; count: number }
-  | [string, number]
-  | string;
-
-export interface SafetyAuditWindowPayload {
-  window: AuditWindowKey;
-  stage1Total: number;
-  stage1Triggered: number;
-  stage2Calls: number;
-  stage2Failed?: number;
-  stage2FailByKind?: Record<string, number>;
-  stage2InputChars?: number;
-  stage2AvgChars?: number;
-  stage3Calls: number;
-  stage3Failed?: number;
-  stage3FalsePositives: number;
-  stage3InputChars?: number;
-  stage3AvgChars: number;
-  estimatedInputTokens: number;
-  estimatedExtraCostUSD: number;
-  stage3ExtraCostUSD?: number;
-  hiddenShare: number;
-  hiddenShareS3?: number;
-  burnMultiplier: number | null;
-  uncachedInputRatio?: number | null;
-  rateLimit429Count: number;
-  stage3ParentFallbackCalls: number;
-  totalBlockedSeconds: number;
-  topStage1Reasons: Stage1ReasonItem[];
-}
-
-export interface SafetyAuditPayload {
-  available: boolean;
-  shouldDisplay: boolean;
-  selectedWindow: AuditWindowKey;
-  lastStage3At?: string | null;
-  lastStage3Chars?: number;
-  windows: Record<AuditWindowKey, SafetyAuditWindowPayload>;
-}
-
 export interface RunningAgentsPayload {
   available: boolean;
   totalCount: number;
@@ -233,13 +188,11 @@ export interface DashboardPayload {
   dailyTrend: DailyTrendPointPayload[];
   activeSession: SessionUsagePayload | null;
   sessions: SessionUsagePayload[];
-  safetyAudit: SafetyAuditPayload;
   runningAgents: RunningAgentsPayload;
 }
 
 export interface UIState {
   period: PeriodKey;
-  auditWindow: AuditWindowKey;
   sessionQuery: string;
   narrowSessionQuery: string;
   onlyRunningSessions: boolean;

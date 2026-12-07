@@ -107,7 +107,7 @@
 
 ### Antigravity 插件 · MCP App（macOS / Windows / Linux）
 
-无需脱离 IDE，直接在 Antigravity 左侧栏全屏页、右侧辅助面板 `+` 菜单和对话内联卡片中查看配额、周期花费、缓存命中率、**Thinking Token 占比**、**Orchestrator 子模型拆价**、单会话估算开销与后台审查损耗（需本机具备 **Node.js 20+**，推荐 **22.5+** 启用内置只读 `node:sqlite`）：
+无需脱离 IDE，直接在 Antigravity 左侧栏全屏页、右侧辅助面板 `+` 菜单和对话内联卡片中查看配额、周期花费、缓存命中率、**Thinking Token 占比**、**Orchestrator 子模型拆价**与单会话估算开销（需本机具备 **Node.js 20+**，推荐 **22.5+** 启用内置只读 `node:sqlite`）：
 
 - **macOS（客户端离线一键安装与静默同步）**：打开菜单栏客户端「**设置 › 通用 › Antigravity 插件**」，点击「**安装插件**」即可离线部署并自动绑定本机可用的 Node.js 20+（兼容 Homebrew / `fnm` / `mise` / `nvm` / `Volta`）。后续升级客户端时已安装的插件会自动静默同步，看板顶部会提示重启 MCP Server 或按 `⌘R` 切换至新版本。
 - **Windows / Linux / 手动安装**：前往 [GitHub Releases](https://github.com/cassianpan/antigravity-usage-monitor/releases/latest) 下载 `AntigravityUsageMonitor-Plugin-<version>.zip`，解压至：
@@ -172,7 +172,6 @@ codesign --force --deep --sign "<你的证书名称>" "/Applications/Antigravity
 | **本地消耗统计** | `~/.gemini/antigravity/brain/**/transcript.jsonl` | 新增输入 / 缓存命中 / 输出 Token、缓存命中率、模型分布、API 等效估算费用 |
 | **会话遥测增强** | `~/.gemini/antigravity/conversations/<id>.db`（只读 `gen_metadata`） | 仅提取数值与模型枚举（`thinkingTokens`、`ttftMs`、`streamingMs`、真实子模型），绝不读取对话正文；缺失时静默回退 `transcript.jsonl` |
 | **运行中 Agent** | 本地 SQLite `conversation_summaries.db`（只读） | 顶层运行中会话数、任务标题与子 Agent 计数 |
-| **后台审查损耗** | `~/Library/Logs/Antigravity/language_server.log` 与 CLI/ACP 日志（只读） | 临时只读观测功能，待官方修复后将整体移除 |
 | **抓包 / 凭据读取** | **无** | 零抓包、零未公开 HTTP 接口、零 Keychain 与 OAuth 凭据访问 |
 
 **免责声明**：本项目为非官方独立开源工具，按 MIT 协议以“现状（AS IS）”提供，与 Google 无任何关联。本工具不提取、不代理、不复用任何 OAuth Token，也不代发任何模型推理请求，官方配额快照均由用户本机官方 `agy` CLI 通过 `statusLine` 机制生成。请在使用任何第三方伴生工具时自行遵守服务提供商的相关服务条款（ToS）。

@@ -56,15 +56,6 @@ struct PanelView: View {
                             panelDivider
                         }
 
-                        if store.shouldDisplaySafetyAuditSection {
-                            SafetyAuditSectionView(
-                                store: store,
-                                preferences: preferences,
-                                tipCenter: tipCenter
-                            )
-                            panelDivider
-                        }
-
                         if preferences.showEstimatedOutputSpeed && preferences.contextSectionDensity != .hidden {
                             OutputSpeedSectionView(
                                 store: store,

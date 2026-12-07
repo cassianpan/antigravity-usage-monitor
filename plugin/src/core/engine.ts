@@ -1,5 +1,4 @@
 import type {
-  AuditWindowKey,
   DashboardPayload,
   PeriodKey,
   Preferences,
@@ -16,13 +15,11 @@ import { readRegularFileLimited } from './fsSafe.ts';
 import { UsageLedger } from './ledger.ts';
 import { resolvePaths, type PathResolverOptions, type ResolvedPaths } from './paths.ts';
 import { PreferencesStore, type PreferencesPatch } from './preferences.ts';
-import { isGemini4Model } from './pricing.ts';
 import { QuotaEvaluator } from './quota.ts';
 import { inspectRunningAgents } from './runningAgents.ts';
-import { SafetyAuditMonitor } from './safetyAudit.ts';
 import { TranscriptIndex } from './transcript.ts';
 
-export const PLUGIN_VERSION = '0.3.2';
+export const PLUGIN_VERSION = '0.3.3';
 
 function readLegacyCalibrationPriorCostUSD(
   calibrationPath: string | null,
@@ -56,7 +53,6 @@ function readLegacyCalibrationPriorCostUSD(
 export interface BuildDashboardOptions {
   viewMode: ViewMode;
   selectedPeriod?: PeriodKey;
-  auditWindow?: AuditWindowKey;
   forceRescan?: boolean;
   conversationId?: string;
   sessionLimit?: number;
@@ -68,7 +64,6 @@ export class UsageMonitorEngine {
   private readonly ledger: UsageLedger;
   private readonly transcriptIndex: TranscriptIndex;
   private readonly quotaEvaluator: QuotaEvaluator;
-  private readonly safetyAuditMonitor: SafetyAuditMonitor;
   private readonly preferencesStore: PreferencesStore;
   private telemetryReaderInitialized = false;
 
@@ -97,12 +92,6 @@ export class UsageMonitorEngine {
       this.ledger,
     );
     this.quotaEvaluator = new QuotaEvaluator({ platform: this.paths.platform });
-    this.safetyAuditMonitor = new SafetyAuditMonitor({
-      desktopLogCandidates: this.paths.desktopLogCandidates,
-      cliLogDir: this.paths.cliLogDir,
-      ledgerPath: this.paths.pluginSafetyAuditPath,
-      legacyReadOnlyPath: this.paths.legacyMacSafetyAuditPath,
-    });
     this.preferencesStore = new PreferencesStore(this.paths.preferencesPath, {
       macPlistPath: this.paths.legacyMacPlistPath,
       platform: this.paths.platform,
@@ -124,8 +113,6 @@ export class UsageMonitorEngine {
     const defaultPeriod: PeriodKey =
       options.viewMode === 'dashboard' ? (macDefaults?.spendTab ?? 'month') : 'today';
     const selectedPeriod: PeriodKey = options.selectedPeriod ?? defaultPeriod;
-    const auditWindow: AuditWindowKey =
-      options.auditWindow ?? macDefaults?.safetyAuditTab ?? 'today';
 
     if (!this.telemetryReaderInitialized) {
       this.telemetryReaderInitialized = true;
@@ -180,25 +167,6 @@ export class UsageMonitorEngine {
       focusConversationId: options.conversationId ?? null,
     });
 
-    const hasGemini4Usage =
-      isGemini4Model(quotaCtx.activeModelName) ||
-      agg.modelsByPeriod.today.some((m) => isGemini4Model(m.modelId)) ||
-      agg.modelsByPeriod.week.some((m) => isGemini4Model(m.modelId));
-
-    const safetyAudit = this.safetyAuditMonitor.refresh({
-      now,
-      selectedWindow: auditWindow,
-      officialFiveHourResetMs: quotaCtx.primaryFiveHourResetMs,
-      officialWeeklyResetMs: quotaCtx.primaryWeeklyResetMs,
-      visiblePeriods: {
-        '5h': agg.periods['5h'],
-        today: agg.periods.today,
-        week: agg.periods.week,
-      },
-      hasGemini4Usage,
-      forceRescan: options.forceRescan,
-    });
-
     return {
       schemaVersion: 1,
       pluginVersion: PLUGIN_VERSION,
@@ -213,7 +181,6 @@ export class UsageMonitorEngine {
       dailyTrend: agg.dailyTrend,
       activeSession: agg.activeSession,
       sessions: agg.sessions,
-      safetyAudit,
       runningAgents: agentInfo.runningAgents,
     };
   }
@@ -255,22 +222,6 @@ export function formatSummaryText(payload: DashboardPayload): string {
       zh
         ? '官方配额：未检测到本地 statusLine 快照（仅读取本地文件，未修改任何配置）。'
         : 'Official quota: no local statusLine snapshot detected (strictly read-only).',
-    );
-  }
-
-  if (payload.safetyAudit.shouldDisplay) {
-    const w = payload.safetyAudit.windows[payload.safetyAudit.selectedWindow];
-    const extra = formatMoney(w.estimatedExtraCostUSD, cur, rate);
-    const mult =
-      w.burnMultiplier !== null
-        ? `${w.burnMultiplier >= 10 ? w.burnMultiplier.toFixed(1) : w.burnMultiplier.toFixed(2)}×`
-        : w.estimatedExtraCostUSD > 0
-          ? `+${extra}`
-          : '-';
-    lines.push(
-      zh
-        ? `后台安全审查（${w.window}）：额外估算 ${extra}，燃烧倍率 ${mult}，S2 ${w.stage2Calls} 次 / S3 ${w.stage3Calls} 次，429 限流 ${w.rateLimit429Count} 次。`
-        : `Background safety audit (${w.window}): est. extra ${extra}, burn multiplier ${mult}, S2 ${w.stage2Calls} / S3 ${w.stage3Calls}, 429s ${w.rateLimit429Count}.`,
     );
   }
 
@@ -319,10 +270,8 @@ export function formatSessionText(payload: DashboardPayload): string {
   return lines.join('\n');
 }
 
-export function formatQuotaAndAuditText(payload: DashboardPayload): string {
+export function formatQuotaText(payload: DashboardPayload): string {
   const zh = payload.preferences.language === 'zh';
-  const cur = payload.preferences.currency;
-  const rate = payload.preferences.cnyRate;
   const lines: string[] = [];
 
   if (payload.officialQuota.hasSnapshot) {
@@ -349,34 +298,6 @@ export function formatQuotaAndAuditText(payload: DashboardPayload): string {
       zh
         ? `未检测到本地 statusLine 快照。可手动配置只读桥接：${payload.officialQuota.setupHintCommand}`
         : `No local statusLine snapshot found. Configure a read-only bridge: ${payload.officialQuota.setupHintCommand}`,
-    );
-  }
-
-  const w = payload.safetyAudit.windows[payload.safetyAudit.selectedWindow];
-  if (payload.safetyAudit.shouldDisplay) {
-    const extra = formatMoney(w.estimatedExtraCostUSD, cur, rate);
-    const mult =
-      w.burnMultiplier !== null
-        ? `${w.burnMultiplier >= 10 ? w.burnMultiplier.toFixed(1) : w.burnMultiplier.toFixed(2)}×`
-        : w.estimatedExtraCostUSD > 0
-          ? `+${extra}`
-          : '-';
-    const s3FailPart =
-      (w.stage3Failed ?? 0) > 0
-        ? zh
-          ? `，失败 ${w.stage3Failed}`
-          : `, ${w.stage3Failed} failed`
-        : '';
-    lines.push(
-      zh
-        ? `后台安全审查（${w.window}）：S1 ${w.stage1Triggered}/${w.stage1Total} 触发，S2 ${w.stage2Calls} 次（失败 ${w.stage2Failed ?? 0}），S3 ${w.stage3Calls} 次（误报 ${w.stage3FalsePositives}${s3FailPart}，均长 ${w.stage3AvgChars} 字符），额外估算 ${extra}（燃烧倍率 ${mult}），429 限流 ${w.rateLimit429Count} 次，阻塞 ${w.totalBlockedSeconds.toFixed(1)}s。`
-        : `Safety audit (${w.window}): S1 ${w.stage1Triggered}/${w.stage1Total} triggered, S2 ${w.stage2Calls} (${w.stage2Failed ?? 0} failed), S3 ${w.stage3Calls} (FP ${w.stage3FalsePositives}${s3FailPart}, avg ${w.stage3AvgChars} chars), est. extra ${extra} (${mult}), 429s ${w.rateLimit429Count}, blocked ${w.totalBlockedSeconds.toFixed(1)}s.`,
-    );
-  } else {
-    lines.push(
-      zh
-        ? '后台安全审查：当前未检测到审查日志事件。'
-        : 'Safety audit: no background safety audit events detected.',
     );
   }
 

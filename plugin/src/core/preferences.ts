@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type {
-  AuditWindowKey,
   CollapsibleSectionId,
   Currency,
   Language,
@@ -13,7 +12,6 @@ import { loadVersionedJson, savePrivateFileAtomic } from './fsSafe.ts';
 
 const VALID_COLLAPSIBLE_SECTIONS = new Set<CollapsibleSectionId>([
   'quota',
-  'safety-audit',
   'output-speed',
   'spend',
   'models',
@@ -51,7 +49,6 @@ export interface MacAppDefaults {
   savedFullWeekCostUSD: number | null;
   savedFullWeekTokens: number | null;
   spendTab?: MacSpendTab | null;
-  safetyAuditTab?: AuditWindowKey | null;
 }
 
 interface PreferencesFile {
@@ -187,14 +184,6 @@ export function parseMacAppDefaultsObject(
     spendTab = rawSpendTab;
   }
 
-  let safetyAuditTab: AuditWindowKey | null = null;
-  const rawAuditTab = obj['panel.safetyAuditTab'];
-  if (rawAuditTab === 'fiveHour') {
-    safetyAuditTab = '5h';
-  } else if (rawAuditTab === 'today' || rawAuditTab === 'week') {
-    safetyAuditTab = rawAuditTab;
-  }
-
   if (
     billingDay === null &&
     currency === null &&
@@ -202,8 +191,7 @@ export function parseMacAppDefaultsObject(
     cnyRate === null &&
     savedFullWeekCostUSD === null &&
     savedFullWeekTokens === null &&
-    spendTab === null &&
-    safetyAuditTab === null
+    spendTab === null
   ) {
     return null;
   }
@@ -218,9 +206,6 @@ export function parseMacAppDefaultsObject(
   };
   if (spendTab !== null) {
     out.spendTab = spendTab;
-  }
-  if (safetyAuditTab !== null) {
-    out.safetyAuditTab = safetyAuditTab;
   }
   return out;
 }
