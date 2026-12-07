@@ -3,21 +3,16 @@ import {
   escapeHtml,
   extractSessionNeedle,
   formatClockHHMM,
-  formatCompactChars,
   formatCompactTokens,
   formatCountdown,
-  formatDuration,
   formatMoney,
   formatMoneyCompact,
-  formatMultiplier,
   formatPercent,
   formatRelativeTime,
   formatTtftMs,
-  normalizeStage1Reason,
   safeFinite,
 } from './format';
 import type {
-  AuditWindowKey,
   CollapsibleSectionId,
   Currency,
   DailyTrendPointPayload,
@@ -28,7 +23,6 @@ import type {
   PeriodKey,
   PeriodSummaryPayload,
   QuotaBucketPayload,
-  SafetyAuditWindowPayload,
   SessionOutputSpeedPayload,
   SessionSortKey,
   SessionUsagePayload,
@@ -150,12 +144,10 @@ function isSectionCollapsed(state: UIState, id: CollapsibleSectionId): boolean {
 }
 
 const PERIOD_ORDER: PeriodKey[] = ['month', 'week', 'today'];
-const AUDIT_WINDOW_ORDER: AuditWindowKey[] = ['5h', 'today', 'week'];
 
 export function createInitialUIState(viewportWidth = 400): UIState {
   return {
     period: 'month',
-    auditWindow: 'today',
     sessionQuery: '',
     narrowSessionQuery: '',
     onlyRunningSessions: false,
@@ -221,17 +213,6 @@ function periodShortLabel(key: PeriodKey, zh: boolean): string {
   }
 }
 
-function auditWindowLabel(key: AuditWindowKey, zh: boolean): string {
-  switch (key) {
-    case '5h':
-      return '5h';
-    case 'today':
-      return zh ? '今日' : 'Today';
-    case 'week':
-      return zh ? '本周' : 'Week';
-  }
-}
-
 function getPeriodSummary(
   payload: DashboardPayload,
   key: PeriodKey,
@@ -240,17 +221,6 @@ function getPeriodSummary(
     payload.periods[key] ??
     payload.periods[payload.selectedPeriod] ??
     payload.periods.today
-  );
-}
-
-function getAuditWindow(
-  payload: DashboardPayload,
-  key: AuditWindowKey,
-): SafetyAuditWindowPayload {
-  return (
-    payload.safetyAudit.windows[key] ??
-    payload.safetyAudit.windows[payload.safetyAudit.selectedWindow] ??
-    payload.safetyAudit.windows.today
   );
 }
 
@@ -728,250 +698,6 @@ function renderQuotaSection(
       </button>
     </div>
     ${bodyHtml}
-  </section>`;
-}
-
-function formatAuditFailureBreakdown(
-  byKind: Record<string, number> | undefined,
-  zh: boolean,
-): string {
-  if (!byKind) return '';
-  const ordered: Array<[string, string, string]> = [
-    ['429', '429', '429'],
-    ['5xx', '5xx', '5xx'],
-    ['4xx', '4xx', '4xx'],
-    ['timeout', '超时', 'timeout'],
-    ['unmarshal', '解析', 'unmarshal'],
-    ['canceled', '取消', 'canceled'],
-    ['other', '其他', 'other'],
-  ];
-  const parts: string[] = [];
-  for (const [key, zhLabel, enLabel] of ordered) {
-    const count = Math.round(safeFinite(byKind[key]));
-    if (count > 0) {
-      parts.push(`${zh ? zhLabel : enLabel} ${count}`);
-    }
-  }
-  return parts.join(' · ');
-}
-
-function formatAuditMultiplier(
-  win: SafetyAuditWindowPayload,
-  hasCloudOverhead: boolean,
-  currency: Currency,
-  cnyRate: number,
-): string {
-  if (!hasCloudOverhead) return '1.00×';
-  if (win.burnMultiplier !== null && Number.isFinite(win.burnMultiplier)) {
-    return formatMultiplier(win.burnMultiplier);
-  }
-  return `+${formatMoneyCompact(win.estimatedExtraCostUSD, currency, cnyRate)}`;
-}
-
-function renderSafetyAuditSection(
-  payload: DashboardPayload,
-  state: UIState,
-): string {
-  if (!payload.safetyAudit.shouldDisplay) {
-    return '';
-  }
-  const lang = payload.preferences.language;
-  const zh = lang === 'zh';
-  const currency = payload.preferences.currency;
-  const cnyRate = payload.preferences.cnyRate;
-  const win = getAuditWindow(payload, state.auditWindow);
-
-  const switcherHtml = `<div class="seg" role="tablist" aria-label="${escapeHtml(
-    zh ? '审查时间窗口' : 'Safety audit window',
-  )}">${AUDIT_WINDOW_ORDER.map(
-    (k) =>
-      `<button type="button" class="seg-btn${k === state.auditWindow ? ' active' : ''}" data-action="set-audit-window" data-audit-window="${k}" aria-pressed="${k === state.auditWindow}">${escapeHtml(
-        auditWindowLabel(k, zh),
-      )}</button>`,
-  ).join('')}</div>`;
-
-  const rate429Count = Math.max(0, Math.round(safeFinite(win.rateLimit429Count)));
-  const fallbackCount = Math.max(0, Math.round(safeFinite(win.stage3ParentFallbackCalls)));
-  const s3Calls = Math.max(0, Math.round(safeFinite(win.stage3Calls)));
-  const s3Failed = Math.max(0, Math.round(safeFinite(win.stage3Failed)));
-  const s3Completed = Math.max(0, s3Calls - s3Failed);
-  const s2Calls = Math.max(0, Math.round(safeFinite(win.stage2Calls)));
-  const s2AvgChars = Math.max(
-    0,
-    Math.round(
-      safeFinite(
-        win.stage2AvgChars ??
-          (s2Calls > 0 && typeof win.stage2InputChars === 'number'
-            ? Math.floor(win.stage2InputChars / s2Calls)
-            : 0),
-      ),
-    ),
-  );
-  const s3FP = Math.max(0, Math.round(safeFinite(win.stage3FalsePositives)));
-  const fpPctInt = s3Completed > 0 ? Math.round(clamp01(s3FP / s3Completed) * 100) : null;
-  const s3AvgChars = Math.max(0, Math.round(safeFinite(win.stage3AvgChars)));
-  const blockedSeconds = Math.max(0, safeFinite(win.totalBlockedSeconds));
-  const blocked = formatDuration(blockedSeconds, lang);
-  const hasCloudOverhead = s2Calls > 0 || s3Calls > 0 || rate429Count > 0;
-
-  const hiddenShare = clamp01(win.hiddenShare);
-  const sharePctInt = Math.round(hiddenShare * 100);
-  const multDisplay = formatAuditMultiplier(win, hasCloudOverhead, currency, cnyRate);
-
-  const sevLevel: LevelKey = !hasCloudOverhead
-    ? 'safe'
-    : rate429Count > 0 || fallbackCount > 0 || hiddenShare >= 0.35
-      ? 'crit'
-      : hiddenShare >= 0.15 || s3Calls > 0
-        ? 'warn'
-        : 'safe';
-
-  const multClass = `lvl-${sevLevel}`;
-  const dotClass =
-    sevLevel === 'crit'
-      ? 'live-dot live-dot-danger'
-      : sevLevel === 'warn'
-        ? 'live-dot live-dot-warn'
-        : 'live-dot';
-
-  const alert429 =
-    rate429Count > 0
-      ? `<span class="alert-429-mark mono" data-tip-key="audit" data-tip-align="trailing">429×${rate429Count}</span>`
-      : '';
-
-  const reasons = (win.topStage1Reasons ?? [])
-    .map(normalizeStage1Reason)
-    .filter((r) => r.reason.length > 0)
-    .slice(0, 4);
-
-  const reasonsText =
-    reasons.length > 0
-      ? `${zh ? '高频触发：' : 'Top triggers: '}${reasons
-          .map((r) =>
-            r.count !== null ? `${r.reason} (${Math.round(r.count)})` : r.reason,
-          )
-          .join(' · ')}`
-      : '';
-
-  const reasonsHtml = reasonsText
-    ? `<div class="audit-reasons-line">${escapeHtml(reasonsText)}</div>`
-    : '';
-
-  const costStr = `+${formatMoney(win.estimatedExtraCostUSD, currency, cnyRate)}`;
-  const collapsed = isSectionCollapsed(state, 'safety-audit');
-  const collapsedInlineSummary = collapsed
-    ? !hasCloudOverhead
-      ? `<span class="collapsed-summary mono" data-tip-key="audit" data-tip-align="trailing">
-          <span class="lvl-safe" style="font-weight:560">1.00×</span>
-        </span>`
-      : `<span class="collapsed-summary mono" data-tip-key="audit" data-tip-align="trailing">
-          <span class="${dotClass}"></span>
-          <span class="${multClass}" style="font-weight:620">${escapeHtml(multDisplay)}</span>
-          <span class="subtle">·</span>
-          <span class="${rate429Count > 0 ? 'lvl-crit' : 'subtle'}">${escapeHtml(
-            rate429Count > 0 ? `429×${rate429Count}` : costStr,
-          )}</span>
-        </span>`
-    : '';
-
-  const fpText = fpPctInt !== null ? `${fpPctInt}%` : '--';
-  const s3FailSuffix =
-    s3Failed > 0
-      ? zh
-        ? `（失败 ${s3Failed}）`
-        : ` (${s3Failed} err)`
-      : '';
-  const leftFoot =
-    s3Calls > 0
-      ? zh
-        ? `S3 ${s3Calls} 次 · 误报 ${escapeHtml(fpText)}${escapeHtml(s3FailSuffix)} · 均 ${escapeHtml(
-            formatCompactChars(s3AvgChars),
-          )}`
-        : `S3 ${s3Calls} · ${escapeHtml(fpText)} FP${escapeHtml(s3FailSuffix)} · avg ${escapeHtml(
-            formatCompactChars(s3AvgChars),
-          )}`
-      : zh
-        ? `S2 预检 ${s2Calls} 次 · 均 ${escapeHtml(formatCompactChars(s2AvgChars))}`
-        : `S2 ${s2Calls} checks · avg ${escapeHtml(formatCompactChars(s2AvgChars))}`;
-
-  const hasEscalationAlert = rate429Count > 0 || fallbackCount > 0;
-  const rightFoot = `~${escapeHtml(formatCompactTokens(win.estimatedInputTokens))} tok`;
-
-  const failureBreakdown = formatAuditFailureBreakdown(win.stage2FailByKind, zh);
-  const alertLineText =
-    fallbackCount > 0
-      ? zh
-        ? `S2 失败触发 ${fallbackCount} 次强制升级 S3${failureBreakdown ? `（${failureBreakdown}）` : ''}`
-        : `${fallbackCount} S2 failure fallback escalations${failureBreakdown ? ` (${failureBreakdown})` : ''}`
-      : zh
-        ? `触发 ${rate429Count} 次 429 限流`
-        : `${rate429Count} HTTP 429 rate limits`;
-
-  const alertRowHtml = hasEscalationAlert
-    ? `<div class="audit-alert-row">
-        <span class="audit-alert-left">
-          <span class="live-dot live-dot-danger"></span>
-          <span class="truncate">${escapeHtml(alertLineText)}</span>
-        </span>
-        ${blockedSeconds >= 1 ? `<span class="mono">${escapeHtml(blocked)}</span>` : ''}
-      </div>`
-    : '';
-
-  const visiblePct = ((1 - hiddenShare) * 100).toFixed(1);
-  const hiddenPct = (hiddenShare * 100).toFixed(1);
-
-  const expandedBody = collapsed
-    ? ''
-    : !hasCloudOverhead
-      ? `<div class="audit-tip-zone" data-tip-key="audit" data-tip-align="center">
-          <div class="audit-hero">
-            <span class="subtle" style="font-size:11px">${escapeHtml(
-              zh ? '当前窗口无后台安全审查消耗' : 'No background safety audit burn in this window',
-            )}</span>
-            <span class="lvl-safe mono" style="font-size:11.5px;font-weight:560">1.00×</span>
-          </div>
-        </div>`
-      : `<div class="audit-tip-zone" data-tip-key="audit" data-tip-align="center">
-      <div class="audit-hero">
-        <div class="audit-left">
-          <span>${escapeHtml(zh ? '额外消耗' : 'Extra burn')}</span>
-          <span class="audit-cost-text mono"><strong>${escapeHtml(costStr)}</strong> · ${escapeHtml(
-            zh ? `占 ${sharePctInt}%` : `${sharePctInt}%`,
-          )}</span>
-        </div>
-        <span class="${multClass} mono" style="font-size:13px;font-weight:660">${escapeHtml(
-          multDisplay,
-        )}</span>
-      </div>
-      <div class="dual-bar-track" role="img" aria-label="${escapeHtml(
-        zh ? `后台审查消耗占比 ${sharePctInt}%` : `Safety audit share ${sharePctInt}%`,
-      )}">
-        ${hiddenShare < 0.995 ? `<div class="dual-bar-visible" style="width:${visiblePct}%"></div>` : ''}
-        ${hiddenShare > 0.002 ? `<div class="dual-bar-hidden bar-lvl-${sevLevel}" style="width:${hiddenPct}%"></div>` : ''}
-      </div>
-      <div class="audit-foot mono">
-        <span class="truncate">${leftFoot}</span>
-        <span style="flex:none">${rightFoot}</span>
-      </div>
-      ${alertRowHtml}
-      ${reasonsHtml}
-    </div>`;
-
-  return `<section class="section${collapsed ? ' is-collapsed' : ''}" data-section="safety-audit">
-    <div class="section-head">
-      <button type="button" class="section-toggle" data-action="toggle-section" data-section-id="safety-audit" aria-expanded="${!collapsed}">
-        <span class="section-title">
-          <span>${escapeHtml(zh ? '后台审查损耗' : 'Safety audit')}</span>
-          ${renderChevron(collapsed)}
-          ${!collapsed ? alert429 : ''}
-        </span>
-      </button>
-      <div class="section-head-right">
-        ${collapsedInlineSummary}
-        ${switcherHtml}
-      </div>
-    </div>
-    ${expandedBody}
   </section>`;
 }
 
@@ -2359,9 +2085,6 @@ function renderInlineView(payload: DashboardPayload, state: UIState): string {
   const today = getPeriodSummary(payload, 'today');
   const month = getPeriodSummary(payload, 'month');
   const quota = payload.officialQuota;
-  const auditWin = payload.safetyAudit.shouldDisplay
-    ? getAuditWindow(payload, payload.safetyAudit.selectedWindow)
-    : null;
 
   const primaryBucket = quota.buckets[0] ?? null;
   const secondaryBucket = quota.buckets[1] ?? null;
@@ -2388,7 +2111,7 @@ function renderInlineView(payload: DashboardPayload, state: UIState): string {
     cnyRate,
   )}`;
 
-  const col3Title = zh ? '官方配额 / 审查倍率' : 'Quota / Audit Burn';
+  const col3Title = zh ? '官方配额 / 缓存命中' : 'Official Quota / Cache';
   let col3Value = zh ? '未配置快照' : 'No snapshot';
   let col3Class = 'inline-big muted';
   if (quota.hasSnapshot && primaryBucket) {
@@ -2402,14 +2125,7 @@ function renderInlineView(payload: DashboardPayload, state: UIState): string {
     col3Value = `${pct}%`;
     col3Class = `inline-big lvl-${lvl} mono`;
   }
-  const col3Detail =
-    payload.safetyAudit.shouldDisplay && auditWin
-      ? `${zh ? '审查倍率' : 'Audit'} ${formatMultiplier(auditWin.burnMultiplier)}${
-          safeFinite(auditWin.rateLimit429Count) > 0
-            ? ` · 429×${Math.round(safeFinite(auditWin.rateLimit429Count))}`
-            : ''
-        }`
-      : `${zh ? '缓存命中' : 'Cache'} ${formatPercent(today.cacheHitRate, 0)}`;
+  const col3Detail = `${zh ? '缓存命中' : 'Cache'} ${formatPercent(today.cacheHitRate, 0)}`;
 
   let middleStrip = '';
   if (payload.viewMode === 'inline_session') {
@@ -2560,7 +2276,6 @@ export function renderDashboard(
           <div class="rail-scroll scroll-y">
             ${renderOutputSpeedSection(payload, state, true)}
             ${renderQuotaSection(payload, state)}
-            ${renderSafetyAuditSection(payload, state)}
             ${renderSpendSection(payload, state, true)}
           </div>
           ${renderFooter(payload, state)}
@@ -2583,7 +2298,6 @@ export function renderDashboard(
       ${renderNarrowCurrentSessionSection(payload, state)}
       ${renderOutputSpeedSection(payload, state, false)}
       ${renderQuotaSection(payload, state)}
-      ${renderSafetyAuditSection(payload, state)}
       ${renderSpendSection(payload, state, true)}
     </main>
     ${renderFooter(payload, state)}
@@ -2639,197 +2353,7 @@ export function resolveHoverTip(
     };
   }
 
-  // 2. Background safety audit full breakdown
-  if (tipKey === 'audit') {
-    const win = getAuditWindow(payload, state.auditWindow);
-    const winTitle =
-      state.auditWindow === '5h'
-        ? zh
-          ? '5h 窗口'
-          : '5-hour window'
-        : state.auditWindow === 'today'
-          ? zh
-            ? '今日'
-            : 'Today'
-          : zh
-            ? '本周'
-            : 'This week';
-
-    const s1Total = Math.max(0, Math.round(safeFinite(win.stage1Total)));
-    const s1Trig = Math.max(0, Math.round(safeFinite(win.stage1Triggered)));
-    const s2Calls = Math.max(0, Math.round(safeFinite(win.stage2Calls)));
-    const s2Failed = Math.max(0, Math.round(safeFinite(win.stage2Failed)));
-    const s2TotalChars = Math.max(0, Math.round(safeFinite(win.stage2InputChars)));
-    const s3Calls = Math.max(0, Math.round(safeFinite(win.stage3Calls)));
-    const s3Failed = Math.max(0, Math.round(safeFinite(win.stage3Failed)));
-    const s3Completed = Math.max(0, s3Calls - s3Failed);
-    const s3FP = Math.max(0, Math.round(safeFinite(win.stage3FalsePositives)));
-    const s3Avg = Math.max(0, Math.round(safeFinite(win.stage3AvgChars)));
-    const s3TotalChars = Math.max(
-      0,
-      Math.round(safeFinite(win.stage3InputChars ?? s3Avg * s3Calls)),
-    );
-    const rate429 = Math.max(0, Math.round(safeFinite(win.rateLimit429Count)));
-    const fallback = Math.max(0, Math.round(safeFinite(win.stage3ParentFallbackCalls)));
-    const hasCloudOverhead = s2Calls > 0 || s3Calls > 0 || rate429 > 0;
-    const hiddenShare = clamp01(win.hiddenShare);
-    const hiddenShareS3 =
-      typeof win.hiddenShareS3 === 'number' && Number.isFinite(win.hiddenShareS3)
-        ? clamp01(win.hiddenShareS3)
-        : hiddenShare;
-    const multText = formatAuditMultiplier(win, hasCloudOverhead, currency, cnyRate);
-    const extraStr = hasCloudOverhead
-      ? `+${formatMoney(win.estimatedExtraCostUSD, currency, cnyRate)} (${multText})`
-      : `${formatMoney(0, currency, cnyRate)} (1.00×)`;
-    const sevTone: 'safe' | 'warn' | 'crit' = !hasCloudOverhead
-      ? 'safe'
-      : rate429 > 0 || fallback > 0 || hiddenShare >= 0.35
-        ? 'crit'
-        : hiddenShare >= 0.15 || s3Calls > 0
-          ? 'warn'
-          : 'safe';
-
-    const rows: HoverTipRow[] = [
-      {
-        label: zh ? '额外 API 等效费用' : 'Extra API-equiv. cost',
-        value: extraStr,
-        tone: sevTone,
-      },
-    ];
-
-    if (hasCloudOverhead && hiddenShare > 0.005 && payload.officialQuota.hasSnapshot) {
-      const targetKind =
-        state.auditWindow === '5h' ? 'fiveHour' : state.auditWindow === 'week' ? 'weekly' : null;
-      if (targetKind) {
-        const primary = payload.officialQuota.buckets.find(
-          (b) => quotaGroupKey(b.bucketId) === 'gemini' && b.windowKind === targetKind,
-        );
-        if (primary && !primary.isResetElapsed && clamp01(primary.usedFraction) > 0) {
-          const usedPct = clamp01(primary.usedFraction) * 100;
-          const upperPct = usedPct * hiddenShare;
-          const lowerPct = usedPct * hiddenShareS3;
-          const suffix =
-            targetKind === 'weekly'
-              ? zh
-                ? `（本周已用 ${usedPct.toFixed(1)}%）`
-                : ` (of ${usedPct.toFixed(1)}% weekly)`
-              : zh
-                ? `（占已用 ${usedPct.toFixed(1)}%）`
-                : ` (of ${usedPct.toFixed(1)}% used)`;
-          const drainText =
-            lowerPct >= 0.05 && upperPct - lowerPct >= 0.1
-              ? zh
-                ? `约 ${lowerPct.toFixed(1)}%–${upperPct.toFixed(1)}%${suffix}`
-                : `~${lowerPct.toFixed(1)}%–${upperPct.toFixed(1)}%${suffix}`
-              : lowerPct < 0.05
-                ? `≤${upperPct.toFixed(1)}%${suffix}`
-                : zh
-                  ? `约 ${upperPct.toFixed(1)}%${suffix}`
-                  : `~${upperPct.toFixed(1)}%${suffix}`;
-          rows.push({
-            label: zh ? '估算多消耗配额' : 'Est. quota drain',
-            value: drainText,
-          });
-        }
-      }
-    }
-
-    const fpStr = s3Completed > 0 ? `${Math.round(clamp01(s3FP / s3Completed) * 100)}%` : '--';
-    const s3FailSuffix =
-      s3Failed > 0 ? (zh ? `（失败 ${s3Failed}）` : ` (${s3Failed} err)`) : '';
-    rows.push({
-      label: zh ? 'S3 深度复审' : 'Stage 3 deep audit',
-      value: zh
-        ? `${s3Calls} 次 · 误报 ${fpStr}${s3FailSuffix}`
-        : `${s3Calls} · ${fpStr} FP${s3FailSuffix}`,
-      separated: true,
-    });
-    if (s3Calls > 0) {
-      rows.push({
-        label: zh ? 'S3 均长 / 总字符' : 'S3 avg / total chars',
-        value: `${formatCompactChars(s3Avg)} / ${formatCompactChars(s3TotalChars)}`,
-      });
-    }
-    rows.push({
-      label: zh ? 'S2 云端预检' : 'Stage 2 pre-check',
-      value:
-        s2TotalChars > 0
-          ? zh
-            ? `${s2Calls} 次 · ${formatCompactChars(s2TotalChars)}`
-            : `${s2Calls} · ${formatCompactChars(s2TotalChars)}`
-          : zh
-            ? `${s2Calls} 次`
-            : `${s2Calls}`,
-    });
-    if (s1Total > 0 || s1Trig > 0) {
-      rows.push({
-        label: zh ? 'S1 规则命中' : 'Stage 1 triggered',
-        value: zh ? `${s1Trig} / ${s1Total} 次` : `${s1Trig} / ${s1Total}`,
-      });
-    }
-    const failBreakdown = formatAuditFailureBreakdown(win.stage2FailByKind, zh);
-    const failCountBase = zh ? `${s2Failed} / ${fallback} 次` : `${s2Failed} / ${fallback}`;
-    rows.push({
-      label: zh ? 'S2 失败 / 强制升级 S3' : 'S2 failures / forced S3',
-      value: failBreakdown ? `${failCountBase} (${failBreakdown})` : failCountBase,
-      tone: rate429 > 0 || fallback > 0 || s2Failed > 0 ? 'crit' : undefined,
-    });
-
-    const ratioSuffix =
-      typeof win.uncachedInputRatio === 'number' &&
-      Number.isFinite(win.uncachedInputRatio) &&
-      win.uncachedInputRatio >= 0.05
-        ? zh
-          ? ` (${win.uncachedInputRatio.toFixed(1)}× 可见)`
-          : ` (${win.uncachedInputRatio.toFixed(1)}× visible)`
-        : '';
-    rows.push({
-      label: zh ? '隐藏未缓存输入' : 'Hidden uncached input',
-      value: `~${formatCompactTokens(win.estimatedInputTokens)}${ratioSuffix}`,
-      tone: safeFinite(win.estimatedInputTokens) > 0 ? 'warn' : undefined,
-      separated: true,
-    });
-    rows.push({
-      label: zh ? '累计阻塞等待' : 'Blocked latency',
-      value: formatDuration(Math.max(0, safeFinite(win.totalBlockedSeconds)), lang),
-    });
-
-    if (payload.safetyAudit.lastStage3At && safeFinite(payload.safetyAudit.lastStage3Chars) > 0) {
-      const age = formatRelativeTime(payload.safetyAudit.lastStage3At, lang);
-      const chars = formatCompactChars(payload.safetyAudit.lastStage3Chars ?? 0);
-      rows.push({
-        label: zh ? '最近一次 S3' : 'Latest Stage 3',
-        value: zh ? `${age} · ${chars} 字` : `${age} · ${chars} chars`,
-      });
-    }
-
-    const fullReasons = (win.topStage1Reasons ?? [])
-      .map(normalizeStage1Reason)
-      .filter((r) => r.reason.length > 0)
-      .slice(0, 6);
-    fullReasons.forEach((r, i) => {
-      rows.push({
-        label: r.reason,
-        value:
-          r.count !== null
-            ? zh
-              ? `${Math.round(r.count)} 次`
-              : `${Math.round(r.count)}`
-            : '-',
-        separated: i === 0,
-      });
-    });
-
-    return {
-      title: zh ? `后台审查明细（${winTitle}）` : `Safety audit details (${winTitle})`,
-      rows,
-      note: zh
-        ? '只读解析本地 Antigravity 日志，按 ~3.0 字/token 估算（S2 含 12K rubric）；S3 与主模型共享 Gemini 桶，S2 归属未证实故给出配额区间。'
-        : 'Parsed read-only from local logs (~3.0 chars/tok, +12K S2 rubric). S3 shares the Gemini quota bucket; S2 billing is unconfirmed, so quota drain is shown as a range.',
-    };
-  }
-
-  // 3. Per-model breakdown & Other models group
+  // 2. Per-model breakdown & Other models group
   if (tipKey.startsWith('model:')) {
     const models = payload.modelsByPeriod[activePeriodKey] ?? [];
     const suffix = tipKey.slice(6);

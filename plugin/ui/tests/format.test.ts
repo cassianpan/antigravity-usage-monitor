@@ -16,7 +16,6 @@ import {
   formatRelativeTime,
   formatShortDay,
   formatTtftMs,
-  normalizeStage1Reason,
   safeRate,
 } from '../src/format';
 import {
@@ -69,7 +68,7 @@ function makePeriod(
 function makePayload(overrides: Partial<DashboardPayload> = {}): DashboardPayload {
   const base: DashboardPayload = {
     schemaVersion: 1,
-    pluginVersion: '0.3.2',
+    pluginVersion: '0.3.3',
     platform: 'darwin',
     generatedAt: '2026-12-01T10:00:00.000Z',
     viewMode: 'dashboard',
@@ -271,67 +270,6 @@ function makePayload(overrides: Partial<DashboardPayload> = {}): DashboardPayloa
         subagentCount: 0,
       },
     ],
-    safetyAudit: {
-      available: true,
-      shouldDisplay: true,
-      selectedWindow: 'today',
-      windows: {
-        '5h': {
-          window: '5h',
-          stage1Total: 40,
-          stage1Triggered: 8,
-          stage2Calls: 6,
-          stage3Calls: 3,
-          stage3FalsePositives: 1,
-          stage3AvgChars: 14500,
-          estimatedInputTokens: 85_000,
-          estimatedExtraCostUSD: 0.72,
-          hiddenShare: 0.28,
-          burnMultiplier: 1.39,
-          rateLimit429Count: 0,
-          stage3ParentFallbackCalls: 0,
-          totalBlockedSeconds: 18.5,
-          topStage1Reasons: [{ reason: 'shell_pipe', count: 5 }],
-        },
-        today: {
-          window: 'today',
-          stage1Total: 110,
-          stage1Triggered: 22,
-          stage2Calls: 14,
-          stage3Calls: 8,
-          stage3FalsePositives: 2,
-          stage3AvgChars: 18200,
-          estimatedInputTokens: 260_000,
-          estimatedExtraCostUSD: 2.34,
-          hiddenShare: 0.342,
-          burnMultiplier: 1.52,
-          rateLimit429Count: 3,
-          stage3ParentFallbackCalls: 1,
-          totalBlockedSeconds: 74,
-          topStage1Reasons: [
-            { reason: 'shell_pipe', count: 11 },
-            { reason: 'network_fetch', count: 4 },
-          ],
-        },
-        week: {
-          window: 'week',
-          stage1Total: 420,
-          stage1Triggered: 90,
-          stage2Calls: 50,
-          stage3Calls: 25,
-          stage3FalsePositives: 6,
-          stage3AvgChars: 16000,
-          estimatedInputTokens: 780_000,
-          estimatedExtraCostUSD: 8.1,
-          hiddenShare: 0.275,
-          burnMultiplier: 1.38,
-          rateLimit429Count: 5,
-          stage3ParentFallbackCalls: 2,
-          totalBlockedSeconds: 210,
-          topStage1Reasons: [],
-        },
-      },
-    },
     runningAgents: {
       available: true,
       totalCount: 2,
@@ -404,11 +342,6 @@ test('percent, multiplier, duration, countdown, relativeTime, shortDay guard edg
   assert.equal(formatRelativeTime(Number.NaN, 'en', now), '—');
 
   assert.equal(formatShortDay('2026-12-01'), '12/01');
-  assert.deepEqual(normalizeStage1Reason(['pipe', 3]), { reason: 'pipe', count: 3 });
-  assert.deepEqual(normalizeStage1Reason({ label: 'sudo', count: 2 }), {
-    reason: 'sudo',
-    count: 2,
-  });
 });
 
 test('escapeHtml and renderDashboard neutralize XSS payloads across all untrusted fields', () => {
@@ -462,9 +395,6 @@ test('escapeHtml and renderDashboard neutralize XSS payloads across all untruste
       isUnpriced: false,
     },
   ];
-  payload.safetyAudit.windows.today.topStage1Reasons = [
-    { reason: `<script>reasonXss()</script>`, count: 3 },
-  ];
 
   const wideState = {
     ...createInitialUIState(1024),
@@ -479,7 +409,6 @@ test('escapeHtml and renderDashboard neutralize XSS payloads across all untruste
   assert.doesNotMatch(html, /<svg\s+onload=/i);
   assert.match(html, /&lt;script&gt;alert\(&quot;xss&quot;\)&lt;\/script&gt;/);
   assert.match(html, /&lt;script&gt;modelXss\(\)&lt;\/script&gt;/);
-  assert.match(html, /&lt;script&gt;reasonXss\(\)&lt;\/script&gt;/);
   assert.match(html, /data-action="copy-hint"/);
 
   const queryXssHtml = renderDashboard(payload, {
@@ -505,7 +434,7 @@ test('renders all three responsive states cleanly (inline, narrow side pane, wid
   assert.match(inlineSummaryHtml, /inline-cols/);
   assert.match(inlineSummaryHtml, /inline-pace/);
   assert.match(inlineSummaryHtml, /42%/);
-  assert.match(inlineSummaryHtml, /1\.52×/);
+  assert.match(inlineSummaryHtml, /缓存命中 62%/);
 
   // 2. Inline session
   const inlineSessionHtml = renderDashboard(
@@ -516,14 +445,13 @@ test('renders all three responsive states cleanly (inline, narrow side pane, wid
   assert.match(inlineSessionHtml, /Refactor MCP App UI/);
   assert.match(inlineSessionHtml, /Fix SQLite read-only path/);
 
-  // 3. Narrow side pane (< 680px): Current session pinned FIRST above quota/audit/spend
+  // 3. Narrow side pane (< 680px): Current session pinned FIRST above quota/spend
   const narrowState = { ...createInitialUIState(420), isLoading: false };
   const narrowHtml = renderDashboard(payload, narrowState);
   assert.match(narrowHtml, /data-view="dashboard-narrow"/);
   assert.match(narrowHtml, /data-section="sessions"/);
   assert.match(narrowHtml, /data-section="quota"/);
-  assert.match(narrowHtml, /data-section="safety-audit"/);
-  assert.match(narrowHtml, /429×3/);
+  assert.doesNotMatch(narrowHtml, /data-section="safety-audit"/);
   assert.match(narrowHtml, /data-section="spend"/);
   assert.match(narrowHtml, /data-section="models"/);
   assert.match(narrowHtml, /2 运行中/);
@@ -549,14 +477,10 @@ test('renders all three responsive states cleanly (inline, narrow side pane, wid
   assert.doesNotMatch(narrowHtml, />全部/);
   assert.doesNotMatch(narrowHtml, /data-action="toggle-currency"/);
   assert.doesNotMatch(narrowHtml, /data-action="toggle-language"/);
-  // Safety audit single-line muted reasons (no chip pills)
-  assert.match(narrowHtml, /class="audit-reasons-line"/);
-  assert.match(narrowHtml, /高频触发：shell_pipe \(11\) · network_fetch \(4\)/);
-  assert.doesNotMatch(narrowHtml, /class="reason-list"/);
   // Footer drops "纯本地只读" and shows version
   assert.doesNotMatch(narrowHtml, /纯本地只读/);
   assert.doesNotMatch(narrowHtml, /Local read-only/i);
-  assert.match(narrowHtml, /v0\.3\.2/);
+  assert.match(narrowHtml, /v0\.3\.3/);
   assert.doesNotMatch(narrowHtml, /Fix SQLite read-only path/);
 
   // Opening narrow inline session switcher reveals picker search & second session
@@ -597,7 +521,7 @@ test('renders all three responsive states cleanly (inline, narrow side pane, wid
   assert.match(renderLoading('en'), /Loading local usage metrics/);
 });
 
-test('graceful degradation: hides safety audit when shouldDisplay=false and shows read-only hint without snapshot', () => {
+test('graceful degradation: shows read-only hint without snapshot', () => {
   const payload = makePayload({
     preferences: { language: 'en', currency: 'CNY', billingDay: 0, cnyRate: 7.2 },
     officialQuota: {
@@ -610,11 +534,6 @@ test('graceful degradation: hides safety audit when shouldDisplay=false and show
       syncedAgeEn: '',
       buckets: [],
       setupHintCommand: 'agy statusline',
-    },
-    safetyAudit: {
-      ...makePayload().safetyAudit,
-      available: false,
-      shouldDisplay: false,
     },
     runningAgents: {
       available: false,
@@ -644,7 +563,7 @@ test('graceful degradation: hides safety audit when shouldDisplay=false and show
   assert.match(inlineQuotaHtml, /Cache 62%/);
 });
 
-test('handles nullable safeLineFraction, inactive/elapsed quota buckets, and null burnMultiplier cleanly', () => {
+test('handles nullable safeLineFraction and inactive/elapsed quota buckets cleanly', () => {
   const base = makePayload();
   const payload = makePayload({
     officialQuota: {
@@ -684,16 +603,6 @@ test('handles nullable safeLineFraction, inactive/elapsed quota buckets, and nul
         },
       ],
     },
-    safetyAudit: {
-      ...base.safetyAudit,
-      windows: {
-        ...base.safetyAudit.windows,
-        today: {
-          ...base.safetyAudit.windows.today,
-          burnMultiplier: null,
-        },
-      },
-    },
   });
 
   // Narrow dashboard (zh) — unused 3p group auto-collapses by default, expands when toggled
@@ -713,7 +622,6 @@ test('handles nullable safeLineFraction, inactive/elapsed quota buckets, and nul
   assert.match(zhHtml, /未激活/);
   assert.match(zhHtml, /已到重置时间/);
   assert.match(zhHtml, /等待重置刷新/);
-  assert.match(zhHtml, /\+\$2\.34/);
 
   // Narrow dashboard (en)
   const enPayload: DashboardPayload = {
@@ -741,7 +649,7 @@ test('handles nullable safeLineFraction, inactive/elapsed quota buckets, and nul
   assert.doesNotMatch(inlineHtml, /class="safe-marker"/);
   assert.match(inlineHtml, /0% · 未激活/);
   assert.match(inlineHtml, /60% · 已到重置/);
-  assert.match(inlineHtml, /审查倍率 —/);
+  assert.match(inlineHtml, /缓存命中 62%/);
 });
 
 test('collapsible sections hide body and render compact inline summaries when collapsed', () => {
@@ -749,9 +657,8 @@ test('collapsible sections hide body and render compact inline summaries when co
   const collapsedState = {
     ...createInitialUIState(420),
     isLoading: false,
-    collapsedSections: new Set<'quota' | 'safety-audit' | 'spend' | 'models' | 'sessions'>([
+    collapsedSections: new Set<'quota' | 'spend' | 'models' | 'sessions'>([
       'quota',
-      'safety-audit',
       'spend',
       'sessions',
     ]),
@@ -759,12 +666,8 @@ test('collapsible sections hide body and render compact inline summaries when co
   const narrowCollapsed = renderDashboard(payload, collapsedState);
   assert.match(narrowCollapsed, /data-section="quota"[^>]*is-collapsed|section is-collapsed" data-section="quota"/);
   assert.doesNotMatch(narrowCollapsed, /class="quota-list"/);
-  assert.doesNotMatch(narrowCollapsed, /class="audit-hero"/);
   assert.doesNotMatch(narrowCollapsed, /class="spend-hero-row"/);
   assert.doesNotMatch(narrowCollapsed, /class="aux-sess-trigger"/);
-  // Safety audit window switcher stays visible even when collapsed
-  assert.match(narrowCollapsed, /data-action="set-audit-window"/);
-  assert.match(narrowCollapsed, /429×3/);
 
   // Wide mode models & sessions collapse
   const wideCollapsed = renderDashboard(payload, {
@@ -820,11 +723,6 @@ test('aligns macOS app palette levels, PlanTagView capsules, +30deg brand mark, 
   assert.match(html, /lvl-orange/);
   assert.match(html, /lvl-crit/);
   assert.match(html, /linear-gradient\(to right,var\(--aum-bar-lime\)/);
-  // Safety audit dualShareBar + S2 failure fallback alert row
-  assert.match(html, /class="dual-bar-track"/);
-  assert.match(html, /class="dual-bar-visible"/);
-  assert.match(html, /class="dual-bar-hidden bar-lvl-crit"/);
-  assert.match(html, /S2 失败触发 1 次强制升级 S3/);
   // Spend hero 14-day mini bars (today highlighted) + 3-dot token breakdown + cache hit bar
   assert.match(html, /class="mini-bar today"/);
   assert.match(html, /class="token-dot input"/);
@@ -925,7 +823,7 @@ test('supports bidirectional session ID copy/paste, table sorting, only-running 
   assert.match(pluginOverrideHtml, /<option value="10" selected>每月 10 日<\/option>/);
 });
 
-test('resolves and renders the 4 high-value data hover tips safely (mini bars, safety audit, model rows, projected spend)', () => {
+test('resolves and renders data hover tips safely (mini bars, model rows, projected spend)', () => {
   const base = makePayload();
   const payload = makePayload({
     periods: {
@@ -968,16 +866,7 @@ test('resolves and renders the 4 high-value data hover tips safely (mini bars, s
   assert.match(barBubble, /980\.0K/);
   assert.match(barBubble, /\$4\.50/);
 
-  // 2. Safety audit full breakdown tip (including 5h quota drain + full trigger reasons)
-  const audit5hTip = resolveHoverTip(payload, { ...state, auditWindow: '5h' }, 'audit');
-  assert.ok(audit5hTip);
-  const auditBubble = renderTipBubble(audit5hTip);
-  assert.match(auditBubble, /后台审查明细（5h 窗口）/);
-  assert.match(auditBubble, /估算多消耗配额/);
-  assert.match(auditBubble, /S1 规则命中/);
-  assert.match(auditBubble, /shell_pipe/);
-
-  // 3. Single model breakdown & Other group breakdown
+  // 2. Single model breakdown & Other group breakdown
   const modelTip = resolveHoverTip(payload, state, 'model:0');
   assert.ok(modelTip);
   const modelBubble = renderTipBubble(modelTip);
@@ -1011,60 +900,10 @@ test('resolves and renders the 4 high-value data hover tips safely (mini bars, s
   assert.doesNotMatch(xssBubble, /<script>|<img|<b>/);
 });
 
-test('aligns safety audit zero-overhead calm row, quota drain range, multiplier >=10x, and 0-decimal char formatting', () => {
+test('formats multiplier >=10x and compact chars cleanly', () => {
   assert.equal(formatMultiplier(12.34), '12.3×');
   assert.equal(formatCompactChars(299_500), '300K');
   assert.equal(formatCompactChars(1_250_000), '1.25M');
-
-  const base = makePayload();
-  const calmPayload = makePayload({
-    safetyAudit: {
-      ...base.safetyAudit,
-      shouldDisplay: true,
-      windows: {
-        ...base.safetyAudit.windows,
-        today: {
-          ...base.safetyAudit.windows.today,
-          stage2Calls: 0,
-          stage3Calls: 0,
-          rateLimit429Count: 0,
-          stage3ParentFallbackCalls: 0,
-          estimatedExtraCostUSD: 0,
-          hiddenShare: 0,
-          burnMultiplier: 1,
-        },
-      },
-    },
-  });
-  const calmHtml = renderDashboard(calmPayload, { ...createInitialUIState(420), isLoading: false });
-  assert.match(calmHtml, /当前窗口无后台安全审查消耗/);
-  assert.match(calmHtml, /1\.00×/);
-
-  // Quota drain range when S3-only share < S2+S3 total share
-  const rangePayload = makePayload({
-    safetyAudit: {
-      ...base.safetyAudit,
-      windows: {
-        ...base.safetyAudit.windows,
-        '5h': {
-          ...base.safetyAudit.windows['5h'],
-          hiddenShare: 0.25,
-          hiddenShareS3: 0.15,
-          stage2Failed: 2,
-          stage2FailByKind: { '429': 1, timeout: 1 },
-          stage3Failed: 1,
-        },
-      },
-    },
-  });
-  const tip = resolveHoverTip(rangePayload, { ...createInitialUIState(420), auditWindow: '5h' }, 'audit');
-  assert.ok(tip);
-  const bubble = renderTipBubble(tip);
-  assert.match(bubble, /约 6\.3%–10\.5%/);
-  assert.match(bubble, /S2 失败 \/ 强制升级 S3/);
-  assert.match(bubble, /429 1 · 超时 1/);
-  assert.match(bubble, /失败 1/);
-  assert.match(bubble, /~3\.0 字\/token/);
 });
 
 test('model tooltip and focus session render thinking token breakdown only when thinkingTokens > 0', () => {

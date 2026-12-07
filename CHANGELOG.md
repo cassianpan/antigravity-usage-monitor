@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-07
+
+### Removed
+
+- **Retired the temporary background safety-audit overhead monitor (#16)**
+  - Following Antigravity's server-side shutdown of the background safety-audit pipeline (`agy_tool_safety` / `sir_flash_lite` / `severe_internal_risks_agy`), removes the temporary safety-audit log tailer, collapsible **Safety audit** section, menu bar `AUDIT` column, and density preferences from both the macOS app and the Antigravity plugin.
+  - Renames the plugin MCP tool from `get_quota_and_audit` to `get_quota` (while retaining a silent handler alias for in-flight conversations) and bumps the MCP App resource URI to `dashboard-v7.html`.
+  - **Optional leftover ledger cleanup**: Previous versions persisted numeric audit telemetry to `usage-monitor-safety-audit-v1.json`. This file is no longer read or written; you can safely delete it to reclaim disk space:
+    - macOS App: `rm -f ~/Library/Application\ Support/AntigravityUsageMonitor/usage-monitor-safety-audit-v1.json`
+    - Plugin (macOS / Linux): `rm -f ~/.gemini/antigravity/plugin_data/antigravity-usage-monitor/usage-monitor-safety-audit-v1.json ~/.gemini/antigravity/plugin-data/antigravity-usage-monitor/usage-monitor-safety-audit-v1.json`
+    - Plugin (Windows PowerShell): `Remove-Item -ErrorAction SilentlyContinue "$env:USERPROFILE\.gemini\antigravity\plugin_data\antigravity-usage-monitor\usage-monitor-safety-audit-v1.json", "$env:USERPROFILE\.gemini\antigravity\plugin-data\antigravity-usage-monitor\usage-monitor-safety-audit-v1.json"`
+
 ## [0.3.2] - 2026-12-02
 
 ### Added & Improved

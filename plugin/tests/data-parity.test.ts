@@ -74,7 +74,6 @@ test('parseMacAppDefaultsObject and readMacAppDefaults parse plist safely, refus
       'general.displayCurrency': 'CNY',
       'general.language': 'system',
       'panel.spendTab': 'month',
-      'panel.safetyAuditTab': 'fiveHour',
       fxPerUSD: { CNY: 6.6544123, USD: 1 },
       'quota.savedFullWeekCostUSD': 1588.474709,
       'quota.savedFullWeekTokens': 4465685775,
@@ -89,7 +88,6 @@ test('parseMacAppDefaultsObject and readMacAppDefaults parse plist safely, refus
     savedFullWeekCostUSD: 1588.474709,
     savedFullWeekTokens: 4465685775,
     spendTab: 'month',
-    safetyAuditTab: '5h',
   });
 
   // Non-darwin always returns null

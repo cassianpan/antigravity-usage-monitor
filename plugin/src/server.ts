@@ -11,9 +11,9 @@ import {
   type Tool,
 } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
-import type { AuditWindowKey, DashboardPayload, PeriodKey, ViewMode } from './shared/types.ts';
+import type { DashboardPayload, PeriodKey, ViewMode } from './shared/types.ts';
 import {
-  formatQuotaAndAuditText,
+  formatQuotaText,
   formatSessionText,
   formatSummaryText,
   PLUGIN_VERSION,
@@ -21,8 +21,9 @@ import {
 } from './core/engine.ts';
 import type { PathResolverOptions } from './core/paths.ts';
 
-export const DASHBOARD_RESOURCE_URI = 'ui://antigravity-usage-monitor/dashboard-v6.html';
+export const DASHBOARD_RESOURCE_URI = 'ui://antigravity-usage-monitor/dashboard-v7.html';
 const LEGACY_DASHBOARD_RESOURCE_URIS = new Set([
+  'ui://antigravity-usage-monitor/dashboard-v6.html',
   'ui://antigravity-usage-monitor/dashboard-v5.html',
   'ui://antigravity-usage-monitor/dashboard-v4.html',
   'ui://antigravity-usage-monitor/dashboard-v3.html',
@@ -33,14 +34,12 @@ export const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
 
 const DashboardPeriodEnum = z.enum(['month', 'week', 'today']);
 const PeriodEnum = z.enum(['5h', 'today', 'week', 'month']);
-const AuditWindowEnum = z.enum(['5h', 'today', 'week']);
 const ViewModeEnum = z.enum(['dashboard', 'inline_summary', 'inline_session', 'inline_quota']);
 const LanguageEnum = z.enum(['zh', 'en']);
 const CurrencyEnum = z.enum(['USD', 'CNY']);
 
 const OpenDashboardArgs = z.object({
   period: DashboardPeriodEnum.optional(),
-  auditWindow: AuditWindowEnum.optional(),
 });
 
 const UsageSummaryArgs = z.object({
@@ -53,13 +52,10 @@ const SessionUsageArgs = z.object({
   limit: z.number().int().min(1).max(100).optional(),
 });
 
-const QuotaAndAuditArgs = z.object({
-  auditWindow: AuditWindowEnum.optional(),
-});
+const QuotaArgs = z.object({});
 
 const RefreshDataArgs = z.object({
   period: PeriodEnum.optional(),
-  auditWindow: AuditWindowEnum.optional(),
   forceRescan: z.boolean().optional(),
   viewMode: ViewModeEnum.optional(),
   conversationId: z.string().max(200).optional(),
@@ -72,7 +68,6 @@ const SetPreferencesArgs = z.object({
   cnyRate: z.number().finite().positive().max(1000).optional(),
   collapsedSections: z.array(z.string().max(40)).max(16).optional(),
   period: PeriodEnum.optional(),
-  auditWindow: AuditWindowEnum.optional(),
   viewMode: ViewModeEnum.optional(),
   conversationId: z.string().max(200).optional(),
 });
@@ -127,7 +122,7 @@ export function getToolDefinitions(): Tool[] {
       name: 'open_usage_dashboard',
       title: 'Usage Monitor',
       description:
-        'Open the interactive Antigravity Usage Monitor dashboard (read-only local quota pace lines, estimated API-equivalent spend, cache savings, per-session costs, and background safety audit overhead).',
+        'Open the interactive Antigravity Usage Monitor dashboard (read-only local quota pace lines, estimated API-equivalent spend, cache savings, and per-session costs).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -135,11 +130,6 @@ export function getToolDefinitions(): Tool[] {
             type: 'string',
             enum: ['month', 'week', 'today'],
             description: 'Initial spend period tab to display.',
-          },
-          auditWindow: {
-            type: 'string',
-            enum: ['5h', 'today', 'week'],
-            description: 'Initial background safety audit window.',
           },
         },
         additionalProperties: false,
@@ -210,19 +200,13 @@ export function getToolDefinitions(): Tool[] {
       },
     },
     {
-      name: 'get_quota_and_audit',
-      title: 'Get Quota & Safety Audit',
+      name: 'get_quota',
+      title: 'Get Quota',
       description:
-        'Read-only inspection of official 5h/weekly quota safe-pace lines (from local statusLine snapshot) and background 3-stage safety audit overhead.',
+        'Read-only inspection of official 5h/weekly quota safe-pace lines and reset countdowns (from local statusLine snapshot).',
       inputSchema: {
         type: 'object',
-        properties: {
-          auditWindow: {
-            type: 'string',
-            enum: ['5h', 'today', 'week'],
-            description: 'Safety audit aggregation window (default: today).',
-          },
-        },
+        properties: {},
         additionalProperties: false,
       },
       _meta: {
@@ -234,12 +218,11 @@ export function getToolDefinitions(): Tool[] {
     {
       name: 'app_refresh_data',
       title: 'Refresh Usage Data',
-      description: 'App-only tool to refresh local usage, quota, session, and safety audit data.',
+      description: 'App-only tool to refresh local usage, quota, and session data.',
       inputSchema: {
         type: 'object',
         properties: {
           period: { type: 'string', enum: ['5h', 'today', 'week', 'month'] },
-          auditWindow: { type: 'string', enum: ['5h', 'today', 'week'] },
           forceRescan: { type: 'boolean' },
           viewMode: {
             type: 'string',
@@ -279,11 +262,10 @@ export function getToolDefinitions(): Tool[] {
             type: 'array',
             items: {
               type: 'string',
-              enum: ['quota', 'safety-audit', 'output-speed', 'spend', 'models', 'sessions'],
+              enum: ['quota', 'output-speed', 'spend', 'models', 'sessions'],
             },
           },
           period: { type: 'string', enum: ['5h', 'today', 'week', 'month'] },
-          auditWindow: { type: 'string', enum: ['5h', 'today', 'week'] },
           viewMode: {
             type: 'string',
             enum: ['dashboard', 'inline_summary', 'inline_session', 'inline_quota'],
@@ -410,7 +392,6 @@ export function createUsageMonitorServer(options?: {
         await engine.buildPayload({
           viewMode: 'dashboard',
           selectedPeriod: (args.period as PeriodKey | undefined) ?? 'today',
-          auditWindow: (args.auditWindow as AuditWindowKey | undefined) ?? 'today',
         }),
       );
       return {
@@ -450,17 +431,16 @@ export function createUsageMonitorServer(options?: {
       };
     }
 
-    if (toolName === 'get_quota_and_audit') {
-      const args = QuotaAndAuditArgs.parse(rawArgs);
+    if (toolName === 'get_quota' || toolName === 'get_quota_and_audit') {
+      QuotaArgs.parse(rawArgs);
       const payload = attachPendingVersion(
         await engine.buildPayload({
           viewMode: 'inline_quota',
           selectedPeriod: 'today',
-          auditWindow: (args.auditWindow as AuditWindowKey | undefined) ?? 'today',
         }),
       );
       return {
-        content: [{ type: 'text', text: formatQuotaAndAuditText(payload) }],
+        content: [{ type: 'text', text: formatQuotaText(payload) }],
         structuredContent: payload as unknown as Record<string, unknown>,
       };
     }
@@ -471,7 +451,6 @@ export function createUsageMonitorServer(options?: {
         await engine.buildPayload({
           viewMode: (args.viewMode as ViewMode | undefined) ?? 'dashboard',
           selectedPeriod: (args.period as PeriodKey | undefined) ?? 'today',
-          auditWindow: (args.auditWindow as AuditWindowKey | undefined) ?? 'today',
           forceRescan: args.forceRescan,
           conversationId: args.conversationId,
         }),
@@ -495,7 +474,6 @@ export function createUsageMonitorServer(options?: {
         await engine.buildPayload({
           viewMode: (args.viewMode as ViewMode | undefined) ?? 'dashboard',
           selectedPeriod: (args.period as PeriodKey | undefined) ?? 'today',
-          auditWindow: (args.auditWindow as AuditWindowKey | undefined) ?? 'today',
           conversationId: args.conversationId,
         }),
       );

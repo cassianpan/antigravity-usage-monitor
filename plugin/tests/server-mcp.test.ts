@@ -41,7 +41,7 @@ test('plugin.json and mcp_config.json strictly follow Antigravity plugin schema'
   }
   assert.equal(manifest.name, 'antigravity-usage-monitor');
   assert.equal(manifest.displayName, 'Antigravity Usage Monitor');
-  assert.equal(manifest.version, '0.3.2');
+  assert.equal(manifest.version, '0.3.3');
   assert.equal(manifest.logo, 'assets/brand-logo.svg');
   assert.ok(Array.isArray(manifest.suggestedPrompts) && manifest.suggestedPrompts.length === 3);
   assert.ok(fs.existsSync(path.join(pluginRoot, 'assets', 'brand-logo.svg')));
@@ -111,8 +111,8 @@ test('MCP server exposes required tools, _meta entrypoints/visibility, resource,
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
 
-    // 1. Resources (v6 primary + legacy v5/v4/v3/v2/v1 compatibility)
-    assert.equal(DASHBOARD_RESOURCE_URI, 'ui://antigravity-usage-monitor/dashboard-v6.html');
+    // 1. Resources (v7 primary + legacy v6/v5/v4/v3/v2/v1 compatibility)
+    assert.equal(DASHBOARD_RESOURCE_URI, 'ui://antigravity-usage-monitor/dashboard-v7.html');
     const resources = await client.listResources();
     assert.equal(resources.resources.length, 1);
     assert.equal(resources.resources[0].uri, DASHBOARD_RESOURCE_URI);
@@ -122,6 +122,12 @@ test('MCP server exposes required tools, _meta entrypoints/visibility, resource,
     assert.equal(readRes.contents.length, 1);
     assert.equal(readRes.contents[0].mimeType, MCP_APP_MIME_TYPE);
     assert.ok('text' in readRes.contents[0] && readRes.contents[0].text.includes('<!doctype html>'));
+
+    const legacyV6Res = await client.readResource({
+      uri: 'ui://antigravity-usage-monitor/dashboard-v6.html',
+    });
+    assert.equal(legacyV6Res.contents.length, 1);
+    assert.ok('text' in legacyV6Res.contents[0] && legacyV6Res.contents[0].text.includes('<!doctype html>'));
 
     const legacyV5Res = await client.readResource({
       uri: 'ui://antigravity-usage-monitor/dashboard-v5.html',
@@ -176,7 +182,7 @@ test('MCP server exposes required tools, _meta entrypoints/visibility, resource,
     assert.deepEqual(byName.get('get_session_usage')?._meta, {
       ui: { resourceUri: DASHBOARD_RESOURCE_URI },
     });
-    assert.deepEqual(byName.get('get_quota_and_audit')?._meta, {
+    assert.deepEqual(byName.get('get_quota')?._meta, {
       ui: { resourceUri: DASHBOARD_RESOURCE_URI },
     });
     assert.deepEqual(byName.get('app_refresh_data')?._meta, {
@@ -190,7 +196,7 @@ test('MCP server exposes required tools, _meta entrypoints/visibility, resource,
     const dashCall = await client.callTool({ name: 'open_usage_dashboard', arguments: {} });
     const payload = dashCall.structuredContent as unknown as DashboardPayload;
     assert.equal(payload.schemaVersion, 1);
-    assert.equal(payload.pluginVersion, '0.3.2');
+    assert.equal(payload.pluginVersion, '0.3.3');
     assert.equal(payload.viewMode, 'dashboard');
     assert.equal(payload.periods.today.requestCount, 2);
     assert.equal(payload.sessions.length, 2);
@@ -213,12 +219,18 @@ test('MCP server exposes required tools, _meta entrypoints/visibility, resource,
     assert.equal(sessionPayload.activeSession?.conversationId, 'session-older999');
 
     const quotaCall = await client.callTool({
-      name: 'get_quota_and_audit',
-      arguments: { auditWindow: '5h' },
+      name: 'get_quota',
+      arguments: {},
     });
     const quotaPayload = quotaCall.structuredContent as unknown as DashboardPayload;
     assert.equal(quotaPayload.viewMode, 'inline_quota');
-    assert.equal(quotaPayload.safetyAudit.selectedWindow, '5h');
+
+    const legacyQuotaCall = await client.callTool({
+      name: 'get_quota_and_audit',
+      arguments: { auditWindow: '5h' },
+    });
+    const legacyQuotaPayload = legacyQuotaCall.structuredContent as unknown as DashboardPayload;
+    assert.equal(legacyQuotaPayload.viewMode, 'inline_quota');
 
     // 5. Call app_set_preferences and app_refresh_data preserving inline_session + conversationId
     const prefCall = await client.callTool({

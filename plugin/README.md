@@ -1,9 +1,9 @@
 # Antigravity Usage Monitor Plugin
 
-跨平台（macOS / Windows / Linux）的 **Antigravity 插件（Plugin + MCP App）**，以**纯本地只读**方式统计本地对话 Token 与估算 API 费用、缓存节省、单会话消耗、官方 5h/周配额安全配速线及后台安全审查损耗。
+跨平台（macOS / Windows / Linux）的 **Antigravity 插件（Plugin + MCP App）**，以**纯本地只读**方式统计本地对话 Token 与估算 API 费用、缓存节省、单会话消耗及官方 5h/周配额安全配速线。
 
 - **纯本地只读**：不修改 `~/.gemini/antigravity-cli/settings.json`，不调用私有接口，不做网络请求。
-- **隐私安全**：仅处理时间戳、模型名、Token 数量、会话标题与白名单规则标签，不读取也不持久化任何对话正文或命令原文。
+- **隐私安全**：仅处理时间戳、模型名、Token 数量与会话标题，不读取也不持久化任何对话正文或命令原文。
 - **费用口径**：所有金额均为按公开模型单价折算的**估算等值 API 费用（Estimated API-equivalent cost）**。
 - **数据隔离**：插件账本与偏好设置保存在 Antigravity 分配的 `${PLUGIN_DATA}` 目录；在 macOS 上自动只读合并菜单栏客户端的历史账本，并实时继承客户端的账单日、语言、币种、汇率与周配额校准基准。
 

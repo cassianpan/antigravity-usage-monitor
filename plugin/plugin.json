@@ -1,8 +1,8 @@
 {
   "name": "antigravity-usage-monitor",
   "displayName": "Antigravity Usage Monitor",
-  "version": "0.3.2",
-  "description": "Local read-only Antigravity usage monitor for official 5h/weekly quota safe-pace lines, estimated API-equivalent spend, cache savings, per-session costs, and background safety audit overhead.",
+  "version": "0.3.3",
+  "description": "Local read-only Antigravity usage monitor for official 5h/weekly quota safe-pace lines, estimated API-equivalent spend, cache savings, and per-session costs.",
   "logo": "assets/brand-logo.svg",
   "homepage": "https://github.com/cassianpan/antigravity-usage-monitor",
   "repository": "https://github.com/cassianpan/antigravity-usage-monitor",
@@ -13,6 +13,6 @@
   "suggestedPrompts": [
     "查看我今天和本周的 Antigravity 估算用量与花费",
     "看看当前会话花了多少 Token 和估算费用",
-    "检查我的官方 5h 和周配额安全配速线以及后台安全审查损耗"
+    "检查我的官方 5h 和周配额安全配速线与重置倒计时"
   ]
 }

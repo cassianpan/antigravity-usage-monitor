@@ -33,17 +33,14 @@ enum UpdateInstallPhase: Equatable {
 private struct RefreshPayload: Sendable {
     let refreshGeneration: UInt64
     let agentGeneration: UInt64
-    let auditGeneration: UInt64
     let bridgeStatus: BridgeStatus
     let cliBinaryPath: String?
     let officialReport: OfficialQuotaReport
     let localReport: LocalUsageReport
-    let safetyAuditReport: SafetyAuditReport
     let weeklyCapacityEstimate: QuotaCapacityEstimate?
     let runningProcesses: [RunningProcessInfo]
     let runningAgents: RunningAgentSummary
     let agentDBSignature: String
-    let auditLogSignature: String
 }
 
 private struct AgentPollPayload: Sendable {
@@ -53,12 +50,6 @@ private struct AgentPollPayload: Sendable {
     let agents: RunningAgentSummary?
 }
 
-private struct AuditPollPayload: Sendable {
-    let generation: UInt64
-    let logSignature: String
-    let report: SafetyAuditReport?
-}
-
 @MainActor
 @Observable
 final class UsageMonitorStore {
@@ -66,7 +57,6 @@ final class UsageMonitorStore {
     private let aggregator: UsageAggregator
     private let quotaEvaluator: QuotaEvaluator
     private let quotaEstimator: QuotaEstimator
-    private let safetyAuditMonitor: SafetyAuditMonitor
     private let runningAgentDetector: RunningAgentDetector
     private let silentSyncer: SilentCLISyncer
     private let updateChecker: UpdateChecker
@@ -75,7 +65,6 @@ final class UsageMonitorStore {
     let preferences: AppPreferences
 
     var localReport: LocalUsageReport = LocalUsageReport()
-    var safetyAuditReport: SafetyAuditReport = SafetyAuditReport()
     var officialReport: OfficialQuotaReport = OfficialQuotaReport()
     var weeklyCapacityEstimate: QuotaCapacityEstimate? = nil
     var bridgeStatus: BridgeStatus = .notInstalled(existingCommand: nil)
@@ -144,11 +133,8 @@ final class UsageMonitorStore {
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var agentPollTimer: Timer?
     @ObservationIgnored private var agentPollTask: Task<Void, Never>?
-    @ObservationIgnored private var auditPollTask: Task<Void, Never>?
     @ObservationIgnored private var isAgentPollInFlight: Bool = false
-    @ObservationIgnored private var isAuditPollInFlight: Bool = false
     @ObservationIgnored private var lastAgentDBSignature: String = ""
-    @ObservationIgnored private var lastAuditLogSignature: String = ""
     @ObservationIgnored private var agentPollTick: Int = 0
     @ObservationIgnored private var loginTerminalWatchTask: Task<Void, Never>?
     @ObservationIgnored private var uninstallBridgeTask: Task<Void, Never>?
@@ -165,8 +151,6 @@ final class UsageMonitorStore {
     @ObservationIgnored private var appliedRefreshGeneration: UInt64 = 0
     @ObservationIgnored private var agentStateGeneration: UInt64 = 0
     @ObservationIgnored private var appliedAgentStateGeneration: UInt64 = 0
-    @ObservationIgnored private var auditStateGeneration: UInt64 = 0
-    @ObservationIgnored private var appliedAuditStateGeneration: UInt64 = 0
     @ObservationIgnored private var retrySyncTask: Task<Void, Never>?
     @ObservationIgnored private var startupSyncTask: Task<Void, Never>?
     @ObservationIgnored private var startupUpdateCheckTask: Task<Void, Never>?
@@ -202,7 +186,6 @@ final class UsageMonitorStore {
         self.aggregator = UsageAggregator()
         self.quotaEvaluator = QuotaEvaluator()
         self.quotaEstimator = QuotaEstimator(fileURL: QuotaEstimator.defaultCalibrationURL)
-        self.safetyAuditMonitor = SafetyAuditMonitor()
         self.runningAgentDetector = RunningAgentDetector()
         self.bridgeInstaller = StatusLineBridgeInstaller(cliConfigDirectory: cliConfigDirectory)
         self.pluginInstaller = pluginInstaller
@@ -402,16 +385,13 @@ final class UsageMonitorStore {
 
         refreshGeneration &+= 1
         agentStateGeneration &+= 1
-        auditStateGeneration &+= 1
         let targetRefreshGen = refreshGeneration
         let targetAgentGen = agentStateGeneration
-        let targetAuditGen = auditStateGeneration
 
         let index = transcriptIndex
         let agg = aggregator
         let evaluator = quotaEvaluator
         let estimator = quotaEstimator
-        let auditMonitor = safetyAuditMonitor
         let agentDetector = runningAgentDetector
         let installer = bridgeInstaller
         let billingDay = preferences.billingDay > 0 ? preferences.billingDay : nil
@@ -422,9 +402,8 @@ final class UsageMonitorStore {
         refreshTask = Task { [weak self] in
             let payload: RefreshPayload = await Task.detached(priority: .utility) {
                 let now = Date()
-                // Capture signatures BEFORE scanning so writes arriving mid-scan are detected next tick.
+                // Capture DB signature BEFORE scanning so writes arriving mid-scan are detected next tick.
                 let preAgentDBSig = ProcessMonitor.agentDatabaseSignature(detector: agentDetector)
-                let preAuditLogSig = auditMonitor.activeLogSignature()
 
                 let status = installer.status()
                 let cliPath = SilentCLISyncer.locateAgyBinary()?.path
@@ -438,13 +417,6 @@ final class UsageMonitorStore {
                     officialFiveHourResetTime: official.primaryFiveHour?.resetTime,
                     officialWeeklyResetTime: official.primaryWeekly?.resetTime,
                     billingDay: billingDay
-                )
-                let safetyAudit = auditMonitor.refresh(
-                    now: now,
-                    officialFiveHourResetTime: official.primaryFiveHour?.resetTime,
-                    officialWeeklyResetTime: official.primaryWeekly?.resetTime,
-                    billingDay: billingDay,
-                    includeCLIDirectory: true
                 )
                 let weeklyEstimate: QuotaCapacityEstimate? = {
                     guard let weekly = official.primaryWeekly, !weekly.isResetElapsed else {
@@ -492,17 +464,14 @@ final class UsageMonitorStore {
                 return RefreshPayload(
                     refreshGeneration: targetRefreshGen,
                     agentGeneration: targetAgentGen,
-                    auditGeneration: targetAuditGen,
                     bridgeStatus: status,
                     cliBinaryPath: cliPath,
                     officialReport: official,
                     localReport: local,
-                    safetyAuditReport: safetyAudit,
                     weeklyCapacityEstimate: weeklyEstimate,
                     runningProcesses: procs,
                     runningAgents: agents,
-                    agentDBSignature: preAgentDBSig,
-                    auditLogSignature: preAuditLogSig
+                    agentDBSignature: preAgentDBSig
                 )
             }.value
 
@@ -523,11 +492,6 @@ final class UsageMonitorStore {
                     self.officialReport = payload.officialReport
                     self.localReport = payload.localReport
                     self.weeklyCapacityEstimate = payload.weeklyCapacityEstimate
-                    if payload.auditGeneration >= self.appliedAuditStateGeneration {
-                        self.appliedAuditStateGeneration = payload.auditGeneration
-                        self.safetyAuditReport = payload.safetyAuditReport
-                        self.lastAuditLogSignature = payload.auditLogSignature
-                    }
                 }
 
                 if self.hasLoadedInitialReport && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
@@ -626,9 +590,6 @@ final class UsageMonitorStore {
         agentPollTask?.cancel()
         agentPollTask = nil
         isAgentPollInFlight = false
-        auditPollTask?.cancel()
-        auditPollTask = nil
-        isAuditPollInFlight = false
         retrySyncTask?.cancel()
         retrySyncTask = nil
         startupSyncTask?.cancel()
@@ -648,7 +609,6 @@ final class UsageMonitorStore {
             self.wakeObserver = nil
         }
         transcriptIndex.flushLedger()
-        safetyAuditMonitor.flush()
     }
 
     func syncOfficialInBackground(force: Bool, userInitiated: Bool = false) async {
@@ -1172,53 +1132,7 @@ final class UsageMonitorStore {
             }
         }
 
-        if preferences.showSafetyAuditInMenuBar {
-            let item = safetyAuditMenuBarColumn()
-            columns.append(item)
-        }
-
         return columns
-    }
-
-    /// Shows the Safety Audit section only when enabled and either audit telemetry exists
-    /// or the user is actively/recently using a Gemini 4 family model (Decision D4).
-    var shouldDisplaySafetyAuditSection: Bool {
-        guard preferences.safetyAuditSectionDensity != .hidden else { return false }
-        if safetyAuditReport.hasAnyData { return true }
-        if SafetyAuditLogParser.isGemini4Model(officialReport.activeModelName) { return true }
-        if localReport.todayByModel.contains(where: { SafetyAuditLogParser.isGemini4Model($0.model) }) { return true }
-        if localReport.byModel.contains(where: { SafetyAuditLogParser.isGemini4Model($0.model) }) { return true }
-        return false
-    }
-
-    func safetyAuditMenuBarSample() -> (text: String, hex: UInt32) {
-        let audit = safetyAuditReport.fiveHour
-        let visible = localReport.fiveHour.geminiCostUSD
-        guard audit.hasCloudOverhead else {
-            return ("1.0×", 0x5EC27B)
-        }
-        let share = audit.overheadShare(visibleCostUSD: visible)
-        let hex: UInt32
-        if audit.rateLimit429Count > 0 || audit.stage3ParentFallbackCalls > 0 || share >= 0.35 {
-            hex = 0xE5584F
-        } else if share >= 0.15 || audit.stage3Calls > 0 {
-            hex = 0xE3A24B
-        } else {
-            hex = 0x5EC27B
-        }
-        if let mult = audit.burnMultiplier(visibleCostUSD: visible), mult.isFinite {
-            let formatted = mult >= 10 ? String(format: "%.0f×", mult) : String(format: "%.1f×", mult)
-            return (formatted, hex)
-        }
-        if audit.stage3Calls > 0 {
-            return ("S3:\(audit.stage3Calls)", hex)
-        }
-        return ("+\(audit.totalCloudCalls)", hex)
-    }
-
-    private func safetyAuditMenuBarColumn() -> MenuBarColumnItem {
-        let sample = safetyAuditMenuBarSample()
-        return MenuBarColumnItem(topLabel: "AUDIT", value: sample.text, valueHex: sample.hex)
     }
 
     private func startTimer() {
@@ -1247,7 +1161,6 @@ final class UsageMonitorStore {
 
     private func pollRunningAgentsIfNeeded() {
         agentPollTick &+= 1
-        pollSafetyAuditLogIfNeeded()
 
         guard !isAgentPollInFlight else { return }
         isAgentPollInFlight = true
@@ -1294,62 +1207,6 @@ final class UsageMonitorStore {
             }
             if countChanged {
                 self.onMenuBarUpdate?()
-            }
-        }
-    }
-
-    /// Near-zero-overhead 3-second `lstat` check off `@MainActor` on Desktop `language_server.log` for live safety audit updates.
-    private func pollSafetyAuditLogIfNeeded() {
-        guard !isAuditPollInFlight else { return }
-        isAuditPollInFlight = true
-        auditStateGeneration &+= 1
-        let targetGen = auditStateGeneration
-
-        let monitor = safetyAuditMonitor
-        let previousSig = lastAuditLogSignature
-        let reset5h = officialReport.primaryFiveHour?.resetTime
-        let resetWeek = officialReport.primaryWeekly?.resetTime
-        let billingDay = preferences.billingDay > 0 ? preferences.billingDay : nil
-
-        auditPollTask = Task { [weak self] in
-            let payload: AuditPollPayload = await Task.detached(priority: .utility) {
-                let currentSig = monitor.activeLogSignature()
-                guard currentSig != previousSig else {
-                    return AuditPollPayload(generation: targetGen, logSignature: currentSig, report: nil)
-                }
-                let report = monitor.refresh(
-                    now: Date(),
-                    officialFiveHourResetTime: reset5h,
-                    officialWeeklyResetTime: resetWeek,
-                    billingDay: billingDay,
-                    includeCLIDirectory: false
-                )
-                return AuditPollPayload(generation: targetGen, logSignature: currentSig, report: report)
-            }.value
-
-            guard let self else { return }
-            self.isAuditPollInFlight = false
-            guard !Task.isCancelled else { return }
-            guard payload.generation >= self.appliedAuditStateGeneration else { return }
-            self.appliedAuditStateGeneration = payload.generation
-            self.lastAuditLogSignature = payload.logSignature
-
-            guard let report = payload.report else { return }
-            let changed = self.safetyAuditReport.fiveHour != report.fiveHour
-                || self.safetyAuditReport.today != report.today
-                || self.safetyAuditReport.week != report.week
-                || self.safetyAuditReport.lastStage3At != report.lastStage3At
-            if changed {
-                if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                    self.safetyAuditReport = report
-                } else {
-                    withAnimation(.smooth(duration: 0.35)) {
-                        self.safetyAuditReport = report
-                    }
-                }
-                if self.preferences.showSafetyAuditInMenuBar {
-                    self.onMenuBarUpdate?()
-                }
             }
         }
     }
