@@ -1619,6 +1619,260 @@ struct UsageCoreSelfTest {
                 "TranscriptIndex.defaultSources includes paired desktop and CLI directories")
         }
 
+        runCase("QuotaEstimator v2: 14-point composition drift regression, k_act rollover, legacy v1 JSON, and cross-restart bounce") {
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory.appendingPathComponent("aum-test-drift-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tmp) }
+            let calURL = tmp.appendingPathComponent("calibration.json")
+
+            let resetEpoch = 1_800_000_000.0
+            let resetDate = Date(timeIntervalSince1970: resetEpoch)
+            let seedJSON = """
+            {"version":1,"windows":{"drift@test.com|weekly":{"resetEpoch":\(Int(resetEpoch)),"samples":[],"priorCostUSD":1683.16,"priorTokens":5000000000,"lastUsed":0,"lastRequests":0,"lastCostUSD":0,"lastTokens":0}}}
+            """
+            try seedJSON.write(to: calURL, atomically: true, encoding: .utf8)
+
+            let points: [(u: Double, cost: Double, req: Int)] = [
+                (0.14519, 328.62, 4352),
+                (0.15250, 331.19, 4384),
+                (0.15452, 338.47, 4533),
+                (0.15671, 345.89, 4637),
+                (0.16035, 348.13, 4650),
+                (0.16250, 362.38, 4897),
+                (0.16580, 373.44, 5014),
+                (0.17060, 377.86, 5053),
+                (0.17291, 392.70, 5228),
+                (0.17713, 395.61, 5239),
+                (0.18115, 413.87, 5433),
+                (0.19015, 431.04, 5598),
+                (0.19380, 443.65, 5726),
+                (0.19690, 451.10, 5823),
+            ]
+
+            let estimator = QuotaEstimator(fileURL: calURL)
+            var lastEst: QuotaCapacityEstimate?
+            let baseCapture = resetDate.addingTimeInterval(-3 * 86_400)
+            for (idx, pt) in points.enumerated() {
+                let tok = Int((pt.u * 6_890_000_000.0).rounded())
+                lastEst = estimator.observeAndEstimateWeekly(
+                    accountKey: "drift@test.com",
+                    resetTime: resetDate,
+                    usedFraction: pt.u,
+                    spentCostUSD: pt.cost,
+                    spentTokens: tok,
+                    requestCount: pt.req,
+                    capturedAt: baseCapture.addingTimeInterval(Double(idx) * 600.0),
+                    planTier: "Ultra"
+                )
+            }
+            check(lastEst?.isBlendedWithPrior == true, "14-point composition drift must stay blended with prior (no false regime shift)")
+            check(lastEst?.usedPriorOnly == false, "14-point drift estimate must not be prior-only")
+            check((lastEst?.fullCostUSD ?? 0) >= 2300.0 && (lastEst?.fullCostUSD ?? 0) <= 2460.0,
+                  "14-point drift estimate must fall in $2,300..$2,460, got \(lastEst?.fullCostUSD ?? -1)")
+
+            let nextReset = resetDate.addingTimeInterval(7 * 86_400)
+            let rolled = estimator.observeAndEstimateWeekly(
+                accountKey: "drift@test.com",
+                resetTime: nextReset,
+                usedFraction: 0.005,
+                spentCostUSD: 10.0,
+                spentTokens: 30_000_000,
+                requestCount: 2,
+                capturedAt: resetDate.addingTimeInterval(3600),
+                planTier: "Ultra"
+            )
+            check(rolled?.usedPriorOnly == true, "Early next week should return archived prior")
+            check((rolled?.fullCostUSD ?? 0) > 2000.0 && (rolled?.fullCostUSD ?? 0) < 2110.0,
+                  "Rollover must archive k_act rather than raw Theil-Sen, got \(rolled?.fullCostUSD ?? -1)")
+
+            // Legacy v1 JSON without new optional keys decodes cleanly + post-bounce persists across reload.
+            let legacyURL = tmp.appendingPathComponent("legacy.json")
+            let legacyJSON = """
+            {"version":1,"windows":{"legacy@test.com|weekly":{"resetEpoch":\(Int(resetEpoch)),"samples":[{"u":0.21,"costUSD":6,"tokens":600000,"requests":8}],"priorCostUSD":600,"priorTokens":6000000,"lastUsed":0.21,"lastRequests":8,"lastCostUSD":6,"lastTokens":600000}}}
+            """
+            try legacyJSON.write(to: legacyURL, atomically: true, encoding: .utf8)
+            let leg1 = QuotaEstimator(fileURL: legacyURL)
+            let b1 = leg1.observeAndEstimateWeekly(accountKey: "legacy@test.com", resetTime: resetDate, usedFraction: 0.05, spentCostUSD: 100, spentTokens: 10_000_000, requestCount: 10)
+            check(b1?.usedPriorOnly == true, "Hard bounce from 0.21 -> 0.05 must return prior only")
+            let leg2 = QuotaEstimator(fileURL: legacyURL)
+            let b2 = leg2.observeAndEstimateWeekly(accountKey: "legacy@test.com", resetTime: resetDate, usedFraction: 0.06, spentCostUSD: 106, spentTokens: 11_000_000, requestCount: 11)
+            check(b2?.usedPriorOnly == true, "Post-bounce protection must persist across restart")
+            let b3 = leg2.observeAndEstimateWeekly(accountKey: "legacy@test.com", resetTime: resetDate, usedFraction: 0.08, spentCostUSD: 118, spentTokens: 13_000_000, requestCount: 12)
+            check(b3?.usedPriorOnly == false && abs((b3?.fullCostUSD ?? 0) - 600.0) < 5.0, "Post-bounce 3-point slope must recover $600")
+        }
+
+        runCase("QuotaEstimator v2: bounce debouncing, zeroing, early reset, anchor drift, out-of-order, and planTier upgrade") {
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory.appendingPathComponent("aum-test-bounce-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tmp) }
+            let calURL = tmp.appendingPathComponent("calibration.json")
+
+            let reset = Date(timeIntervalSince1970: 1_800_000_000)
+            let t0 = reset.addingTimeInterval(-4 * 86_400)
+            let seedJSON = """
+            {"version":1,"windows":{"b@test.com|weekly":{"resetEpoch":\(Int(reset.timeIntervalSince1970)),"samples":[],"priorCostUSD":1000,"priorTokens":10000000,"lastUsed":0,"lastRequests":0,"lastCostUSD":0,"lastTokens":0}}}
+            """
+            try seedJSON.write(to: calURL, atomically: true, encoding: .utf8)
+
+            let est = QuotaEstimator(fileURL: calURL)
+            _ = est.observeAndEstimateWeekly(accountKey: "b@test.com", resetTime: reset, usedFraction: 0.10, spentCostUSD: 100, spentTokens: 1_000_000, requestCount: 10, capturedAt: t0, planTier: "  Pro ")
+            _ = est.observeAndEstimateWeekly(accountKey: "b@test.com", resetTime: reset, usedFraction: 0.12, spentCostUSD: 120, spentTokens: 1_200_000, requestCount: 12, capturedAt: t0.addingTimeInterval(600), planTier: "Pro")
+            let s3 = est.observeAndEstimateWeekly(accountKey: "b@test.com", resetTime: reset, usedFraction: 0.15, spentCostUSD: 150, spentTokens: 1_500_000, requestCount: 15, capturedAt: t0.addingTimeInterval(1200), planTier: "Pro")
+            check(s3?.sampleCount == 3, "Expected 3 samples before soft dip")
+
+            // Single soft drop (-0.006) + duplicate snapshot tick must NOT clear samples.
+            let soft1 = est.observeAndEstimateWeekly(accountKey: "b@test.com", resetTime: reset, usedFraction: 0.144, spentCostUSD: 151, spentTokens: 1_510_000, requestCount: 16, capturedAt: t0.addingTimeInterval(1800), planTier: "Pro")
+            check(soft1?.sampleCount == 3 && soft1?.usedPriorOnly == false, "Single soft dip must not clear samples")
+            let softDup = est.observeAndEstimateWeekly(accountKey: "b@test.com", resetTime: reset, usedFraction: 0.144, spentCostUSD: 151, spentTokens: 1_510_000, requestCount: 16, capturedAt: t0.addingTimeInterval(1800), planTier: "Pro")
+            check(softDup?.sampleCount == 3, "Same capturedAt tick must not confirm pending soft bounce")
+
+            // Second consecutive drop with newer capturedAt confirms bounce.
+            let soft2 = est.observeAndEstimateWeekly(accountKey: "b@test.com", resetTime: reset, usedFraction: 0.143, spentCostUSD: 152, spentTokens: 1_520_000, requestCount: 17, capturedAt: t0.addingTimeInterval(2400), planTier: "Pro")
+            check(soft2?.sampleCount == 1 && soft2?.usedPriorOnly == true, "Second consecutive soft drop must reset samples")
+
+            // Hard drop (> 0.02) resets immediately, and `u == 0` requires two distinct capturedAt observations.
+            _ = est.observeAndEstimateWeekly(accountKey: "b@test.com", resetTime: reset, usedFraction: 0.18, spentCostUSD: 189, spentTokens: 1_890_000, requestCount: 20, capturedAt: t0.addingTimeInterval(3000), planTier: "Pro")
+            let hard = est.observeAndEstimateWeekly(accountKey: "b@test.com", resetTime: reset, usedFraction: 0.15, spentCostUSD: 190, spentTokens: 1_900_000, requestCount: 21, capturedAt: t0.addingTimeInterval(3600), planTier: "Pro")
+            check(hard?.sampleCount == 1 && hard?.usedPriorOnly == true, "Hard drop (> 0.02) must reset immediately")
+
+            _ = est.observeAndEstimateWeekly(accountKey: "b@test.com", resetTime: reset, usedFraction: 0.165, spentCostUSD: 205, spentTokens: 2_050_000, requestCount: 23, capturedAt: t0.addingTimeInterval(4200), planTier: "Pro")
+            let preZero = est.observeAndEstimateWeekly(accountKey: "b@test.com", resetTime: reset, usedFraction: 0.18, spentCostUSD: 220, spentTokens: 2_200_000, requestCount: 25, capturedAt: t0.addingTimeInterval(4800), planTier: "Pro")
+            check(preZero?.sampleCount == 3, "Expected 3 samples before zeroing glitch test")
+
+            // Single u == 0 glitch + duplicate tick must NOT clear samples; recovery preserves them.
+            let zGlitch = est.observeAndEstimateWeekly(accountKey: "b@test.com", resetTime: reset, usedFraction: 0.0, spentCostUSD: 220, spentTokens: 2_200_000, requestCount: 25, capturedAt: t0.addingTimeInterval(5400), planTier: "Pro")
+            check(zGlitch?.sampleCount == 3 && zGlitch?.usedPriorOnly == true, "Single u == 0 glitch must NOT clear samples")
+            let zDup = est.observeAndEstimateWeekly(accountKey: "b@test.com", resetTime: reset, usedFraction: 0.0, spentCostUSD: 220, spentTokens: 2_200_000, requestCount: 25, capturedAt: t0.addingTimeInterval(5400), planTier: "Pro")
+            check(zDup?.sampleCount == 3, "Duplicate u == 0 tick must NOT confirm zeroing")
+            let zRecover = est.observeAndEstimateWeekly(accountKey: "b@test.com", resetTime: reset, usedFraction: 0.19, spentCostUSD: 230, spentTokens: 2_300_000, requestCount: 27, capturedAt: t0.addingTimeInterval(6000), planTier: "Pro")
+            check(zRecover?.sampleCount == 4 && zRecover?.usedPriorOnly == false, "Non-zero recovery after single u == 0 must preserve samples")
+
+            // Two consecutive u == 0 with distinct capturedAt confirm zeroing.
+            let zPend = est.observeAndEstimateWeekly(accountKey: "b@test.com", resetTime: reset, usedFraction: 0.0, spentCostUSD: 230, spentTokens: 2_300_000, requestCount: 27, capturedAt: t0.addingTimeInterval(6600), planTier: "Pro")
+            check(zPend?.sampleCount == 4, "First u == 0 after recovery must stay pending")
+            let zConfirm = est.observeAndEstimateWeekly(accountKey: "b@test.com", resetTime: reset, usedFraction: 0.0, spentCostUSD: 230, spentTokens: 2_300_000, requestCount: 27, capturedAt: t0.addingTimeInterval(7200), planTier: "Pro")
+            check(zConfirm?.sampleCount == 0 && zConfirm?.usedPriorOnly == true, "Second consecutive u == 0 with distinct capturedAt must clear samples")
+
+            // Isolated out-of-order older capturedAt (same planTier) ignored.
+            let ooo = est.observeAndEstimateWeekly(accountKey: "b@test.com", resetTime: reset, usedFraction: 0.50, spentCostUSD: 999, spentTokens: 9_999_000, requestCount: 99, capturedAt: t0.addingTimeInterval(-60), planTier: "Pro")
+            check(ooo?.usedPriorOnly == true && abs((ooo?.fullCostUSD ?? 0) - 1000.0) < 1.0 && ooo?.sampleCount == 0, "Out-of-order snapshot must be ignored")
+
+            // Early reset preserves prior ($1000) and resets samples.
+            let tEarly = t0.addingTimeInterval(7800)
+            let earlyReset = reset.addingTimeInterval(-2 * 86_400)
+            let early = est.observeAndEstimateWeekly(accountKey: "b@test.com", resetTime: earlyReset, usedFraction: 0.01, spentCostUSD: 10, spentTokens: 100_000, requestCount: 2, capturedAt: tEarly, planTier: "pro")
+            check(early?.usedPriorOnly == true && abs((early?.fullCostUSD ?? 0) - 1000.0) < 1.0 && early?.sampleCount == 1,
+                  "Early reset must preserve prior and restart sampling")
+
+            // Populate high usage then trigger non-full-week anchor drift (< 6d forward while before reset): must NOT archive into prior.
+            _ = est.observeAndEstimateWeekly(accountKey: "b@test.com", resetTime: earlyReset, usedFraction: 0.06, spentCostUSD: 200, spentTokens: 2_000_000, requestCount: 10, capturedAt: tEarly.addingTimeInterval(600), planTier: "pro")
+            _ = est.observeAndEstimateWeekly(accountKey: "b@test.com", resetTime: earlyReset, usedFraction: 0.12, spentCostUSD: 500, spentTokens: 5_000_000, requestCount: 20, capturedAt: tEarly.addingTimeInterval(1200), planTier: "pro")
+            let driftedReset = earlyReset.addingTimeInterval(3 * 86_400)
+            let drift = est.observeAndEstimateWeekly(accountKey: "b@test.com", resetTime: driftedReset, usedFraction: 0.0, spentCostUSD: 0, spentTokens: 0, requestCount: 0, capturedAt: tEarly.addingTimeInterval(1800), planTier: "pro")
+            check(drift?.usedPriorOnly == true && abs((drift?.fullCostUSD ?? 0) - 1000.0) < 1.0 && drift?.sampleCount == 0,
+                  "Non-full-week anchor drift (< 6d) must not corrupt historical prior")
+        }
+
+        runCase("QuotaEstimator v2: early-week heavy usage adaptive shift threshold, planTier sanitization, and fallback compatibility") {
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory.appendingPathComponent("aum-test-tier-heavy-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tmp) }
+
+            // 1. Adaptive Regime Shift threshold: prior $1,683.16, span = 0.035, 1.545x surge ($2,600) must NOT trigger shift (threshold = 1.45 + 0.01/0.035 ≈ 1.736).
+            let heavyURL = tmp.appendingPathComponent("heavy.json")
+            let reset = Date(timeIntervalSince1970: 1_800_000_000)
+            let t0 = reset.addingTimeInterval(-6 * 86_400)
+            let heavySeed = """
+            {"version":1,"windows":{"heavy@test.com|weekly":{"resetEpoch":\(Int(reset.timeIntervalSince1970)),"samples":[],"priorCostUSD":1683.16,"priorTokens":5000000000,"lastUsed":0,"lastRequests":0,"lastCostUSD":0,"lastTokens":0}}}
+            """
+            try heavySeed.write(to: heavyURL, atomically: true, encoding: .utf8)
+            let heavyEst = QuotaEstimator(fileURL: heavyURL)
+            _ = heavyEst.observeAndEstimateWeekly(accountKey: "heavy@test.com", resetTime: reset, usedFraction: 0.015, spentCostUSD: 39.0, spentTokens: 110_000_000, requestCount: 4, capturedAt: t0, planTier: "Ultra")
+            _ = heavyEst.observeAndEstimateWeekly(accountKey: "heavy@test.com", resetTime: reset, usedFraction: 0.030, spentCostUSD: 78.0, spentTokens: 220_000_000, requestCount: 8, capturedAt: t0.addingTimeInterval(600), planTier: "Ultra")
+            let heavyRes = heavyEst.observeAndEstimateWeekly(accountKey: "heavy@test.com", resetTime: reset, usedFraction: 0.050, spentCostUSD: 130.0, spentTokens: 365_000_000, requestCount: 12, capturedAt: t0.addingTimeInterval(1200), planTier: "Ultra")
+            check(heavyRes?.isBlendedWithPrior == true && heavyRes?.usedPriorOnly == false, "Short-span early-week 1.545x surge must stay blended under adaptive threshold")
+            check((heavyRes?.fullCostUSD ?? 0) > 2150.0 && (heavyRes?.fullCostUSD ?? 0) < 2400.0, "Adaptive-threshold blended estimate should stay near $2,294, got \(heavyRes?.fullCostUSD ?? -1)")
+
+            // 2. Existing window fallback prior compatibility + planTier sanitization + upgrade suppression across reload.
+            let tierURL = tmp.appendingPathComponent("tier.json")
+            let tierSeed = """
+            {"version":1,"windows":{"tier@test.com|weekly":{"resetEpoch":\(Int(reset.timeIntervalSince1970)),"samples":[],"lastUsed":0,"lastRequests":0,"lastCostUSD":0,"lastTokens":0}}}
+            """
+            try tierSeed.write(to: tierURL, atomically: true, encoding: .utf8)
+            let tierEst = QuotaEstimator(fileURL: tierURL)
+            let seeded = tierEst.observeAndEstimateWeekly(accountKey: "tier@test.com", resetTime: reset, usedFraction: 0.005, spentCostUSD: 3, spentTokens: 30_000, requestCount: 1, fallbackPriorCostUSD: 600, fallbackPriorTokens: 6_000_000, capturedAt: t0, planTier: "  Google   AI_Pro!! /ignored\n")
+            check(seeded?.usedPriorOnly == true && abs((seeded?.fullCostUSD ?? 0) - 600.0) < 1.0, "Existing window without prior must still seed from fallbackPriorCostUSD")
+            let diskJSON = try String(contentsOf: tierURL, encoding: .utf8)
+            check(diskJSON.contains("google ai_pro ignored") && !diskJSON.contains("!!") && !diskJSON.contains("/"),
+                  "Persisted planTier must sanitize to [a-z0-9 _-] <= 32 chars")
+
+            let upgradeStart = tierEst.observeAndEstimateWeekly(accountKey: "tier@test.com", resetTime: reset, usedFraction: 0.005, spentCostUSD: 10, spentTokens: 100_000, requestCount: 1, fallbackPriorCostUSD: 600, fallbackPriorTokens: 6_000_000, capturedAt: t0.addingTimeInterval(600), planTier: "Ultra")
+            check(upgradeStart == nil, "Plan tier upgrade must clear prior and enter cold start")
+
+            let reloadedTier = QuotaEstimator(fileURL: tierURL)
+            let stillCold = reloadedTier.observeAndEstimateWeekly(accountKey: "tier@test.com", resetTime: reset, usedFraction: 0.008, spentCostUSD: 16, spentTokens: 160_000, requestCount: 2, fallbackPriorCostUSD: 600, fallbackPriorTokens: 6_000_000, capturedAt: t0.addingTimeInterval(1200), planTier: "ultra")
+            check(stillCold == nil, "tierResetPriorSuppressed must persist across reload so fallback cannot resurrect old tier prior")
+
+            let ultraCold = reloadedTier.observeAndEstimateWeekly(accountKey: "tier@test.com", resetTime: reset, usedFraction: 0.03, spentCostUSD: 60, spentTokens: 600_000, requestCount: 6, fallbackPriorCostUSD: 600, fallbackPriorTokens: 6_000_000, capturedAt: t0.addingTimeInterval(1800), planTier: "ultra")
+            check(ultraCold?.isBlendedWithPrior == false && abs((ultraCold?.fullCostUSD ?? 0) - 2000.0) < 1.0,
+                  "Ultra cold-start must compute new tier capacity ($2,000)")
+        }
+
+        runCase("UsageAggregator v2: elapsedDaysExact, trailing7d, expired weekly reset stepping, and month/week projections") {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+            let agg = UsageAggregator(pricing: .default, calendar: calendar)
+
+            let day17Start = ISO8601DateParser.parse("2026-12-09T08:50:08Z")!
+            let futureReset = ISO8601DateParser.parse("2026-12-13T08:50:08Z")!
+            let rStart = agg.aggregate(records: [], conversationCount: 0, now: day17Start, officialWeeklyResetTime: futureReset, billingDay: 23)
+            check(rStart.monthPeriod?.currentDay == 17 && abs((rStart.monthPeriod?.elapsedDaysExact ?? -1) - 16.0) < 1e-6,
+                  "Day 17 start must have currentDay=17 and elapsedDaysExact=16.0")
+
+            // Expired weekly reset steps forward by 7d multiples instead of falling back to now - 7d.
+            let expiredReset = ISO8601DateParser.parse("2026-12-13T08:50:08Z")!
+            let now1hPast = expiredReset.addingTimeInterval(3600)
+            let oldWeekRec = TranscriptRecord(timestamp: expiredReset.addingTimeInterval(-3600), model: "gemini-2.5-pro", inputTokens: 1_000_000, cacheReadTokens: 0, outputTokens: 0, conversationId: "old")
+            let newWeekRec = TranscriptRecord(timestamp: expiredReset.addingTimeInterval(1800), model: "gemini-2.5-pro", inputTokens: 200_000, cacheReadTokens: 0, outputTokens: 0, conversationId: "new")
+            let tooOldRec = TranscriptRecord(timestamp: now1hPast.addingTimeInterval(-8 * 86_400), model: "gemini-2.5-pro", inputTokens: 5_000_000, cacheReadTokens: 0, outputTokens: 0, conversationId: "old8d")
+            let expReport = agg.aggregate(records: [tooOldRec, oldWeekRec, newWeekRec], conversationCount: 3, now: now1hPast, officialWeeklyResetTime: expiredReset, billingDay: 23)
+            check(expReport.weekPeriod?.start == expiredReset, "Expired weekly reset must step forward to [reset, reset+7d-1]")
+            check(expReport.week.requestCount == 1 && expReport.week.uncachedInputTokens == 200_000, "New week must exclude pre-reset record")
+            check(expReport.trailing7dTokens == 1_200_000 && expReport.trailing7dCostUSD > expReport.week.estimatedCostUSD,
+                  "Trailing 7d must sum all records within [now-7d, now]")
+
+            let now8dPast = expiredReset.addingTimeInterval(8 * 86_400 + 7200)
+            let exp8d = agg.aggregate(records: [], conversationCount: 0, now: now8dPast, officialWeeklyResetTime: expiredReset, billingDay: 23)
+            check(exp8d.weekPeriod?.start == expiredReset.addingTimeInterval(7 * 86_400), "Multi-week expired reset must step by integer multiples of 7d")
+
+            // Month run-rate projection & early-month trailing 7d daily average.
+            let pStart = ISO8601DateParser.parse("2026-11-23T08:50:08Z")!
+            let pEnd = ISO8601DateParser.parse("2026-12-23T08:50:07Z")!
+            let mp163 = BillingPeriodInfo(start: pStart, end: pEnd, currentDay: 17, totalDays: 30, remainingDays: 14, elapsedDaysExact: 16.3)
+            let ms = UsageWindowSummary(uncachedInputTokens: 500_000_000, requestCount: 1000, estimatedCostUSD: 1946.21, geminiCostUSD: 1900.0)
+            let mProj = UsageAggregator.projectMonth(summary: ms, period: mp163, trailing7dCostUSD: 700, trailing7dTokens: 200_000_000)
+            check(mProj?.isRunRate == true && abs((mProj?.costUSD ?? 0) - (1946.21 / 16.3 * 30.0)) < 0.01, "Month >= 3d must extrapolate with exact elapsedDaysExact")
+
+            let mpEarly = BillingPeriodInfo(start: pStart, end: pEnd, currentDay: 1, totalDays: 30, remainingDays: 30, elapsedDaysExact: 0.5)
+            let es = UsageWindowSummary(uncachedInputTokens: 10_000_000, requestCount: 10, estimatedCostUSD: 40.0)
+            let mEarly = UsageAggregator.projectMonth(summary: es, period: mpEarly, trailing7dCostUSD: 700, trailing7dTokens: 70_000_000)
+            check(mEarly?.isRunRate == true && abs((mEarly?.costUSD ?? 0) - 2990.0) < 0.01 && abs((mEarly?.remainingCostUSD ?? 0) - 2950.0) < 0.01,
+                  "Month < 3d with trailing7d must use trailing 7d daily average")
+
+            // Week calibrated projection uses (1 - u) * fullWeek when fresh, ignoring Claude spend, and falls back to fullWeek - geminiCostUSD when stale.
+            let wp = BillingPeriodInfo(start: pStart, end: pStart.addingTimeInterval(7 * 86_400 - 1), currentDay: 4, totalDays: 7, remainingDays: 4, elapsedDaysExact: 3.5)
+            let wsMixed = UsageWindowSummary(uncachedInputTokens: 100_000_000, requestCount: 200, estimatedCostUSD: 600.0, geminiCostUSD: 450.0)
+            let wFresh = UsageAggregator.projectWeek(summary: wsMixed, period: wp, calibratedFullWeekCostUSD: 2400, calibratedFullWeekTokens: 6_000_000_000, officialWeeklyUsedFraction: 0.20, officialQuotaIsStale: false, officialWeeklyResetElapsed: false)
+            check(wFresh?.isRunRate == false && abs((wFresh?.remainingCostUSD ?? 0) - 1920.0) < 0.01, "Fresh week remaining must equal (1 - u) * fullWeek")
+            let wStale = UsageAggregator.projectWeek(summary: wsMixed, period: wp, calibratedFullWeekCostUSD: 2400, calibratedFullWeekTokens: 6_000_000_000, officialWeeklyUsedFraction: 0.20, officialQuotaIsStale: true, officialWeeklyResetElapsed: false)
+            check(wStale?.isRunRate == false && abs((wStale?.remainingCostUSD ?? 0) - 1950.0) < 0.01, "Stale week remaining must fall back to fullWeek - geminiCostUSD")
+            let wRunRate = UsageAggregator.projectWeek(summary: wsMixed, period: wp, calibratedFullWeekCostUSD: nil, calibratedFullWeekTokens: nil, officialWeeklyUsedFraction: nil, officialQuotaIsStale: true, officialWeeklyResetElapsed: false)
+            check(wRunRate?.isRunRate == true && abs((wRunRate?.costUSD ?? 0) - 1200.0) < 0.01, "Uncalibrated week must fall back to exact-elapsed run-rate")
+        }
+
         print("Summary: \(runner.passed) assertions passed, \(runner.failed) failed.")
         if runner.failed > 0 {
             exit(1)

@@ -296,12 +296,14 @@ test('aggregateUsage aligns billingDay=0 to rolling 30 days, formats HH:mm:ss bo
   assert.equal(aggRolling.periods.month.requestCount, 2);
   assert.ok(Math.abs(aggRolling.periods.month.estimatedCostUSD - 9.0) < 1e-9);
   assert.equal(aggRolling.periods.month.totalDays, 30);
-  assert.equal(aggRolling.periods.month.projectedCostUSD, null); // unset billingDay + no savedFullWeekCostUSD -> null
-  assert.equal(aggRolling.periods.week.projectedCostUSD, 3.0 * 7); // Day 1/7 fallback: cost * (7 / 1)
+  assert.equal(aggRolling.periods.month.projectedCostUSD, null); // unset billingDay -> null
+  assert.equal(aggRolling.periods.week.projectedCostUSD, 3.0 * 7); // elapsed < 1d -> denom = max(elapsed, 1) = 1
+  assert.equal(aggRolling.periods.week.projectedRemainingCostUSD, 3.0 * 6);
+  assert.equal(aggRolling.periods.week.projectionIsRunRate, true);
   assert.equal(aggRolling.periods.today.projectedCostUSD, null);
   assert.equal(aggRolling.periods.all.projectedCostUSD, null);
 
-  // Case B: billingDay = 23 WITH savedFullWeekCostUSD (matches SpendSectionView.swift:578-584)
+  // Case B: billingDay = 23 WITH savedFullWeekCostUSD -> week uses calibrated capacity, month stays run-rate (Scheme A)
   const savedFullWeekCostUSD = 1588.4747090670203;
   const aggCalibrated = aggregateUsage({
     records,
@@ -314,32 +316,62 @@ test('aggregateUsage aligns billingDay=0 to rolling 30 days, formats HH:mm:ss bo
   assert.ok(
     Math.abs((aggCalibrated.periods.week.projectedCostUSD ?? 0) - savedFullWeekCostUSD) < 1e-9,
   );
-  const expectedMonthProjected = savedFullWeekCostUSD * (30 / 7);
+  assert.equal(aggCalibrated.periods.week.projectionIsRunRate, false);
+  // No officialWeeklyUsedFraction supplied -> falls back to fullWeekCostUSD - weekGeminiCostUSD ($3.00)
   assert.ok(
-    Math.abs((aggCalibrated.periods.month.projectedCostUSD ?? 0) - expectedMonthProjected) < 1e-6,
+    Math.abs((aggCalibrated.periods.week.projectedRemainingCostUSD ?? 0) - (savedFullWeekCostUSD - 3.0)) < 1e-9,
   );
-  assert.equal(Math.round(aggCalibrated.periods.month.projectedCostUSD ?? 0), 6808);
+  assert.equal(aggCalibrated.periods.month.projectionIsRunRate, true);
 
-  // Case C: billingDay = 23 WITHOUT savedFullWeekCostUSD -> cost * (totalDays / elapsedDays)
+  // Case C: billingDay = 23 WITHOUT savedFullWeekCostUSD -> month projection MUST be identical to Case B (exact elapsedDaysExact run-rate)
   const aggRunRate = aggregateUsage({
     records,
     now,
     officialWeeklyResetMs: weeklyResetMs,
     billingDay: 23,
   });
+  const clockDate = new Date(weeklyResetMs);
+  const cycleStart = new Date(
+    2026,
+    10,
+    23,
+    clockDate.getHours(),
+    clockDate.getMinutes(),
+    clockDate.getSeconds(),
+    0,
+  );
+  const exactMonthElapsed = (now.getTime() - cycleStart.getTime()) / 86_400_000;
   const expectedRunRate =
-    aggRunRate.periods.month.estimatedCostUSD *
-    (aggRunRate.periods.month.totalDays / aggRunRate.periods.month.elapsedDays);
+    (aggRunRate.periods.month.estimatedCostUSD / exactMonthElapsed) *
+    aggRunRate.periods.month.totalDays;
   assert.ok(
     Math.abs((aggRunRate.periods.month.projectedCostUSD ?? 0) - expectedRunRate) < 1e-9,
   );
+  assert.ok(
+    Math.abs(
+      (aggCalibrated.periods.month.projectedCostUSD ?? 0) -
+        (aggRunRate.periods.month.projectedCostUSD ?? 0),
+    ) < 1e-9,
+  );
+  assert.ok(
+    Math.abs(
+      (aggCalibrated.periods.month.projectedRemainingCostUSD ?? 0) -
+        Math.max(0, expectedRunRate - aggCalibrated.periods.month.estimatedCostUSD),
+    ) < 1e-9,
+  );
+
+  // Case D: billingDay = 0 WITH savedFullWeekCostUSD -> month still has no billing cycle projection
+  const aggRollingWithCalib = aggregateUsage({
+    records,
+    now,
+    officialWeeklyResetMs: weeklyResetMs,
+    billingDay: 0,
+    savedFullWeekCostUSD,
+  });
+  assert.equal(aggRollingWithCalib.periods.month.projectedCostUSD, null);
 
   // Period range strings must contain HH:mm:ss matching Swift CachedFormatters
-  const clockDate = new Date(weeklyResetMs);
-  const expectedStartZh = formatPeriodDateTime(
-    new Date(2026, 10, 23, clockDate.getHours(), clockDate.getMinutes(), clockDate.getSeconds(), 0),
-    true,
-  );
+  const expectedStartZh = formatPeriodDateTime(cycleStart, true);
   const expectedEndZh = formatPeriodDateTime(
     new Date(
       new Date(2026, 11, 23, clockDate.getHours(), clockDate.getMinutes(), clockDate.getSeconds(), 0).getTime() -
@@ -574,11 +606,19 @@ test('UsageMonitorEngine and MCP server integrate macOS plist preferences, calib
       now: new Date('2026-12-01T06:30:00Z'),
     });
 
-    // Calibration fallback projectedCostUSD: 1400 for week, 1400 * (30/7) = 6000 for 30-day cycle
+    // Calibration fallback projectedCostUSD: 1400 for week with fresh official usedFraction=0.01 -> remaining=1386.
+    // Month always uses exact run-rate (Scheme A), never 1400 * (30/7) = 6000.
     assert.equal(payload.periods.week.projectedCostUSD, 1400);
-    assert.ok(Math.abs((payload.periods.month.projectedCostUSD ?? 0) - 6000) < 1e-6);
+    assert.equal(payload.periods.week.projectionIsRunRate, false);
+    assert.ok(Math.abs((payload.periods.week.projectedRemainingCostUSD ?? 0) - 1386) < 1e-6);
 
     if (process.platform === 'darwin') {
+      assert.equal(payload.periods.month.projectionIsRunRate, true);
+      assert.ok(
+        payload.periods.month.projectedCostUSD !== null &&
+          payload.periods.month.projectedCostUSD > 10 &&
+          payload.periods.month.projectedCostUSD < 15,
+      );
       assert.equal(payload.preferences.billingDay, 23);
       assert.equal(payload.preferences.billingDaySource, 'mac_app');
       assert.equal(payload.preferences.macAppBillingDay, 23);
@@ -613,4 +653,332 @@ test('UsageMonitorEngine and MCP server integrate macOS plist preferences, calib
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('aggregateUsage Scheme A: month ignores savedFullWeekCostUSD, uses exact elapsedDaysExact, and applies trailing 7d average when elapsed < 3 days', () => {
+  // Local-time cycle anchor Nov 23 08:50:00 -> Dec 23 08:49:59 (30 days exact, DST-safe)
+  const cycleStart = new Date(2026, 10, 23, 8, 50, 0, 0);
+  const clockRefResetMs = cycleStart.getTime() + 7 * 86_400_000;
+
+  // 1. Start of Day 17: elapsedDays === 17 for display, but exact elapsedDaysExact === 16.0
+  const day17Start = new Date(cycleStart.getTime() + 16 * 86_400_000);
+  const midCycleRecords = [
+    {
+      timestampMs: cycleStart.getTime() + 2 * 86_400_000,
+      model: 'gemini-4-neon-high',
+      inputTokens: 0,
+      cacheReadTokens: 0,
+      outputTokens: 16_000_000, // 16M * $15/M = $240.00
+      conversationId: 'c-mid',
+    },
+  ];
+  const aggNoCalib = aggregateUsage({
+    records: midCycleRecords,
+    now: day17Start,
+    officialWeeklyResetMs: day17Start.getTime() + 3 * 86_400_000,
+    billingDay: 23,
+  });
+  const aggWithCalib = aggregateUsage({
+    records: midCycleRecords,
+    now: day17Start,
+    officialWeeklyResetMs: day17Start.getTime() + 3 * 86_400_000,
+    billingDay: 23,
+    savedFullWeekCostUSD: 2500,
+    savedFullWeekTokens: 7_000_000_000,
+  });
+  // Display counter remains Day 17 / 30, while run-rate divides by exact 16.0 days (not 17)
+  assert.equal(aggNoCalib.periods.month.elapsedDays, 17);
+  assert.equal(aggNoCalib.periods.month.totalDays, 30);
+  assert.equal(aggNoCalib.periods.month.projectionIsRunRate, true);
+  assert.equal(aggWithCalib.periods.month.projectionIsRunRate, true);
+  const expectedDay17Proj = (240 / 16.0) * 30; // $450.00 (whereas discrete 17d would give $423.53)
+  assert.ok(Math.abs((aggNoCalib.periods.month.projectedCostUSD ?? 0) - expectedDay17Proj) < 1e-6);
+  assert.ok(
+    Math.abs(
+      (aggWithCalib.periods.month.projectedCostUSD ?? 0) -
+        (aggNoCalib.periods.month.projectedCostUSD ?? 0),
+    ) < 1e-9,
+  );
+  assert.ok(
+    Math.abs((aggNoCalib.periods.month.projectedRemainingCostUSD ?? 0) - (expectedDay17Proj - 240)) <
+      1e-6,
+  );
+  assert.equal(aggNoCalib.periods.month.projectedTokens, Math.round((16_000_000 / 16.0) * 30));
+
+  // 2. Day 1 (elapsed = 0.5 days < 3): uses trailing 7x24h daily average instead of blowing up Day 1 spend
+  const day1Noon = new Date(cycleStart.getTime() + 12 * 3600 * 1000); // elapsedDaysExact = 0.5
+  const earlyRecords = [
+    // 3 days before cycleStart -> INSIDE trailing 7d, OUTSIDE current month
+    {
+      timestampMs: cycleStart.getTime() - 3 * 86_400_000,
+      model: 'gemini-4-neon-high',
+      inputTokens: 0,
+      cacheReadTokens: 0,
+      outputTokens: 42_000_000, // $630.00
+      conversationId: 'c-prev-month',
+    },
+    // 2 hours into Day 1 -> INSIDE both current month and trailing 7d
+    {
+      timestampMs: cycleStart.getTime() + 2 * 3600 * 1000,
+      model: 'gemini-4-neon-high',
+      inputTokens: 0,
+      cacheReadTokens: 0,
+      outputTokens: 4_666_667, // ~$70.000005
+      conversationId: 'c-new-month',
+    },
+    // 10 days before now -> OUTSIDE trailing 7d (must NOT affect 7d avg)
+    {
+      timestampMs: day1Noon.getTime() - 10 * 86_400_000,
+      model: 'gemini-4-neon-high',
+      inputTokens: 0,
+      cacheReadTokens: 0,
+      outputTokens: 100_000_000, // $1500.00
+      conversationId: 'c-old',
+    },
+  ];
+  const aggEarly = aggregateUsage({
+    records: earlyRecords,
+    now: day1Noon,
+    officialWeeklyResetMs: clockRefResetMs,
+    billingDay: 23,
+    savedFullWeekCostUSD: 9999,
+  });
+  const monthSpent = (4_666_667 * 15) / 1_000_000;
+  const trailing7dCost = 630 + monthSpent;
+  const remDays = 30 - 0.5;
+  const expectedEarlyProj = monthSpent + (trailing7dCost / 7) * remDays;
+  const expectedEarlyTokens = Math.round(
+    4_666_667 + ((42_000_000 + 4_666_667) / 7) * remDays,
+  );
+  assert.equal(aggEarly.periods.month.elapsedDays, 1);
+  assert.equal(aggEarly.periods.month.projectionIsRunRate, true);
+  assert.ok(
+    Math.abs((aggEarly.periods.month.projectedCostUSD ?? 0) - expectedEarlyProj) < 1e-6,
+  );
+  assert.ok(
+    Math.abs(
+      (aggEarly.periods.month.projectedRemainingCostUSD ?? 0) - (expectedEarlyProj - monthSpent),
+    ) < 1e-6,
+  );
+  assert.equal(aggEarly.periods.month.projectedTokens, expectedEarlyTokens);
+
+  // 3. Day 1 with $0 spent in new month so far, but prior trailing 7d spend exists -> smooth projection
+  const aggZeroNewMonth = aggregateUsage({
+    records: [earlyRecords[0]], // only $630 from 3 days ago
+    now: day1Noon,
+    officialWeeklyResetMs: clockRefResetMs,
+    billingDay: 23,
+  });
+  const expectedZeroNewProj = (630 / 7) * 29.5; // $90/day * 29.5d = $2655
+  assert.equal(aggZeroNewMonth.periods.month.estimatedCostUSD, 0);
+  assert.equal(aggZeroNewMonth.periods.month.projectionIsRunRate, true);
+  assert.ok(
+    Math.abs((aggZeroNewMonth.periods.month.projectedCostUSD ?? 0) - expectedZeroNewProj) < 1e-6,
+  );
+  assert.ok(
+    Math.abs(
+      (aggZeroNewMonth.periods.month.projectedRemainingCostUSD ?? 0) - expectedZeroNewProj,
+    ) < 1e-6,
+  );
+
+  // 4. Uncalibrated week fallback uses exact elapsedDaysExact with denom = max(elapsed, 1)
+  const weekMid = new Date(cycleStart.getTime() + 3.5 * 86_400_000); // 3.5 days elapsed in 7d week
+  const aggWeekRunRate = aggregateUsage({
+    records: [
+      {
+        timestampMs: cycleStart.getTime() + 86_400_000,
+        model: 'gemini-4-neon-high',
+        inputTokens: 0,
+        cacheReadTokens: 0,
+        outputTokens: 10_000_000, // $150
+        conversationId: 'c-w',
+      },
+    ],
+    now: weekMid,
+    officialWeeklyResetMs: clockRefResetMs,
+    billingDay: 23,
+  });
+  assert.equal(aggWeekRunRate.periods.week.elapsedDays, 4);
+  assert.equal(aggWeekRunRate.periods.week.projectionIsRunRate, true);
+  assert.ok(Math.abs((aggWeekRunRate.periods.week.projectedCostUSD ?? 0) - 300) < 1e-6); // 150 * (7 / 3.5)
+  assert.ok(Math.abs((aggWeekRunRate.periods.week.projectedRemainingCostUSD ?? 0) - 150) < 1e-6);
+});
+
+test('aggregateUsage week remaining uses official (1 - u) * fullWeek when fresh and falls back to fullWeek - weekGeminiCostUSD when stale/elapsed', () => {
+  const now = new Date('2026-12-04T12:00:00Z');
+  const weeklyResetMs = Date.parse('2026-12-08T12:00:00Z'); // 3d elapsed
+  const records = [
+    {
+      timestampMs: Date.parse('2026-12-03T10:00:00Z'),
+      model: 'gemini-4-neon-high',
+      inputTokens: 0,
+      cacheReadTokens: 0,
+      outputTokens: 10_000_000, // $150 Gemini
+      conversationId: 'c-gem',
+    },
+    {
+      timestampMs: Date.parse('2026-12-03T11:00:00Z'),
+      model: 'claude-opus-5.5-high',
+      inputTokens: 0,
+      cacheReadTokens: 0,
+      outputTokens: 20_000_000, // $400 Claude (3P)
+      conversationId: 'c-claude',
+    },
+  ];
+
+  // Fresh official snapshot (u = 0.25): remaining = (1 - 0.25) * 2000 = $1500, unaffected by $400 Claude
+  const aggFresh = aggregateUsage({
+    records,
+    now,
+    officialWeeklyResetMs: weeklyResetMs,
+    officialWeeklyUsedFraction: 0.25,
+    officialQuotaIsStale: false,
+    officialWeeklyResetElapsed: false,
+    billingDay: 23,
+    savedFullWeekCostUSD: 2000,
+    savedFullWeekTokens: 6_000_000_000,
+  });
+  assert.equal(aggFresh.periods.week.estimatedCostUSD, 550);
+  assert.equal(aggFresh.periods.week.geminiCostUSD, 150);
+  assert.equal(aggFresh.periods.week.projectedCostUSD, 2000);
+  assert.equal(aggFresh.periods.week.projectionIsRunRate, false);
+  assert.ok(Math.abs((aggFresh.periods.week.projectedRemainingCostUSD ?? 0) - 1500) < 1e-9);
+
+  // Fresh official snapshot at 100% used (u = 1.0): remaining is 0 (not null)
+  const aggFull = aggregateUsage({
+    records,
+    now,
+    officialWeeklyResetMs: weeklyResetMs,
+    officialWeeklyUsedFraction: 1.0,
+    officialQuotaIsStale: false,
+    officialWeeklyResetElapsed: false,
+    billingDay: 23,
+    savedFullWeekCostUSD: 2000,
+  });
+  assert.equal(aggFull.periods.week.projectedRemainingCostUSD, 0);
+
+  // Stale snapshot: falls back to fullWeek - weekGeminiCostUSD = 2000 - 150 = $1850 (Claude NOT deducted)
+  const aggStale = aggregateUsage({
+    records,
+    now,
+    officialWeeklyResetMs: weeklyResetMs,
+    officialWeeklyUsedFraction: 0.25,
+    officialQuotaIsStale: true,
+    officialWeeklyResetElapsed: false,
+    billingDay: 23,
+    savedFullWeekCostUSD: 2000,
+  });
+  assert.ok(Math.abs((aggStale.periods.week.projectedRemainingCostUSD ?? 0) - 1850) < 1e-9);
+
+  // Elapsed weekly reset: falls back to fullWeek - weekGeminiCostUSD = $1850
+  const aggElapsed = aggregateUsage({
+    records,
+    now,
+    officialWeeklyResetMs: weeklyResetMs,
+    officialWeeklyUsedFraction: 0.0,
+    officialQuotaIsStale: false,
+    officialWeeklyResetElapsed: true,
+    billingDay: 23,
+    savedFullWeekCostUSD: 2000,
+  });
+  assert.ok(Math.abs((aggElapsed.periods.week.projectedRemainingCostUSD ?? 0) - 1850) < 1e-9);
+
+  // Missing officialWeeklyUsedFraction: falls back to fullWeek - weekGeminiCostUSD = $1850
+  const aggMissingU = aggregateUsage({
+    records,
+    now,
+    officialWeeklyResetMs: weeklyResetMs,
+    officialWeeklyUsedFraction: null,
+    officialQuotaIsStale: false,
+    officialWeeklyResetElapsed: false,
+    billingDay: 23,
+    savedFullWeekCostUSD: 2000,
+  });
+  assert.ok(Math.abs((aggMissingU.periods.week.projectedRemainingCostUSD ?? 0) - 1850) < 1e-9);
+});
+
+test('aggregateUsage advances elapsed officialWeeklyResetMs by integer multiples of 7 days instead of falling back to rolling 7d', () => {
+  const WEEK_MS = 7 * 86_400 * 1000;
+  const staleResetMs = Date.parse('2026-12-08T06:00:00Z');
+
+  // 1. 1 hour past staleResetMs -> advances by 1 week so weekStartMs = staleResetMs
+  const now1hPast = new Date(staleResetMs + 3600 * 1000);
+  const recs1 = [
+    {
+      timestampMs: staleResetMs - 30 * 60 * 1000, // 30m BEFORE reset (within now - 7d, must be EXCLUDED)
+      model: 'gemini-4-neon-high',
+      inputTokens: 1_000_000, // $3.00
+      cacheReadTokens: 0,
+      outputTokens: 0,
+      conversationId: 'c-before-reset',
+    },
+    {
+      timestampMs: staleResetMs + 30 * 60 * 1000, // 30m AFTER reset (must be INCLUDED)
+      model: 'gemini-4-neon-high',
+      inputTokens: 2_000_000, // $6.00
+      cacheReadTokens: 0,
+      outputTokens: 0,
+      conversationId: 'c-after-reset',
+    },
+  ];
+  const agg1 = aggregateUsage({
+    records: recs1,
+    now: now1hPast,
+    officialWeeklyResetMs: staleResetMs,
+    billingDay: 0,
+  });
+  assert.equal(agg1.periods.week.requestCount, 1);
+  assert.ok(Math.abs(agg1.periods.week.estimatedCostUSD - 6.0) < 1e-9);
+  assert.equal(agg1.periods.week.elapsedDays, 1);
+  assert.equal(agg1.periods.week.totalDays, 7);
+  assert.equal(
+    agg1.periods.week.periodRangeZh,
+    `${formatPeriodDateTime(new Date(staleResetMs), true)} – ${formatPeriodDateTime(new Date(staleResetMs + WEEK_MS - 1000), true)}`,
+  );
+
+  // 2. Exact reset timestamp (officialWeeklyResetMs === nowMs) -> advances by 1 week
+  const aggExact = aggregateUsage({
+    records: recs1,
+    now: new Date(staleResetMs),
+    officialWeeklyResetMs: staleResetMs,
+    billingDay: 0,
+  });
+  assert.equal(aggExact.periods.week.requestCount, 0);
+  assert.equal(aggExact.periods.week.elapsedDays, 1);
+
+  // 3. 10 days past staleResetMs -> advances by 2 weeks (weekStart = staleResetMs + 7d, 3 days before now)
+  const now10dPast = new Date(staleResetMs + 10 * 86_400 * 1000);
+  const expectedWeekStartMs = staleResetMs + WEEK_MS;
+  const recs3 = [
+    {
+      timestampMs: expectedWeekStartMs - 86_400 * 1000, // 4 days before now (within rolling 7d, before stepped weekStart -> EXCLUDED)
+      model: 'gemini-4-neon-high',
+      inputTokens: 1_000_000, // $3.00
+      cacheReadTokens: 0,
+      outputTokens: 0,
+      conversationId: 'c-prev-week',
+    },
+    {
+      timestampMs: expectedWeekStartMs + 86_400 * 1000, // 2 days before now (after stepped weekStart -> INCLUDED)
+      model: 'gemini-4-neon-high',
+      inputTokens: 3_000_000, // $9.00
+      cacheReadTokens: 0,
+      outputTokens: 0,
+      conversationId: 'c-curr-week',
+    },
+  ];
+  const agg3 = aggregateUsage({
+    records: recs3,
+    now: now10dPast,
+    officialWeeklyResetMs: staleResetMs,
+    billingDay: 0,
+  });
+  assert.equal(agg3.periods.week.requestCount, 1);
+  assert.ok(Math.abs(agg3.periods.week.estimatedCostUSD - 9.0) < 1e-9);
+  assert.equal(agg3.periods.week.elapsedDays, 4);
+  assert.equal(agg3.periods.week.totalDays, 7);
+  assert.equal(
+    agg3.periods.week.periodRangeZh,
+    `${formatPeriodDateTime(new Date(expectedWeekStartMs), true)} – ${formatPeriodDateTime(new Date(expectedWeekStartMs + WEEK_MS - 1000), true)}`,
+  );
 });

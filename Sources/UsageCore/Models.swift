@@ -226,13 +226,40 @@ public struct BillingPeriodInfo: Sendable, Equatable {
     public let currentDay: Int
     public let totalDays: Int
     public let remainingDays: Int
+    public let elapsedDaysExact: Double
 
-    public init(start: Date, end: Date, currentDay: Int, totalDays: Int, remainingDays: Int) {
+    public init(
+        start: Date,
+        end: Date,
+        currentDay: Int,
+        totalDays: Int,
+        remainingDays: Int,
+        elapsedDaysExact: Double? = nil
+    ) {
         self.start = start
         self.end = end
         self.currentDay = currentDay
         self.totalDays = totalDays
         self.remainingDays = remainingDays
+        if let exact = elapsedDaysExact, exact.isFinite {
+            self.elapsedDaysExact = min(Double(max(1, totalDays)), max(0.0, exact))
+        } else {
+            self.elapsedDaysExact = Double(currentDay)
+        }
+    }
+}
+
+public struct SpendProjection: Sendable, Equatable {
+    public let costUSD: Double
+    public let tokens: Int
+    public let remainingCostUSD: Double
+    public let isRunRate: Bool
+
+    public init(costUSD: Double, tokens: Int, remainingCostUSD: Double, isRunRate: Bool) {
+        self.costUSD = costUSD
+        self.tokens = tokens
+        self.remainingCostUSD = remainingCostUSD
+        self.isRunRate = isRunRate
     }
 }
 
@@ -327,6 +354,8 @@ public struct LocalUsageReport: Sendable, Equatable {
     public let dailyTrend: [DailyUsagePoint]
     public let conversationCount: Int
     public let updatedAt: Date
+    public let trailing7dCostUSD: Double
+    public let trailing7dTokens: Int
 
     public init(
         today: UsageWindowSummary = .init(),
@@ -343,7 +372,9 @@ public struct LocalUsageReport: Sendable, Equatable {
         monthByModel: [ModelUsageSummary] = [],
         dailyTrend: [DailyUsagePoint] = [],
         conversationCount: Int = 0,
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        trailing7dCostUSD: Double = 0,
+        trailing7dTokens: Int = 0
     ) {
         self.today = today
         self.fiveHour = fiveHour
@@ -360,6 +391,8 @@ public struct LocalUsageReport: Sendable, Equatable {
         self.dailyTrend = dailyTrend
         self.conversationCount = conversationCount
         self.updatedAt = updatedAt
+        self.trailing7dCostUSD = trailing7dCostUSD
+        self.trailing7dTokens = trailing7dTokens
     }
 }
 

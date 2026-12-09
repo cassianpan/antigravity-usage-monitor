@@ -73,6 +73,7 @@ export interface PeriodSummary {
   estimatedCostUSD: number;
   projectedCostUSD: number | null;
   projectedTokens?: number | null;
+  projectedRemainingCostUSD?: number | null;
   projectionIsRunRate?: boolean;
   cacheSavingsUSD: number;
   uncachedInputTokens: number;

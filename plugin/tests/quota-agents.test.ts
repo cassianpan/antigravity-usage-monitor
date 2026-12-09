@@ -63,6 +63,10 @@ test('QuotaEvaluator handles missing snapshot, safe pace line, settling phase, e
     assert.ok(gWeek);
     assert.equal(gWeek.usedPercentageInt, 40);
     assert.equal(gWeek.isOverPace, false);
+    assert.ok(Math.abs((evaluated.primaryWeeklyUsedFraction ?? -1) - 0.4) < 1e-9);
+    assert.equal(evaluated.primaryWeeklyResetElapsed, false);
+    assert.equal(missing.primaryWeeklyUsedFraction, null);
+    assert.equal(missing.primaryWeeklyResetElapsed, false);
 
     const expired = evaluated.payload.buckets.find((b) => b.bucketId === '3p-5h');
     assert.ok(expired);

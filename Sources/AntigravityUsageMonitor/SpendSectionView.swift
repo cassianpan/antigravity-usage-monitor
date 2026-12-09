@@ -174,7 +174,22 @@ struct SpendSectionView: View {
                                 .accessibilityLabel(l10n.zh ? "预计总花费 \(projCostStr)" : "Projected spend \(projCostStr)")
                                 .accessibilityHint(l10n.zh ? "点击切换货币单位" : "Activate to switch display currency")
                                 .panelTip("spend.projected", center: tipCenter, alignment: .leading) {
-                                    Tip(
+                                    let note: String = {
+                                        if proj.isRunRate {
+                                            if preferences.selectedSpendTab == .month {
+                                                return l10n.zh
+                                                    ? "按本周期日均消耗推算。"
+                                                    : "Extrapolated from current daily pace."
+                                            }
+                                            return l10n.zh
+                                                ? "本周有效配额样本尚不足，暂按本周期日均消耗推算；累计到 ≥ 2% 用量与 5 次请求后自动切换为官方配额校准模型。"
+                                                : "Not enough weekly quota samples yet; extrapolated from current daily pace until ≥ 2% usage and 5 requests."
+                                        }
+                                        return l10n.zh
+                                            ? "结合多点斜率与历史周期先验推算用满 100% 周额度时的大致总量，仅供体感参考。"
+                                            : "Calibrated from active-cycle slope and prior-cycle history assuming 100% weekly quota usage."
+                                    }()
+                                    return Tip(
                                         title: proj.isRunRate
                                             ? (l10n.zh ? "按当前节奏预计" : "Projected at current pace")
                                             : (l10n.zh ? "满额预计用量" : "Projected full-limit usage"),
@@ -182,13 +197,7 @@ struct SpendSectionView: View {
                                             Tip.Row(l10n.zh ? "预计花费" : "Projected spend", projCostStr),
                                             Tip.Row(l10n.zh ? "预计 Tokens" : "Projected tokens", "~\(UsageFormatter.compactTokens(proj.tokens))"),
                                         ],
-                                        note: proj.isRunRate
-                                            ? (l10n.zh
-                                                ? "本周有效配额样本尚不足，暂按本周期日均消耗推算；累计到 ≥ 2% 用量与 5 次请求后自动切换为官方配额校准模型。"
-                                                : "Not enough weekly quota samples yet; extrapolated from current daily pace until ≥ 2% usage and 5 requests.")
-                                            : (l10n.zh
-                                                ? "结合多点斜率与历史周期先验推算用满 100% 周额度时的大致总量，仅供体感参考。"
-                                                : "Calibrated from active-cycle slope and prior-cycle history assuming 100% weekly quota usage.")
+                                        note: note
                                     )
                                 }
                             }
@@ -210,7 +219,7 @@ struct SpendSectionView: View {
                                 : "Day \(period.currentDay) of \(period.totalDays)"
                             let extraPart: (text: String, numeric: Double) = {
                                 if let proj = projection {
-                                    let left = max(0, proj.costUSD - summary.estimatedCostUSD)
+                                    let left = max(0, proj.remainingCostUSD)
                                     let leftStr = preferences.formatMoneyCompact(left)
                                     return (l10n.zh ? " · 预计还剩 \(leftStr)" : " · \(leftStr) left", preferences.convertUSD(left))
                                 }
@@ -587,37 +596,37 @@ struct SpendSectionView: View {
     private func computeProjection(
         summary: UsageWindowSummary,
         activePeriod: BillingPeriodInfo?
-    ) -> (costUSD: Double, tokens: Int, isRunRate: Bool)? {
-        guard preferences.selectedSpendTab != .today else { return nil }
-        let isMonth = preferences.selectedSpendTab == .month
-        let weeksInMonth = Double(store.localReport.monthPeriod?.totalDays ?? 30) / 7.0
-
-        func safeTokens(_ raw: Double) -> Int {
-            guard raw.isFinite else { return 0 }
-            return Int(max(0, min(Double(Int.max / 2), raw)))
+    ) -> SpendProjection? {
+        switch preferences.selectedSpendTab {
+        case .today:
+            return nil
+        case .month:
+            return UsageAggregator.projectMonth(
+                summary: summary,
+                period: activePeriod,
+                trailing7dCostUSD: store.localReport.trailing7dCostUSD,
+                trailing7dTokens: store.localReport.trailing7dTokens
+            )
+        case .week:
+            let calibrated: (cost: Double, tokens: Int)? = {
+                if let est = store.weeklyCapacityEstimate, est.fullCostUSD > 0, est.fullCostUSD.isFinite {
+                    return (est.fullCostUSD, max(0, est.fullTokens))
+                }
+                if preferences.savedFullWeekCostUSD > 0, preferences.savedFullWeekCostUSD.isFinite {
+                    return (preferences.savedFullWeekCostUSD, max(0, preferences.savedFullWeekTokens))
+                }
+                return nil
+            }()
+            return UsageAggregator.projectWeek(
+                summary: summary,
+                period: activePeriod,
+                calibratedFullWeekCostUSD: calibrated?.cost,
+                calibratedFullWeekTokens: calibrated?.tokens,
+                officialWeeklyUsedFraction: store.officialReport.primaryWeekly?.usedFraction,
+                officialQuotaIsStale: store.officialReport.isStale,
+                officialWeeklyResetElapsed: store.officialReport.primaryWeekly?.isResetElapsed ?? false
+            )
         }
-
-        if let est = store.weeklyCapacityEstimate, est.fullCostUSD > 0, est.fullCostUSD.isFinite {
-            let fullWeekCost = est.fullCostUSD
-            let fullWeekTokens = Double(est.fullTokens)
-            return isMonth
-                ? (fullWeekCost * weeksInMonth, safeTokens(fullWeekTokens * weeksInMonth), false)
-                : (fullWeekCost, safeTokens(fullWeekTokens), false)
-        }
-
-        if preferences.savedFullWeekCostUSD > 0, preferences.savedFullWeekCostUSD.isFinite {
-            let fullWeekCost = preferences.savedFullWeekCostUSD
-            let fullWeekTokens = Double(preferences.savedFullWeekTokens)
-            return isMonth
-                ? (fullWeekCost * weeksInMonth, safeTokens(fullWeekTokens * weeksInMonth), false)
-                : (fullWeekCost, safeTokens(fullWeekTokens), false)
-        }
-
-        if let period = activePeriod, period.currentDay >= 1, summary.estimatedCostUSD > 0, summary.estimatedCostUSD.isFinite {
-            let scale = Double(period.totalDays) / Double(period.currentDay)
-            return (summary.estimatedCostUSD * scale, safeTokens(Double(summary.totalTokens) * scale), true)
-        }
-        return nil
     }
 
     private struct ModelDisplayRow: Identifiable {

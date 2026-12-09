@@ -25,13 +25,27 @@ public struct UsageAggregator: Sendable {
             fiveHoursAgo = now.addingTimeInterval(-5 * 3600)
         }
 
+        let weekSeconds: TimeInterval = 7 * 24 * 3600
         let weekStart: Date
         let weekEnd: Date
-        if let reset = officialWeeklyResetTime, reset > now {
-            weekStart = reset.addingTimeInterval(-7 * 24 * 3600)
-            weekEnd = reset.addingTimeInterval(-1)
+        if let reset = officialWeeklyResetTime {
+            let nextReset: Date
+            if reset > now {
+                nextReset = reset
+            } else {
+                let elapsed = now.timeIntervalSince(reset)
+                let rawSteps = floor(elapsed / weekSeconds) + 1.0
+                let steps = rawSteps.isFinite && rawSteps >= 1.0 ? rawSteps : 1.0
+                var candidate = reset.addingTimeInterval(steps * weekSeconds)
+                while candidate <= now {
+                    candidate = candidate.addingTimeInterval(weekSeconds)
+                }
+                nextReset = candidate
+            }
+            weekStart = nextReset.addingTimeInterval(-weekSeconds)
+            weekEnd = nextReset.addingTimeInterval(-1)
         } else {
-            weekStart = now.addingTimeInterval(-7 * 24 * 3600)
+            weekStart = now.addingTimeInterval(-weekSeconds)
             weekEnd = now
         }
         let weekPeriod = makePeriodInfo(start: weekStart, end: weekEnd, now: now, fallbackTotalDays: 7)
@@ -48,12 +62,15 @@ public struct UsageAggregator: Sendable {
         let todayRecords = records.filter { $0.timestamp >= startOfToday && $0.timestamp <= now }
         let fiveHourRecords = records.filter { $0.timestamp >= fiveHoursAgo && $0.timestamp <= now }
         let weekRecords = records.filter { $0.timestamp >= weekStart && $0.timestamp <= now }
+        let trailing7dStart = now.addingTimeInterval(-weekSeconds)
+        let trailing7dRecords = records.filter { $0.timestamp >= trailing7dStart && $0.timestamp <= now }
         let monthStartForRecords = monthBounds?.start ?? now.addingTimeInterval(-30 * 24 * 3600)
         let monthRecords = records.filter { $0.timestamp >= monthStartForRecords && $0.timestamp <= now }
 
         let todaySummary = summarize(todayRecords)
         let fiveHourSummary = summarize(fiveHourRecords)
         let weekSummary = summarize(weekRecords)
+        let trailing7dSummary = summarize(trailing7dRecords)
         let monthSummary = summarize(monthRecords)
         let allTimeSummary = summarize(records)
         let earliestDate = records.map(\.timestamp).min()
@@ -78,7 +95,137 @@ public struct UsageAggregator: Sendable {
             monthByModel: monthByModel,
             dailyTrend: dailyTrend,
             conversationCount: conversationCount,
-            updatedAt: now
+            updatedAt: now,
+            trailing7dCostUSD: trailing7dSummary.estimatedCostUSD,
+            trailing7dTokens: trailing7dSummary.totalTokens
+        )
+    }
+
+    /// Projects monthly spend strictly by current run-rate (never scaled from weekly quota cap).
+    /// During the first 3 exact elapsed days, uses trailing 7×24h daily average when available.
+    public static func projectMonth(
+        summary: UsageWindowSummary,
+        period: BillingPeriodInfo?,
+        trailing7dCostUSD: Double,
+        trailing7dTokens: Int
+    ) -> SpendProjection? {
+        guard let period,
+              period.totalDays > 0,
+              period.elapsedDaysExact.isFinite,
+              summary.estimatedCostUSD.isFinite else {
+            return nil
+        }
+
+        let total = Double(period.totalDays)
+        let elapsed = min(total, max(0.0, period.elapsedDaysExact))
+        let remDays = max(0.0, total - elapsed)
+
+        func safeTokens(_ raw: Double) -> Int {
+            guard raw.isFinite else { return 0 }
+            return Int(max(0.0, min(Double(Int.max / 2), raw.rounded())))
+        }
+
+        if elapsed >= 3.0 {
+            guard summary.estimatedCostUSD > 0 else { return nil }
+            let dailyCost = summary.estimatedCostUSD / elapsed
+            let dailyTok = Double(summary.totalTokens) / elapsed
+            let projCost = dailyCost * total
+            let projTok = dailyTok * total
+            guard projCost.isFinite else { return nil }
+            return SpendProjection(
+                costUSD: projCost,
+                tokens: safeTokens(projTok),
+                remainingCostUSD: max(0.0, projCost - summary.estimatedCostUSD),
+                isRunRate: true
+            )
+        }
+
+        if trailing7dCostUSD.isFinite && trailing7dCostUSD > 0 {
+            let dailyCost = trailing7dCostUSD / 7.0
+            let dailyTok = Double(max(0, trailing7dTokens)) / 7.0
+            let projCost = summary.estimatedCostUSD + dailyCost * remDays
+            let projTok = Double(summary.totalTokens) + dailyTok * remDays
+            guard projCost.isFinite else { return nil }
+            return SpendProjection(
+                costUSD: projCost,
+                tokens: safeTokens(projTok),
+                remainingCostUSD: max(0.0, projCost - summary.estimatedCostUSD),
+                isRunRate: true
+            )
+        }
+
+        guard summary.estimatedCostUSD > 0 else { return nil }
+        let denom = max(elapsed, 1.0)
+        let scale = total / denom
+        let projCost = summary.estimatedCostUSD * scale
+        let projTok = Double(summary.totalTokens) * scale
+        guard projCost.isFinite else { return nil }
+        return SpendProjection(
+            costUSD: projCost,
+            tokens: safeTokens(projTok),
+            remainingCostUSD: max(0.0, projCost - summary.estimatedCostUSD),
+            isRunRate: true
+        )
+    }
+
+    /// Projects weekly spend using calibrated full-week capacity when available (with remaining
+    /// scaled by official remaining quota share), falling back to exact-elapsed run-rate.
+    public static func projectWeek(
+        summary: UsageWindowSummary,
+        period: BillingPeriodInfo?,
+        calibratedFullWeekCostUSD: Double?,
+        calibratedFullWeekTokens: Int?,
+        officialWeeklyUsedFraction: Double?,
+        officialQuotaIsStale: Bool,
+        officialWeeklyResetElapsed: Bool
+    ) -> SpendProjection? {
+        func safeTokens(_ raw: Double) -> Int {
+            guard raw.isFinite else { return 0 }
+            return Int(max(0.0, min(Double(Int.max / 2), raw.rounded())))
+        }
+
+        if let fullCost = calibratedFullWeekCostUSD, fullCost.isFinite, fullCost > 0 {
+            let fullTok = max(0, calibratedFullWeekTokens ?? 0)
+            let remaining: Double
+            if let u = officialWeeklyUsedFraction,
+               !officialQuotaIsStale,
+               !officialWeeklyResetElapsed,
+               u.isFinite,
+               u >= 0.0,
+               u <= 1.0 {
+                remaining = max(0.0, (1.0 - u) * fullCost)
+            } else {
+                let geminiSpent = summary.geminiCostUSD.isFinite ? max(0.0, summary.geminiCostUSD) : 0.0
+                remaining = max(0.0, fullCost - geminiSpent)
+            }
+            return SpendProjection(
+                costUSD: fullCost,
+                tokens: fullTok,
+                remainingCostUSD: remaining,
+                isRunRate: false
+            )
+        }
+
+        guard let period,
+              period.totalDays > 0,
+              period.elapsedDaysExact.isFinite,
+              summary.estimatedCostUSD.isFinite,
+              summary.estimatedCostUSD > 0 else {
+            return nil
+        }
+
+        let total = Double(period.totalDays)
+        let elapsed = min(total, max(0.0, period.elapsedDaysExact))
+        let denom = max(elapsed, 1.0)
+        let scale = total / denom
+        let projCost = summary.estimatedCostUSD * scale
+        let projTok = Double(summary.totalTokens) * scale
+        guard projCost.isFinite else { return nil }
+        return SpendProjection(
+            costUSD: projCost,
+            tokens: safeTokens(projTok),
+            remainingCostUSD: max(0.0, projCost - summary.estimatedCostUSD),
+            isRunRate: true
         )
     }
 
@@ -294,9 +441,11 @@ public struct UsageAggregator: Sendable {
         let rawTotalSecs = end.timeIntervalSince(start) + 1
         let totalSecs = rawTotalSecs.isFinite ? max(86400, rawTotalSecs) : Double(safeFallback) * 86400.0
         let totalDays = max(1, Self.safeInt(round(totalSecs / 86400.0), fallback: safeFallback))
+        let resolvedTotalDays = totalDays > 0 ? totalDays : safeFallback
         let rawElapsedSecs = now.timeIntervalSince(start)
         let elapsedSecs = rawElapsedSecs.isFinite ? max(0, rawElapsedSecs) : 0
-        let currentDay = min(totalDays, max(1, Self.safeInt(floor(elapsedSecs / 86400.0), fallback: 0) + 1))
+        let currentDay = min(resolvedTotalDays, max(1, Self.safeInt(floor(elapsedSecs / 86400.0), fallback: 0) + 1))
+        let elapsedDaysExact = min(Double(resolvedTotalDays), max(0.0, elapsedSecs / 86400.0))
         let rawRemainingSecs = end.timeIntervalSince(now)
         let remainingSecs = rawRemainingSecs.isFinite ? max(0, rawRemainingSecs) : 0
         let remainingDays = max(0, Self.safeInt(ceil(remainingSecs / 86400.0), fallback: 0))
@@ -304,8 +453,9 @@ public struct UsageAggregator: Sendable {
             start: start,
             end: end,
             currentDay: currentDay,
-            totalDays: totalDays > 0 ? totalDays : safeFallback,
-            remainingDays: remainingDays
+            totalDays: resolvedTotalDays,
+            remainingDays: remainingDays,
+            elapsedDaysExact: elapsedDaysExact
         )
     }
 

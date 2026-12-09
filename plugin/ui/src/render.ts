@@ -839,11 +839,12 @@ function renderSpendSection(
     period.projectedCostUSD !== null &&
     Number.isFinite(period.projectedCostUSD) &&
     period.projectedCostUSD > 0;
+  const projStr = hasProjected
+    ? formatMoneyCompact(period.projectedCostUSD as number, currency, cnyRate)
+    : '';
   const projectedHtml = hasProjected
     ? `<span class="hero-proj mono tip-interactive" data-tip-key="projected" data-tip-align="leading">${escapeHtml(
-        zh
-          ? `预计 ${formatMoneyCompact(period.projectedCostUSD as number, currency, cnyRate)}`
-          : `→ ${formatMoneyCompact(period.projectedCostUSD as number, currency, cnyRate)}`,
+        zh ? `预计 ${projStr}` : `→ ${projStr}`,
       )}</span>`
     : '';
 
@@ -859,10 +860,12 @@ function renderSpendSection(
   ) {
     const dayStr = zh ? `第 ${elapsedDays} / ${totalDays} 天` : `Day ${elapsedDays} of ${totalDays}`;
     if (hasProjected) {
-      const leftUSD = Math.max(
-        0,
-        (period.projectedCostUSD as number) - safeFinite(period.estimatedCostUSD),
-      );
+      const leftUSD =
+        typeof period.projectedRemainingCostUSD === 'number' &&
+        Number.isFinite(period.projectedRemainingCostUSD) &&
+        period.projectedRemainingCostUSD >= 0
+          ? period.projectedRemainingCostUSD
+          : Math.max(0, (period.projectedCostUSD as number) - safeFinite(period.estimatedCostUSD));
       const leftStr = formatMoneyCompact(leftUSD, currency, cnyRate);
       subLineText = zh ? `${dayStr} · 预计还剩 ${leftStr}` : `${dayStr} · ${leftStr} left`;
     } else {
@@ -2469,6 +2472,17 @@ export function resolveHoverTip(
         value: `~${formatCompactTokens(period.projectedTokens)}`,
       });
     }
+    const tipNote = isRunRate
+      ? activePeriodKey === 'month'
+        ? zh
+          ? '按本周期日均消耗推算。'
+          : 'Extrapolated from current daily pace.'
+        : zh
+          ? '本周有效配额样本尚不足，暂按本周期日均消耗推算。'
+          : 'Not enough weekly quota samples yet; extrapolated from current daily pace.'
+      : zh
+        ? '结合多点斜率与历史周期先验推算用满 100% 周额度时的大致总量，仅供体感参考。'
+        : 'Calibrated from active-cycle slope and prior-cycle history assuming 100% weekly quota usage.';
     return {
       title: isRunRate
         ? zh
@@ -2478,13 +2492,7 @@ export function resolveHoverTip(
           ? '满额预计用量'
           : 'Projected full-limit usage',
       rows,
-      note: isRunRate
-        ? zh
-          ? '本周有效配额样本尚不足，暂按本周期日均消耗推算。'
-          : 'Not enough weekly quota samples yet; extrapolated from current daily pace.'
-        : zh
-          ? '结合多点斜率与历史周期基准推算用满 100% 周额度时的大致总量，仅供体感参考。'
-          : 'Calibrated from active-cycle slope and prior-cycle history assuming 100% weekly quota usage.',
+      note: tipNote,
     };
   }
 

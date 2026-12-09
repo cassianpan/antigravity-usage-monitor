@@ -35,6 +35,8 @@ export interface EvaluatedQuotaContext {
   payload: OfficialQuotaPayload;
   primaryFiveHourResetMs: number | null;
   primaryWeeklyResetMs: number | null;
+  primaryWeeklyUsedFraction: number | null;
+  primaryWeeklyResetElapsed: boolean;
   snapshotConversationId: string | null;
   snapshotConversationTitle: string | null;
   activeModelName: string | null;
@@ -321,6 +323,8 @@ export class QuotaEvaluator {
       },
       primaryFiveHourResetMs: primaryFiveHour?.resetMs ?? null,
       primaryWeeklyResetMs: primaryWeekly?.resetMs ?? null,
+      primaryWeeklyUsedFraction: primaryWeekly?.item.usedFraction ?? null,
+      primaryWeeklyResetElapsed: primaryWeekly?.item.isResetElapsed ?? false,
       snapshotConversationId:
         typeof raw.conversation_id === 'string' && raw.conversation_id.trim()
           ? raw.conversation_id.trim()
@@ -349,6 +353,8 @@ export class QuotaEvaluator {
       },
       primaryFiveHourResetMs: null,
       primaryWeeklyResetMs: null,
+      primaryWeeklyUsedFraction: null,
+      primaryWeeklyResetElapsed: false,
       snapshotConversationId: null,
       snapshotConversationTitle: null,
       activeModelName: null,

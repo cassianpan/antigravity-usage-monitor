@@ -68,7 +68,7 @@ function makePeriod(
 function makePayload(overrides: Partial<DashboardPayload> = {}): DashboardPayload {
   const base: DashboardPayload = {
     schemaVersion: 1,
-    pluginVersion: '0.3.3',
+    pluginVersion: '0.3.4',
     platform: 'darwin',
     generatedAt: '2026-12-01T10:00:00.000Z',
     viewMode: 'dashboard',
@@ -480,7 +480,7 @@ test('renders all three responsive states cleanly (inline, narrow side pane, wid
   // Footer drops "纯本地只读" and shows version
   assert.doesNotMatch(narrowHtml, /纯本地只读/);
   assert.doesNotMatch(narrowHtml, /Local read-only/i);
-  assert.match(narrowHtml, /v0\.3\.3/);
+  assert.match(narrowHtml, /v0\.3\.4/);
   assert.doesNotMatch(narrowHtml, /Fix SQLite read-only path/);
 
   // Opening narrow inline session switcher reveals picker search & second session
@@ -1257,4 +1257,188 @@ test('wide sessions table emits semantic column classes and inline responsive mo
     /<span class="cell-sess-model truncate" title="&lt;b&gt;raw&lt;\/b&gt;">&lt;script&gt;inlineModelXss\(\)&lt;\/script&gt;<\/span>/,
   );
   assert.doesNotMatch(narrowWideHtml, /<script>/i);
+});
+
+test('renders projection copy, prefers projectedRemainingCostUSD, and keeps tooltips concise', () => {
+  const base = makePayload();
+  const payloadZh = makePayload({
+    preferences: { ...base.preferences, language: 'zh', currency: 'USD' },
+    periods: {
+      ...base.periods,
+      month: {
+        ...base.periods.month,
+        elapsedDays: 17,
+        totalDays: 30,
+        estimatedCostUSD: 1946,
+        projectedCostUSD: 3580,
+        projectedTokens: 8_200_000_000,
+        projectedRemainingCostUSD: 1634,
+        projectionIsRunRate: true,
+      },
+      week: {
+        ...base.periods.week,
+        elapsedDays: 4,
+        totalDays: 7,
+        estimatedCostUSD: 900, // includes Claude spend; 2400 - 900 = 1500 != 1800
+        projectedCostUSD: 2400,
+        projectedTokens: 6_800_000_000,
+        projectedRemainingCostUSD: 1800,
+        projectionIsRunRate: false,
+      },
+    },
+  });
+
+  // 1. Month run-rate (zh)
+  const monthZhHtml = renderDashboard(payloadZh, {
+    ...createInitialUIState(420),
+    period: 'month',
+    isLoading: false,
+  });
+  assert.match(monthZhHtml, /预计 \$3,580/);
+  assert.match(monthZhHtml, /第 17 \/ 30 天 · 预计还剩 \$1,634/);
+
+  // 2. Week calibrated full-limit (zh): prefers projectedRemainingCostUSD ($1,800 over $1,500)
+  const weekZhHtml = renderDashboard(payloadZh, {
+    ...createInitialUIState(420),
+    period: 'week',
+    isLoading: false,
+  });
+  assert.match(weekZhHtml, /预计 \$2,400/);
+  assert.match(weekZhHtml, /第 4 \/ 7 天 · 预计还剩 \$1,800/);
+  assert.doesNotMatch(weekZhHtml, /\$1,500/);
+
+  // 3. English copy for both modes
+  const payloadEn = {
+    ...payloadZh,
+    preferences: { ...payloadZh.preferences, language: 'en' as const },
+  };
+  const monthEnHtml = renderDashboard(payloadEn, {
+    ...createInitialUIState(420),
+    period: 'month',
+    isLoading: false,
+  });
+  assert.match(monthEnHtml, /→ \$3,580/);
+  assert.match(monthEnHtml, /Day 17 of 30 · \$1,634 left/);
+
+  const weekEnHtml = renderDashboard(payloadEn, {
+    ...createInitialUIState(420),
+    period: 'week',
+    isLoading: false,
+  });
+  assert.match(weekEnHtml, /→ \$2,400/);
+  assert.match(weekEnHtml, /Day 4 of 7 · \$1,800 left/);
+
+  // 4. Explicit projectedRemainingCostUSD = 0 is respected (does NOT fall back to projected - spent)
+  const zeroLeftPayload = makePayload({
+    periods: {
+      ...payloadZh.periods,
+      week: {
+        ...payloadZh.periods.week,
+        projectedRemainingCostUSD: 0,
+      },
+    },
+  });
+  const zeroLeftHtml = renderDashboard(zeroLeftPayload, {
+    ...createInitialUIState(420),
+    period: 'week',
+    isLoading: false,
+  });
+  assert.match(zeroLeftHtml, /预计还剩 \$0/);
+
+  // 5. Fallback when projectedRemainingCostUSD is omitted (legacy payload compatibility)
+  const legacyPayload = makePayload({
+    periods: {
+      ...payloadZh.periods,
+      week: {
+        ...payloadZh.periods.week,
+        projectedRemainingCostUSD: undefined,
+      },
+    },
+  });
+  const legacyHtml = renderDashboard(legacyPayload, {
+    ...createInitialUIState(420),
+    period: 'week',
+    isLoading: false,
+  });
+  assert.match(legacyHtml, /预计还剩 \$1,500/);
+
+  // 6. Hover tooltips (zh & en) for month run-rate, week calibrated, and week run-rate
+  const monthTipZh = resolveHoverTip(
+    payloadZh,
+    { ...createInitialUIState(420), period: 'month', isLoading: false },
+    'projected',
+  );
+  assert.ok(monthTipZh);
+  assert.equal(monthTipZh.title, '按当前节奏预计');
+  assert.equal(monthTipZh.note, '按本周期日均消耗推算。');
+
+  const monthTipEn = resolveHoverTip(
+    payloadEn,
+    { ...createInitialUIState(420), period: 'month', isLoading: false },
+    'projected',
+  );
+  assert.ok(monthTipEn);
+  assert.equal(monthTipEn.title, 'Projected at current pace');
+  assert.equal(monthTipEn.note, 'Extrapolated from current daily pace.');
+
+  const weekCalibTipZh = resolveHoverTip(
+    payloadZh,
+    { ...createInitialUIState(420), period: 'week', isLoading: false },
+    'projected',
+  );
+  assert.ok(weekCalibTipZh);
+  assert.equal(weekCalibTipZh.title, '满额预计用量');
+  assert.equal(
+    weekCalibTipZh.note,
+    '结合多点斜率与历史周期先验推算用满 100% 周额度时的大致总量，仅供体感参考。',
+  );
+
+  const weekCalibTipEn = resolveHoverTip(
+    payloadEn,
+    { ...createInitialUIState(420), period: 'week', isLoading: false },
+    'projected',
+  );
+  assert.ok(weekCalibTipEn);
+  assert.equal(weekCalibTipEn.title, 'Projected full-limit usage');
+  assert.equal(
+    weekCalibTipEn.note,
+    'Calibrated from active-cycle slope and prior-cycle history assuming 100% weekly quota usage.',
+  );
+
+  const weekRunRatePayloadZh = makePayload({
+    preferences: { ...base.preferences, language: 'zh', currency: 'USD' },
+    periods: {
+      ...payloadZh.periods,
+      week: {
+        ...payloadZh.periods.week,
+        projectionIsRunRate: true,
+      },
+    },
+  });
+  const weekRunRateTipZh = resolveHoverTip(
+    weekRunRatePayloadZh,
+    { ...createInitialUIState(420), period: 'week', isLoading: false },
+    'projected',
+  );
+  assert.ok(weekRunRateTipZh);
+  assert.equal(weekRunRateTipZh.title, '按当前节奏预计');
+  assert.equal(
+    weekRunRateTipZh.note,
+    '本周有效配额样本尚不足，暂按本周期日均消耗推算。',
+  );
+
+  const weekRunRateTipEn = resolveHoverTip(
+    {
+      ...weekRunRatePayloadZh,
+      preferences: { ...weekRunRatePayloadZh.preferences, language: 'en' as const },
+    },
+    { ...createInitialUIState(420), period: 'week', isLoading: false },
+    'projected',
+  );
+  assert.ok(weekRunRateTipEn);
+  assert.equal(weekRunRateTipEn.title, 'Projected at current pace');
+  assert.equal(
+    weekRunRateTipEn.note,
+    'Not enough weekly quota samples yet; extrapolated from current daily pace.',
+  );
 });

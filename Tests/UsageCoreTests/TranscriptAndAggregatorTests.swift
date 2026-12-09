@@ -176,4 +176,227 @@ final class TranscriptAndAggregatorTests: XCTestCase {
         XCTAssertEqual(report.dailyTrend.last?.totalTokens, 1_115_000)
         XCTAssertEqual(report.monthPeriod?.totalDays, 30)
     }
+
+    func testAggregatorElapsedDaysExactTrailing7dAndExpiredWeeklyResetStepForward() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let aggregator = UsageAggregator(pricing: .default, calendar: calendar)
+
+        // Scenario 1: Exact elapsed days at start of Day 17 (16.0 exact) and 16.3 exact, plus trailing 7d window.
+        let nowDay17Start = ISO8601DateParser.parse("2026-12-09T08:50:08Z")!
+        let weeklyResetFuture = ISO8601DateParser.parse("2026-12-13T08:50:08Z")!
+        let reportStart = aggregator.aggregate(
+            records: [],
+            conversationCount: 0,
+            now: nowDay17Start,
+            officialWeeklyResetTime: weeklyResetFuture,
+            billingDay: 23
+        )
+        XCTAssertEqual(reportStart.monthPeriod?.currentDay, 17)
+        XCTAssertEqual(reportStart.monthPeriod?.totalDays, 30)
+        XCTAssertEqual(reportStart.monthPeriod?.elapsedDaysExact ?? -1, 16.0, accuracy: 1e-6)
+
+        let nowDay17Mid = nowDay17Start.addingTimeInterval(0.3 * 86_400)
+        let reportMid = aggregator.aggregate(
+            records: [],
+            conversationCount: 0,
+            now: nowDay17Mid,
+            officialWeeklyResetTime: weeklyResetFuture,
+            billingDay: 23
+        )
+        XCTAssertEqual(reportMid.monthPeriod?.currentDay, 17)
+        XCTAssertEqual(reportMid.monthPeriod?.elapsedDaysExact ?? -1, 16.3, accuracy: 1e-6)
+
+        // Scenario 2: Expired officialWeeklyResetTime (<= now) must step forward by 7d multiples, NOT fall back to now - 7d.
+        // Expired 1 hour ago:
+        let expiredReset = ISO8601DateParser.parse("2026-12-13T08:50:08Z")!
+        let now1hPast = expiredReset.addingTimeInterval(3600)
+        let oldWeekRec = TranscriptRecord(
+            timestamp: expiredReset.addingTimeInterval(-3600), // 1h BEFORE reset (previous cycle, still within trailing 7d)
+            model: "gemini-2.5-pro",
+            inputTokens: 1_000_000,
+            cacheReadTokens: 0,
+            outputTokens: 0,
+            conversationId: "old-week"
+        )
+        let newWeekRec = TranscriptRecord(
+            timestamp: expiredReset.addingTimeInterval(1800), // 30m AFTER reset (new cycle)
+            model: "gemini-2.5-pro",
+            inputTokens: 200_000,
+            cacheReadTokens: 0,
+            outputTokens: 0,
+            conversationId: "new-week"
+        )
+        let tooOldRec = TranscriptRecord(
+            timestamp: now1hPast.addingTimeInterval(-8 * 86_400), // 8 days ago (outside trailing 7d)
+            model: "gemini-2.5-pro",
+            inputTokens: 5_000_000,
+            cacheReadTokens: 0,
+            outputTokens: 0,
+            conversationId: "too-old"
+        )
+        let expiredReport = aggregator.aggregate(
+            records: [tooOldRec, oldWeekRec, newWeekRec],
+            conversationCount: 3,
+            now: now1hPast,
+            officialWeeklyResetTime: expiredReset,
+            billingDay: 23
+        )
+        XCTAssertEqual(expiredReport.weekPeriod?.start, expiredReset)
+        XCTAssertEqual(expiredReport.weekPeriod?.end, expiredReset.addingTimeInterval(7 * 86_400 - 1))
+        XCTAssertEqual(expiredReport.weekPeriod?.currentDay, 1)
+        XCTAssertEqual(expiredReport.weekPeriod?.elapsedDaysExact ?? -1, 3600.0 / 86_400.0, accuracy: 1e-6)
+        // Week summary must only contain newWeekRec (NOT oldWeekRec from before reset).
+        XCTAssertEqual(expiredReport.week.requestCount, 1)
+        XCTAssertEqual(expiredReport.week.uncachedInputTokens, 200_000)
+        // Trailing 7d must include BOTH oldWeekRec and newWeekRec, excluding tooOldRec.
+        XCTAssertEqual(expiredReport.trailing7dTokens, 1_200_000)
+        XCTAssertGreaterThan(expiredReport.trailing7dCostUSD, expiredReport.week.estimatedCostUSD)
+
+        // Expired 8 days and 2 hours ago (multi-week step forward):
+        let now8dPast = expiredReset.addingTimeInterval(8 * 86_400 + 7200)
+        let multiWeekReport = aggregator.aggregate(
+            records: [],
+            conversationCount: 0,
+            now: now8dPast,
+            officialWeeklyResetTime: expiredReset,
+            billingDay: 23
+        )
+        let expectedStart = expiredReset.addingTimeInterval(7 * 86_400)
+        XCTAssertEqual(multiWeekReport.weekPeriod?.start, expectedStart)
+        XCTAssertEqual(multiWeekReport.weekPeriod?.end, expectedStart.addingTimeInterval(7 * 86_400 - 1))
+        XCTAssertEqual(multiWeekReport.weekPeriod?.elapsedDaysExact ?? -1, (86_400.0 + 7200.0) / 86_400.0, accuracy: 1e-6)
+    }
+
+    func testMonthAndWeekProjectionRulesAndParity() throws {
+        let periodStart = ISO8601DateParser.parse("2026-11-23T08:50:08Z")!
+        let periodEnd = ISO8601DateParser.parse("2026-12-23T08:50:07Z")!
+
+        // 1. Month >= 3 exact elapsed days: pure run-rate, never uses fullWeek.
+        let monthPeriod163 = BillingPeriodInfo(
+            start: periodStart,
+            end: periodEnd,
+            currentDay: 17,
+            totalDays: 30,
+            remainingDays: 14,
+            elapsedDaysExact: 16.3
+        )
+        let monthSummary = UsageWindowSummary(
+            uncachedInputTokens: 500_000_000,
+            cacheReadTokens: 0,
+            outputTokens: 0,
+            requestCount: 1000,
+            estimatedCostUSD: 1946.21,
+            geminiCostUSD: 1900.0
+        )
+        let monthProj = try XCTUnwrap(UsageAggregator.projectMonth(
+            summary: monthSummary,
+            period: monthPeriod163,
+            trailing7dCostUSD: 700.0,
+            trailing7dTokens: 200_000_000
+        ))
+        XCTAssertTrue(monthProj.isRunRate)
+        let expectedMonthCost = 1946.21 / 16.3 * 30.0
+        XCTAssertEqual(monthProj.costUSD, expectedMonthCost, accuracy: 0.01)
+        XCTAssertEqual(monthProj.remainingCostUSD, expectedMonthCost - 1946.21, accuracy: 0.01)
+
+        // 2. Month < 3 days with trailing 7d history uses trailing 7d daily average.
+        let monthPeriodEarly = BillingPeriodInfo(
+            start: periodStart,
+            end: periodEnd,
+            currentDay: 1,
+            totalDays: 30,
+            remainingDays: 30,
+            elapsedDaysExact: 0.5
+        )
+        let earlySummary = UsageWindowSummary(
+            uncachedInputTokens: 10_000_000,
+            requestCount: 10,
+            estimatedCostUSD: 40.0
+        )
+        let earlyWithHistory = try XCTUnwrap(UsageAggregator.projectMonth(
+            summary: earlySummary,
+            period: monthPeriodEarly,
+            trailing7dCostUSD: 700.0,
+            trailing7dTokens: 70_000_000
+        ))
+        XCTAssertTrue(earlyWithHistory.isRunRate)
+        // 40 + (700 / 7) * 29.5 = 2990
+        XCTAssertEqual(earlyWithHistory.costUSD, 2990.0, accuracy: 0.01)
+        XCTAssertEqual(earlyWithHistory.remainingCostUSD, 2950.0, accuracy: 0.01)
+
+        // 3. Month < 3 days without trailing 7d history clamps denominator to 1.0 day.
+        let earlyNoHistory = try XCTUnwrap(UsageAggregator.projectMonth(
+            summary: earlySummary,
+            period: monthPeriodEarly,
+            trailing7dCostUSD: 0,
+            trailing7dTokens: 0
+        ))
+        XCTAssertTrue(earlyNoHistory.isRunRate)
+        XCTAssertEqual(earlyNoHistory.costUSD, 1200.0, accuracy: 0.01)
+        XCTAssertEqual(earlyNoHistory.remainingCostUSD, 1160.0, accuracy: 0.01)
+
+        // 4. Month without billing period returns nil.
+        XCTAssertNil(UsageAggregator.projectMonth(
+            summary: monthSummary,
+            period: nil,
+            trailing7dCostUSD: 700,
+            trailing7dTokens: 70_000_000
+        ))
+
+        // 5. Week with calibrated full-week and fresh official quota uses (1 - u) * fullWeek (ignoring Claude spend).
+        let weekPeriod = BillingPeriodInfo(
+            start: periodStart,
+            end: periodStart.addingTimeInterval(7 * 86_400 - 1),
+            currentDay: 4,
+            totalDays: 7,
+            remainingDays: 4,
+            elapsedDaysExact: 3.5
+        )
+        let weekSummaryMixed = UsageWindowSummary(
+            uncachedInputTokens: 100_000_000,
+            requestCount: 200,
+            estimatedCostUSD: 600.0, // $450 Gemini + $150 Claude
+            geminiCostUSD: 450.0
+        )
+        let weekFresh = try XCTUnwrap(UsageAggregator.projectWeek(
+            summary: weekSummaryMixed,
+            period: weekPeriod,
+            calibratedFullWeekCostUSD: 2400.0,
+            calibratedFullWeekTokens: 6_000_000_000,
+            officialWeeklyUsedFraction: 0.20,
+            officialQuotaIsStale: false,
+            officialWeeklyResetElapsed: false
+        ))
+        XCTAssertFalse(weekFresh.isRunRate)
+        XCTAssertEqual(weekFresh.costUSD, 2400.0, accuracy: 0.01)
+        XCTAssertEqual(weekFresh.remainingCostUSD, 1920.0, accuracy: 0.01)
+
+        // 6. Week with stale snapshot falls back to fullWeek - geminiCostUSD (still excluding Claude).
+        let weekStale = try XCTUnwrap(UsageAggregator.projectWeek(
+            summary: weekSummaryMixed,
+            period: weekPeriod,
+            calibratedFullWeekCostUSD: 2400.0,
+            calibratedFullWeekTokens: 6_000_000_000,
+            officialWeeklyUsedFraction: 0.20,
+            officialQuotaIsStale: true,
+            officialWeeklyResetElapsed: false
+        ))
+        XCTAssertFalse(weekStale.isRunRate)
+        XCTAssertEqual(weekStale.remainingCostUSD, 1950.0, accuracy: 0.01)
+
+        // 7. Week without calibration falls back to exact-elapsed run-rate.
+        let weekFallback = try XCTUnwrap(UsageAggregator.projectWeek(
+            summary: weekSummaryMixed,
+            period: weekPeriod,
+            calibratedFullWeekCostUSD: nil,
+            calibratedFullWeekTokens: nil,
+            officialWeeklyUsedFraction: nil,
+            officialQuotaIsStale: true,
+            officialWeeklyResetElapsed: false
+        ))
+        XCTAssertTrue(weekFallback.isRunRate)
+        XCTAssertEqual(weekFallback.costUSD, 1200.0, accuracy: 0.01)
+        XCTAssertEqual(weekFallback.remainingCostUSD, 600.0, accuracy: 0.01)
+    }
 }

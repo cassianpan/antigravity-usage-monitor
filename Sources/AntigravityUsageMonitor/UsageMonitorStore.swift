@@ -159,6 +159,9 @@ final class UsageMonitorStore {
     @ObservationIgnored private var transientRetryAttempt: Int = 0
     @ObservationIgnored private var wakeObserver: (any NSObjectProtocol)?
     @ObservationIgnored private var lastAutoSyncAttempt: Date = .distantPast
+    @ObservationIgnored private var elapsedResetSyncEpoch: TimeInterval? = nil
+    @ObservationIgnored private var elapsedResetSyncAttempts: Int = 0
+    @ObservationIgnored private var elapsedResetFastSyncSuspended: Bool = false
     @ObservationIgnored private var lastUpdateCheckAt: Date = .distantPast
     @ObservationIgnored private var lastSeenTotalTokens: Int = 0
     @ObservationIgnored private var hasLoadedInitialReport: Bool = false
@@ -450,7 +453,9 @@ final class UsageMonitorStore {
                         requestCount: alignedSummary.requestCount,
                         recordObservation: !official.isStale && official.snapshotCapturedAt != nil,
                         fallbackPriorCostUSD: savedPriorCost,
-                        fallbackPriorTokens: savedPriorTokens
+                        fallbackPriorTokens: savedPriorTokens,
+                        capturedAt: official.snapshotCapturedAt,
+                        planTier: official.planTier
                     )
                 }()
                 let procs = ProcessMonitor.detectRunningProcesses(excluding: selfPid)
@@ -483,6 +488,7 @@ final class UsageMonitorStore {
             }
 
             let now = Date()
+            let previousPlanTier = self.officialReport.planTier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if payload.refreshGeneration >= self.appliedRefreshGeneration {
                 self.appliedRefreshGeneration = payload.refreshGeneration
                 self.bridgeStatus = payload.bridgeStatus
@@ -522,6 +528,14 @@ final class UsageMonitorStore {
                 }
             }
 
+            let nextPlanTier = payload.officialReport.planTier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if let previousPlanTier, !previousPlanTier.isEmpty,
+               let nextPlanTier, !nextPlanTier.isEmpty,
+               previousPlanTier != nextPlanTier {
+                self.preferences.savedFullWeekCostUSD = 0
+                self.preferences.savedFullWeekTokens = 0
+            }
+
             if let est = payload.weeklyCapacityEstimate,
                !est.usedPriorOnly,
                est.fullCostUSD > 0 {
@@ -542,16 +556,41 @@ final class UsageMonitorStore {
 
             let age = payload.officialReport.staleAgeSeconds ?? .infinity
             let sinceLastAttempt = now.timeIntervalSince(self.lastAutoSyncAttempt)
-            if !self.isSyncingOfficial && now >= self.wakeGraceUntil && sinceLastAttempt >= 90 {
-                let needsPeriodicSync = !payload.officialReport.hasSnapshot
-                    || age >= 300
-                    || (tokensIncreased && age >= 120)
-                let needsAuthSelfHeal = self.officialAuthRequired
-                    && (payload.officialReport.email?.isEmpty == false)
-                    && sinceLastAttempt >= 120
-                if needsPeriodicSync || needsAuthSelfHeal {
+            let weeklyResetElapsed = payload.officialReport.primaryWeekly?.isResetElapsed == true
+            let weeklyResetEpoch = payload.officialReport.primaryWeekly?.resetTime?.timeIntervalSince1970
+            if !weeklyResetElapsed {
+                self.elapsedResetSyncEpoch = nil
+                self.elapsedResetSyncAttempts = 0
+                self.elapsedResetFastSyncSuspended = false
+            } else if let epoch = weeklyResetEpoch, self.elapsedResetSyncEpoch != epoch {
+                self.elapsedResetSyncEpoch = epoch
+                self.elapsedResetSyncAttempts = 0
+                self.elapsedResetFastSyncSuspended = false
+            }
+
+            let elapsedBackoffSchedule: [TimeInterval] = [30, 60, 120, 300]
+            let elapsedInterval = elapsedBackoffSchedule[min(self.elapsedResetSyncAttempts, elapsedBackoffSchedule.count - 1)]
+
+            if !self.isSyncingOfficial && now >= self.wakeGraceUntil {
+                if weeklyResetElapsed
+                    && !self.officialAuthRequired
+                    && !self.elapsedResetFastSyncSuspended
+                    && sinceLastAttempt >= elapsedInterval {
+                    self.elapsedResetSyncAttempts += 1
                     Task { [weak self] in
-                        await self?.syncOfficialInBackground(force: false)
+                        await self?.syncOfficialInBackground(force: true)
+                    }
+                } else if sinceLastAttempt >= 90 {
+                    let needsPeriodicSync = !payload.officialReport.hasSnapshot
+                        || age >= 300
+                        || (tokensIncreased && age >= 120)
+                    let needsAuthSelfHeal = self.officialAuthRequired
+                        && (payload.officialReport.email?.isEmpty == false)
+                        && sinceLastAttempt >= 120
+                    if needsPeriodicSync || needsAuthSelfHeal {
+                        Task { [weak self] in
+                            await self?.syncOfficialInBackground(force: false)
+                        }
                     }
                 }
             }
@@ -631,6 +670,7 @@ final class UsageMonitorStore {
             consecutiveAuthRequiredCount = 0
             transientRetryAttempt = 0
             officialAuthRequired = false
+            elapsedResetFastSyncSuspended = false
             bridgeFeedback = nil
             refreshNow()
         case .authRequired:
@@ -648,10 +688,12 @@ final class UsageMonitorStore {
                     : "agy CLI requires sign-in. Complete login in Terminal once, then you can close Terminal."
             }
         case .cliNotFound:
+            elapsedResetFastSyncSuspended = true
             bridgeFeedback = preferences.language.isChinese
                 ? "未找到 agy CLI，请先安装 Antigravity CLI。"
                 : "agy CLI not found. Please install Antigravity CLI first."
         case .failed(let msg):
+            elapsedResetFastSyncSuspended = true
             if userInitiated {
                 bridgeFeedback = msg
             }

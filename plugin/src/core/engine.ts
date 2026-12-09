@@ -19,7 +19,7 @@ import { QuotaEvaluator } from './quota.ts';
 import { inspectRunningAgents } from './runningAgents.ts';
 import { TranscriptIndex } from './transcript.ts';
 
-export const PLUGIN_VERSION = '0.3.3';
+export const PLUGIN_VERSION = '0.3.4';
 
 function readLegacyCalibrationPriorCostUSD(
   calibrationPath: string | null,
@@ -156,6 +156,9 @@ export class UsageMonitorEngine {
       now,
       officialFiveHourResetMs: quotaCtx.primaryFiveHourResetMs,
       officialWeeklyResetMs: quotaCtx.primaryWeeklyResetMs,
+      officialWeeklyUsedFraction: quotaCtx.primaryWeeklyUsedFraction,
+      officialQuotaIsStale: quotaCtx.payload.isStale,
+      officialWeeklyResetElapsed: quotaCtx.primaryWeeklyResetElapsed,
       billingDay: prefs.billingDay,
       savedFullWeekCostUSD,
       savedFullWeekTokens: macDefaults?.savedFullWeekTokens ?? null,

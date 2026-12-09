@@ -54,6 +54,20 @@ public final class QuotaEstimator: Sendable {
         /// Persisted across refreshes/restarts after a mid-cycle quota bounce so raw `cost / u`
         /// ratios remain suppressed until a fresh multi-point Theil-Sen slope forms.
         var awaitingPostBounceSlope: Bool
+        /// True whenever the active cycle experienced a mid-cycle bounce or abnormal reset,
+        /// so cumulative `k_c` uses the post-bounce segment slope instead of full-cycle `cost / u`.
+        var cycleBounced: Bool
+        /// First observed soft drop (0.5%–2%) or zero reading awaiting a second consecutive confirmation.
+        var pendingBounceU: Double?
+        /// Capture timestamp (Unix epoch seconds) of the first pending bounce observation,
+        /// ensuring duplicate timer ticks on the same snapshot never confirm a bounce.
+        var pendingBounceCapturedEpoch: Double?
+        /// Monotonic capture timestamp (Unix epoch seconds) of the latest accepted observation.
+        var lastCapturedEpoch: Double?
+        /// Normalized plan tier string (`[a-z0-9 _-]`, <= 32 chars) used to detect plan changes.
+        var planTier: String?
+        /// Persisted after a plan tier switch so stale fallback priors cannot resurrect the old tier's prior.
+        var tierResetPriorSuppressed: Bool
 
         enum CodingKeys: String, CodingKey {
             case resetEpoch
@@ -65,6 +79,12 @@ public final class QuotaEstimator: Sendable {
             case lastCostUSD
             case lastTokens
             case awaitingPostBounceSlope
+            case cycleBounced
+            case pendingBounceU
+            case pendingBounceCapturedEpoch
+            case lastCapturedEpoch
+            case planTier
+            case tierResetPriorSuppressed
         }
 
         init(
@@ -76,7 +96,13 @@ public final class QuotaEstimator: Sendable {
             lastRequests: Int,
             lastCostUSD: Double,
             lastTokens: Int,
-            awaitingPostBounceSlope: Bool = false
+            awaitingPostBounceSlope: Bool = false,
+            cycleBounced: Bool = false,
+            pendingBounceU: Double? = nil,
+            pendingBounceCapturedEpoch: Double? = nil,
+            lastCapturedEpoch: Double? = nil,
+            planTier: String? = nil,
+            tierResetPriorSuppressed: Bool = false
         ) {
             self.resetEpoch = resetEpoch
             self.samples = samples
@@ -87,6 +113,12 @@ public final class QuotaEstimator: Sendable {
             self.lastCostUSD = lastCostUSD
             self.lastTokens = lastTokens
             self.awaitingPostBounceSlope = awaitingPostBounceSlope
+            self.cycleBounced = cycleBounced
+            self.pendingBounceU = pendingBounceU
+            self.pendingBounceCapturedEpoch = pendingBounceCapturedEpoch
+            self.lastCapturedEpoch = lastCapturedEpoch
+            self.planTier = planTier
+            self.tierResetPriorSuppressed = tierResetPriorSuppressed
         }
 
         init(from decoder: any Decoder) throws {
@@ -100,7 +132,22 @@ public final class QuotaEstimator: Sendable {
             self.lastCostUSD = try c.decode(Double.self, forKey: .lastCostUSD)
             self.lastTokens = try c.decode(Int.self, forKey: .lastTokens)
             self.awaitingPostBounceSlope = try c.decodeIfPresent(Bool.self, forKey: .awaitingPostBounceSlope) ?? false
+            self.cycleBounced = try c.decodeIfPresent(Bool.self, forKey: .cycleBounced) ?? false
+            self.pendingBounceU = try c.decodeIfPresent(Double.self, forKey: .pendingBounceU)
+            self.pendingBounceCapturedEpoch = try c.decodeIfPresent(Double.self, forKey: .pendingBounceCapturedEpoch)
+            self.lastCapturedEpoch = try c.decodeIfPresent(Double.self, forKey: .lastCapturedEpoch)
+            self.planTier = QuotaEstimator.normalizePlanTier(try c.decodeIfPresent(String.self, forKey: .planTier))
+            self.tierResetPriorSuppressed = try c.decodeIfPresent(Bool.self, forKey: .tierResetPriorSuppressed) ?? false
         }
+    }
+
+    private struct ActiveEstimate {
+        let slopeCost: Double?
+        let span: Double
+        let isOffset: Bool
+        let kCumCost: Double?
+        let activeCostEst: Double?
+        let activeTokEst: Double?
     }
 
     private struct StorageFile: VersionedJSONPayload {
@@ -117,8 +164,11 @@ public final class QuotaEstimator: Sendable {
 
     private static let maxSamples = 40
     private static let sampleMinStep = 0.002
-    private static let midCycleBounceDelta = 0.005
+    private static let bounceSoftDelta = 0.005
+    private static let bounceHardDelta = 0.02
+    private static let zeroBounceMinLastUsed = 0.02
     private static let resetShiftSeconds: TimeInterval = 120
+    private static let normalRolloverMinGapSeconds: TimeInterval = 6 * 86_400
     private static let shiftHighRatio = 1.45
     private static let shiftLowRatio = 0.68
 
@@ -130,6 +180,9 @@ public final class QuotaEstimator: Sendable {
     private static let priorShrinkU0 = 0.025
     private static let slopeMinSpan = 0.02
     private static let slopeMinPairDu = 0.004
+    private static let shiftMinSpan = 0.03
+    private static let slopeTrustSpan = 0.05
+    private static let offsetInterceptFrac = 0.20
     private static let shiftMinUsed = 0.03
     private static let shiftMinReqs = 8
     private static let priorUpdateMinUsed = 0.08
@@ -148,14 +201,11 @@ public final class QuotaEstimator: Sendable {
         self.fileURL = fileURL
     }
 
-    /// Computes Theil-Sen median slope `median(Δv / Δu)` over all pairs with `du > 0 && du >= minPairDu`.
-    public static func computeTheilSenSlope(
+    private static func orderedValidPoints(
         samples: [Sample],
         livePoint: Sample?,
-        minSpan: Double = 0.02,
-        minPairDu: Double = 0.004,
         value: (Sample) -> Double
-    ) -> Double? {
+    ) -> [Sample] {
         var pts = samples
             .filter { $0.u.isFinite && $0.u > 0 && value($0).isFinite && value($0) > 0 }
             .sorted { $0.u < $1.u }
@@ -168,6 +218,18 @@ public final class QuotaEstimator: Sendable {
                 pts.append(live)
             }
         }
+        return pts
+    }
+
+    /// Computes Theil-Sen median slope `median(Δv / Δu)` over all pairs with `du > 0 && du >= minPairDu`.
+    public static func computeTheilSenSlope(
+        samples: [Sample],
+        livePoint: Sample?,
+        minSpan: Double = 0.02,
+        minPairDu: Double = 0.004,
+        value: (Sample) -> Double
+    ) -> Double? {
+        let pts = orderedValidPoints(samples: samples, livePoint: livePoint, value: value)
         guard pts.count >= 3 else { return nil }
         let spanU = pts[pts.count - 1].u - pts[0].u
         guard spanU.isFinite && spanU >= minSpan else { return nil }
@@ -190,6 +252,156 @@ public final class QuotaEstimator: Sendable {
         return median(slopes)
     }
 
+    /// Computes span-weighted `k_act` estimate fusing Theil-Sen slope and cumulative (or post-bounce segment) rate,
+    /// with intercept-based cross-device offset detection. Shared by live estimation and cycle rollover archiving.
+    private static func computeActiveEstimate(
+        samples: [Sample],
+        live: Sample,
+        includeLiveInSlope: Bool,
+        cycleBounced: Bool,
+        awaitingPostBounceSlope: Bool
+    ) -> ActiveEstimate {
+        let slopeLivePoint: Sample? = includeLiveInSlope ? live : nil
+        let costPts = orderedValidPoints(samples: samples, livePoint: slopeLivePoint, value: \.costUSD)
+        let span = (costPts.count >= 2) ? (costPts[costPts.count - 1].u - costPts[0].u) : 0.0
+        let slopeCost = computeTheilSenSlope(
+            samples: samples,
+            livePoint: slopeLivePoint,
+            minSpan: slopeMinSpan,
+            minPairDu: slopeMinPairDu,
+            value: \.costUSD
+        )
+        let slopeTok = computeTheilSenSlope(
+            samples: samples,
+            livePoint: slopeLivePoint,
+            minSpan: slopeMinSpan,
+            minPairDu: slopeMinPairDu,
+            value: { Double($0.tokens) }
+        )
+        let tokPts = orderedValidPoints(samples: samples, livePoint: slopeLivePoint, value: { Double($0.tokens) })
+
+        if let sc = slopeCost, sc.isFinite, sc > 0 {
+            let intercepts = costPts.map { $0.costUSD - sc * $0.u }
+            let b = median(intercepts)
+            let isOffset = abs(b) / max(live.costUSD, 1e-9) > offsetInterceptFrac
+
+            let kCumCost: Double
+            if cycleBounced, let firstPt = costPts.first {
+                let du = live.u - firstPt.u
+                let dc = live.costUSD - firstPt.costUSD
+                if du > 1e-9 && dc > 0 && (dc / du).isFinite {
+                    kCumCost = dc / du
+                } else {
+                    kCumCost = sc
+                }
+            } else {
+                let raw = live.costUSD / live.u
+                kCumCost = (raw.isFinite && raw > 0) ? raw : sc
+            }
+
+            let a = span / (span + slopeTrustSpan)
+            let blendedActiveCost = isOffset ? sc : (a * sc + (1.0 - a) * kCumCost)
+            let activeCostEst = (blendedActiveCost.isFinite && blendedActiveCost > 0) ? blendedActiveCost : sc
+
+            let activeTokEst: Double?
+            if let st = slopeTok, st.isFinite, st > 0 {
+                let kCumTok: Double
+                if cycleBounced, let firstTokPt = tokPts.first {
+                    let du = live.u - firstTokPt.u
+                    let dt = Double(live.tokens - firstTokPt.tokens)
+                    if du > 1e-9 && dt > 0 && (dt / du).isFinite {
+                        kCumTok = dt / du
+                    } else {
+                        kCumTok = st
+                    }
+                } else {
+                    let raw = Double(live.tokens) / live.u
+                    kCumTok = (raw.isFinite && raw > 0) ? raw : st
+                }
+                let blendedTok = isOffset ? st : (a * st + (1.0 - a) * kCumTok)
+                activeTokEst = (blendedTok.isFinite && blendedTok > 0) ? blendedTok : st
+            } else {
+                let rawTok = Double(live.tokens) / live.u
+                activeTokEst = (rawTok.isFinite && rawTok > 0) ? rawTok : nil
+            }
+
+            return ActiveEstimate(
+                slopeCost: sc,
+                span: span,
+                isOffset: isOffset,
+                kCumCost: kCumCost,
+                activeCostEst: activeCostEst,
+                activeTokEst: activeTokEst
+            )
+        }
+
+        let rawRatioCost = live.costUSD / live.u
+        let ratioCost = (rawRatioCost.isFinite && rawRatioCost > 0) ? rawRatioCost : nil
+        let activeCostEst = awaitingPostBounceSlope ? nil : ratioCost
+
+        let activeTokEst: Double?
+        if let st = slopeTok, st.isFinite, st > 0 {
+            let tokSpan = (tokPts.count >= 2) ? (tokPts[tokPts.count - 1].u - tokPts[0].u) : 0.0
+            let aTok = tokSpan / (tokSpan + slopeTrustSpan)
+            let kCumTok: Double
+            if cycleBounced, let firstTokPt = tokPts.first {
+                let du = live.u - firstTokPt.u
+                let dt = Double(live.tokens - firstTokPt.tokens)
+                kCumTok = (du > 1e-9 && dt > 0 && (dt / du).isFinite) ? (dt / du) : st
+            } else {
+                let raw = Double(live.tokens) / live.u
+                kCumTok = (raw.isFinite && raw > 0) ? raw : st
+            }
+            let blendedTok = aTok * st + (1.0 - aTok) * kCumTok
+            activeTokEst = (blendedTok.isFinite && blendedTok > 0) ? blendedTok : st
+        } else {
+            let rawTokRatio = Double(live.tokens) / live.u
+            let tokRatio = (rawTokRatio.isFinite && rawTokRatio > 0) ? rawTokRatio : nil
+            activeTokEst = awaitingPostBounceSlope ? nil : tokRatio
+        }
+
+        return ActiveEstimate(
+            slopeCost: nil,
+            span: span,
+            isOffset: false,
+            kCumCost: ratioCost,
+            activeCostEst: activeCostEst,
+            activeTokEst: activeTokEst
+        )
+    }
+
+    private static func normalizePlanTier(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let lowered = raw.lowercased()
+        var sanitized = ""
+        sanitized.reserveCapacity(min(32, lowered.count))
+        var pendingSpace = false
+        for scalar in lowered.unicodeScalars {
+            let v = scalar.value
+            let isAllowed = (v >= 0x61 && v <= 0x7A) // a-z
+                || (v >= 0x30 && v <= 0x39) // 0-9
+                || v == 0x5F // _
+                || v == 0x2D // -
+            if isAllowed {
+                if pendingSpace && !sanitized.isEmpty {
+                    if sanitized.count >= 32 { break }
+                    sanitized.append(" ")
+                }
+                pendingSpace = false
+                if sanitized.count >= 32 { break }
+                sanitized.append(Character(scalar))
+            } else if scalar == " " || scalar == "\t" || scalar == "\n" || scalar == "\r" {
+                if !sanitized.isEmpty {
+                    pendingSpace = true
+                }
+            }
+        }
+        while sanitized.last == " " {
+            sanitized.removeLast()
+        }
+        return sanitized.isEmpty ? nil : sanitized
+    }
+
     /// Records the latest weekly observation (when `recordObservation == true` and non-stale)
     /// and returns the calibrated full-week capacity estimate.
     public func observeAndEstimateWeekly(
@@ -201,7 +413,9 @@ public final class QuotaEstimator: Sendable {
         requestCount: Int,
         recordObservation: Bool = true,
         fallbackPriorCostUSD: Double? = nil,
-        fallbackPriorTokens: Int? = nil
+        fallbackPriorTokens: Int? = nil,
+        capturedAt: Date? = nil,
+        planTier: String? = nil
     ) -> QuotaCapacityEstimate? {
         let canPersist = ensureLoaded()
 
@@ -209,6 +423,11 @@ public final class QuotaEstimator: Sendable {
         let key = "\(normalizedAccount.isEmpty ? "default" : normalizedAccount)|weekly"
         let rawResetEpoch = resetTime?.timeIntervalSince1970 ?? 0
         let resetEpoch = rawResetEpoch.isFinite ? rawResetEpoch : 0
+        let capturedEpoch: Double? = capturedAt.flatMap { date in
+            let epoch = date.timeIntervalSince1970
+            return (epoch.isFinite && epoch > 0) ? epoch : nil
+        }
+        let normalizedTier = Self.normalizePlanTier(planTier)
 
         let (estimate, pendingSave): (QuotaCapacityEstimate?, (StorageFile, UInt64)?) = state.withLock { store in
             var dirty = false
@@ -230,18 +449,16 @@ public final class QuotaEstimator: Sendable {
                 lastRequests: 0,
                 lastCostUSD: 0,
                 lastTokens: 0,
-                awaitingPostBounceSlope: false
+                awaitingPostBounceSlope: false,
+                cycleBounced: false,
+                pendingBounceU: nil,
+                pendingBounceCapturedEpoch: nil,
+                lastCapturedEpoch: nil,
+                planTier: nil,
+                tierResetPriorSuppressed: false
             )
 
-            // Seed prior from legacy fallback if window doesn't have one yet.
-            if window.priorCostUSD == nil, let fb = validFallbackCost {
-                window.priorCostUSD = fb
-                if let fbt = validFallbackTokens { window.priorTokens = fbt }
-                dirty = true
-            }
-
-            // Ignore late out-of-order observations from an older cycle (strict monotonic cycle forward progression).
-            if resetEpoch > 0 && window.resetEpoch > 0 && resetEpoch < window.resetEpoch - Self.resetShiftSeconds {
+            func priorOnlyResult(_ flush: (StorageFile, UInt64)? = nil) -> (QuotaCapacityEstimate?, (StorageFile, UInt64)?) {
                 if let priorCost = window.priorCostUSD, priorCost.isFinite, priorCost > 0 {
                     return (
                         QuotaCapacityEstimate(
@@ -251,116 +468,291 @@ public final class QuotaEstimator: Sendable {
                             usedPriorOnly: true,
                             sampleCount: window.samples.count
                         ),
-                        nil
+                        flush
                     )
                 }
-                return (nil, nil)
+                return (nil, flush)
             }
 
-            // Detect forward cycle rollover -> archive previous cycle into Empirical Bayes prior.
-            if recordObservation && resetEpoch > 0 && window.resetEpoch > 0 && resetEpoch > window.resetEpoch + Self.resetShiftSeconds {
-                if window.lastUsed >= Self.priorUpdateMinUsed
-                    && window.lastRequests >= Self.priorUpdateMinReqs
-                    && window.lastCostUSD.isFinite
-                    && window.lastCostUSD > 0 {
-                    let prevSlope = Self.computeTheilSenSlope(samples: window.samples, livePoint: nil, value: \.costUSD)
-                    let prevCostEst = prevSlope ?? (window.lastCostUSD / window.lastUsed)
-                    let prevTokSlope = Self.computeTheilSenSlope(samples: window.samples, livePoint: nil, value: { Double($0.tokens) })
-                    let prevTokEst = prevTokSlope ?? (Double(window.lastTokens) / window.lastUsed)
-                    if prevCostEst.isFinite && prevCostEst > 0 {
-                        if let oldPrior = window.priorCostUSD, oldPrior.isFinite, oldPrior > 0 {
-                            window.priorCostUSD = 0.5 * oldPrior + 0.5 * prevCostEst
-                        } else {
-                            window.priorCostUSD = prevCostEst
+            // 1. Out-of-order snapshot protection (checked before any state mutation).
+            if let cap = capturedEpoch {
+                if let lastCap = window.lastCapturedEpoch, lastCap.isFinite, cap < lastCap - 1.0 {
+                    return priorOnlyResult()
+                }
+                // An older resetEpoch that is not a valid future early-reset observation is out-of-order.
+                if resetEpoch > 0 && window.resetEpoch > 0 && resetEpoch < window.resetEpoch - Self.resetShiftSeconds {
+                    let isValidFutureEarlyReset = recordObservation && resetEpoch > cap
+                    if !isValidFutureEarlyReset {
+                        return priorOnlyResult()
+                    }
+                }
+            } else {
+                // Legacy contract when `capturedAt` is omitted: strict monotonic forward cycle progression.
+                if resetEpoch > 0 && window.resetEpoch > 0 && resetEpoch < window.resetEpoch - Self.resetShiftSeconds {
+                    return priorOnlyResult()
+                }
+            }
+
+            // 2. Plan tier change detection (e.g. Pro -> Ultra): clear stale prior and active cycle state,
+            // and suppress legacy fallback prior seeding until a new cycle prior is established.
+            var planTierChanged = false
+            if recordObservation, let newTier = normalizedTier {
+                if let oldTier = Self.normalizePlanTier(window.planTier) {
+                    if oldTier != newTier {
+                        window.priorCostUSD = nil
+                        window.priorTokens = nil
+                        window.samples = []
+                        window.lastUsed = 0
+                        window.lastRequests = 0
+                        window.lastCostUSD = 0
+                        window.lastTokens = 0
+                        window.awaitingPostBounceSlope = false
+                        window.cycleBounced = false
+                        window.pendingBounceU = nil
+                        window.pendingBounceCapturedEpoch = nil
+                        window.planTier = newTier
+                        window.tierResetPriorSuppressed = true
+                        if resetEpoch > 0 {
+                            window.resetEpoch = resetEpoch
                         }
-                        if prevTokEst.isFinite && prevTokEst > 0 {
-                            if let oldTok = window.priorTokens, oldTok > 0 {
-                                window.priorTokens = Self.safeRoundedInt(0.5 * Double(oldTok) + 0.5 * prevTokEst, fallback: oldTok)
+                        if let cap = capturedEpoch {
+                            window.lastCapturedEpoch = cap
+                        }
+                        planTierChanged = true
+                        dirty = true
+                    } else if window.planTier != newTier {
+                        window.planTier = newTier
+                        dirty = true
+                    }
+                } else {
+                    window.planTier = newTier
+                    dirty = true
+                }
+            }
+
+            // Seed prior from legacy fallback for existing windows unless suppressed by a plan tier switch.
+            if window.priorCostUSD == nil && !window.tierResetPriorSuppressed, let fb = validFallbackCost {
+                window.priorCostUSD = fb
+                if let fbt = validFallbackTokens { window.priorTokens = fbt }
+                dirty = true
+            }
+
+            // 3. Abnormal reset (early reset / non-full-week anchor drift) vs normal cycle rollover.
+            if !planTierChanged && recordObservation {
+                let isEarlyReset: Bool = {
+                    guard let cap = capturedEpoch,
+                          cap >= (window.lastCapturedEpoch ?? 0) - 1.0,
+                          resetEpoch > 0,
+                          window.resetEpoch > 0 else { return false }
+                    return resetEpoch < window.resetEpoch - Self.resetShiftSeconds && resetEpoch > cap
+                }()
+
+                let isNonFullWeekAnchorDrift: Bool = {
+                    guard let cap = capturedEpoch,
+                          cap >= (window.lastCapturedEpoch ?? 0) - 1.0,
+                          resetEpoch > 0,
+                          window.resetEpoch > 0 else { return false }
+                    let gap = resetEpoch - window.resetEpoch
+                    return gap > Self.resetShiftSeconds
+                        && gap < Self.normalRolloverMinGapSeconds
+                        && cap < window.resetEpoch - Self.resetShiftSeconds
+                }()
+
+                if isEarlyReset || isNonFullWeekAnchorDrift {
+                    // Preserve historical prior untouched; restart active sampling cleanly.
+                    window.resetEpoch = resetEpoch
+                    if let cap = capturedEpoch {
+                        window.lastCapturedEpoch = cap
+                    }
+                    window.samples = []
+                    window.cycleBounced = true
+                    window.awaitingPostBounceSlope = true
+                    window.pendingBounceU = nil
+                    window.pendingBounceCapturedEpoch = nil
+                    window.lastUsed = 0
+                    window.lastRequests = 0
+                    window.lastCostUSD = 0
+                    window.lastTokens = 0
+                    dirty = true
+                } else if resetEpoch > 0 && window.resetEpoch > 0 && resetEpoch > window.resetEpoch + Self.resetShiftSeconds {
+                    // Normal forward cycle rollover -> archive previous cycle using k_act fusion.
+                    if window.lastUsed >= Self.priorUpdateMinUsed
+                        && window.lastRequests >= Self.priorUpdateMinReqs
+                        && window.lastCostUSD.isFinite
+                        && window.lastCostUSD > 0 {
+                        let archiveAnchor = Sample(
+                            u: window.lastUsed,
+                            costUSD: window.lastCostUSD,
+                            tokens: max(0, window.lastTokens),
+                            requests: max(0, window.lastRequests)
+                        )
+                        let archiveEst = Self.computeActiveEstimate(
+                            samples: window.samples,
+                            live: archiveAnchor,
+                            includeLiveInSlope: true,
+                            cycleBounced: window.cycleBounced,
+                            awaitingPostBounceSlope: window.awaitingPostBounceSlope
+                        )
+                        if let prevCostEst = archiveEst.activeCostEst, prevCostEst.isFinite, prevCostEst > 0 {
+                            if let oldPrior = window.priorCostUSD, oldPrior.isFinite, oldPrior > 0 {
+                                window.priorCostUSD = 0.5 * oldPrior + 0.5 * prevCostEst
                             } else {
-                                window.priorTokens = Self.safeRoundedInt(prevTokEst, fallback: 0)
+                                window.priorCostUSD = prevCostEst
+                            }
+                            window.tierResetPriorSuppressed = false
+                            if let prevTokEst = archiveEst.activeTokEst, prevTokEst.isFinite, prevTokEst > 0 {
+                                if let oldTok = window.priorTokens, oldTok > 0 {
+                                    window.priorTokens = Self.safeRoundedInt(0.5 * Double(oldTok) + 0.5 * prevTokEst, fallback: oldTok)
+                                } else {
+                                    window.priorTokens = Self.safeRoundedInt(prevTokEst, fallback: 0)
+                                }
                             }
                         }
                     }
+                    window.resetEpoch = resetEpoch
+                    window.samples = []
+                    window.lastUsed = 0
+                    window.lastRequests = 0
+                    window.lastCostUSD = 0
+                    window.lastTokens = 0
+                    window.awaitingPostBounceSlope = false
+                    window.cycleBounced = false
+                    window.pendingBounceU = nil
+                    window.pendingBounceCapturedEpoch = nil
+                    dirty = true
+                } else if resetEpoch > 0 && window.resetEpoch == 0 {
+                    window.resetEpoch = resetEpoch
+                    dirty = true
                 }
-                window.resetEpoch = resetEpoch
-                window.samples = []
-                window.lastUsed = 0
-                window.lastRequests = 0
-                window.lastCostUSD = 0
-                window.lastTokens = 0
-                window.awaitingPostBounceSlope = false
-                dirty = true
-            } else if recordObservation && resetEpoch > 0 && window.resetEpoch == 0 {
-                window.resetEpoch = resetEpoch
-                dirty = true
             }
 
+            func isDistinctPendingCapture() -> Bool {
+                if let pendingCap = window.pendingBounceCapturedEpoch {
+                    guard let cap = capturedEpoch else { return false }
+                    return cap > pendingCap + 1.0
+                }
+                return true
+            }
+
+            // 4. Debounced mid-cycle zeroing (`u == 0` after significant usage) and tiered bounce debouncing.
             let liveSample: Sample?
-            if usedFraction.isFinite && usedFraction > 0 && usedFraction <= 1.0 && spentCostUSD.isFinite && spentCostUSD > 0 {
+            if recordObservation && usedFraction.isFinite && usedFraction == 0 && window.lastUsed >= Self.zeroBounceMinLastUsed {
+                if window.pendingBounceU == 0.0 {
+                    if isDistinctPendingCapture() {
+                        // Second consecutive zero reading with a distinct capture timestamp confirms mid-cycle zeroing.
+                        window.samples = []
+                        window.awaitingPostBounceSlope = true
+                        window.cycleBounced = true
+                        window.pendingBounceU = nil
+                        window.pendingBounceCapturedEpoch = nil
+                        window.lastUsed = 0
+                        window.lastRequests = 0
+                        window.lastCostUSD = 0
+                        window.lastTokens = 0
+                        dirty = true
+                    }
+                } else {
+                    // Single zero reading (e.g. snapshot missing `remainingFraction`): mark pending without clearing samples.
+                    window.pendingBounceU = 0.0
+                    window.pendingBounceCapturedEpoch = capturedEpoch
+                    dirty = true
+                }
+                if let cap = capturedEpoch, window.lastCapturedEpoch == nil || cap > window.lastCapturedEpoch! {
+                    window.lastCapturedEpoch = cap
+                    dirty = true
+                }
+                liveSample = nil
+            } else if usedFraction.isFinite && usedFraction > 0 && usedFraction <= 1.0 && spentCostUSD.isFinite && spentCostUSD > 0 {
                 let sample = Sample(u: usedFraction, costUSD: spentCostUSD, tokens: max(0, spentTokens), requests: max(0, requestCount))
                 liveSample = sample
 
                 if recordObservation {
-                    if let last = window.samples.last, sample.u < last.u - Self.midCycleBounceDelta {
-                        // Mid-cycle quota bounce/reset: restart slope sampling from current anchor
-                        // and persist protection until a new multi-point slope is established.
-                        window.samples = [sample]
-                        window.awaitingPostBounceSlope = true
-                        dirty = true
-                    } else if window.samples.isEmpty
-                        || (sample.u >= (window.samples.last?.u ?? 0) + Self.sampleMinStep
-                            && sample.costUSD >= (window.samples.last?.costUSD ?? 0)) {
-                        window.samples.append(sample)
-                        if window.samples.count > Self.maxSamples {
-                            window.samples = Self.thinSamples(window.samples, limit: Self.maxSamples)
+                    var isSoftPendingBounce = false
+                    if let last = window.samples.last, sample.u < last.u - Self.bounceSoftDelta {
+                        if last.u - sample.u > Self.bounceHardDelta {
+                            // Hard drop (>2%): immediate mid-cycle bounce reset.
+                            window.samples = [sample]
+                            window.awaitingPostBounceSlope = true
+                            window.cycleBounced = true
+                            window.pendingBounceU = nil
+                            window.pendingBounceCapturedEpoch = nil
+                            dirty = true
+                        } else if let pendingU = window.pendingBounceU, pendingU > 0 {
+                            if !isDistinctPendingCapture() {
+                                // Re-evaluating the same snapshot on a timer tick does not count as a second observation.
+                                isSoftPendingBounce = true
+                            } else {
+                                // Second consecutive soft drop with a distinct snapshot confirms mid-cycle bounce.
+                                window.samples = [sample]
+                                window.awaitingPostBounceSlope = true
+                                window.cycleBounced = true
+                                window.pendingBounceU = nil
+                                window.pendingBounceCapturedEpoch = nil
+                                dirty = true
+                            }
+                        } else {
+                            // First soft drop (0.5%–2%): require a second consecutive observation before clearing samples.
+                            window.pendingBounceU = sample.u
+                            window.pendingBounceCapturedEpoch = capturedEpoch
+                            isSoftPendingBounce = true
+                            dirty = true
                         }
-                        dirty = true
+                    } else {
+                        if window.pendingBounceU != nil || window.pendingBounceCapturedEpoch != nil {
+                            window.pendingBounceU = nil
+                            window.pendingBounceCapturedEpoch = nil
+                            dirty = true
+                        }
+                        if window.samples.isEmpty
+                            || (sample.u >= (window.samples.last?.u ?? 0) + Self.sampleMinStep
+                                && sample.costUSD >= (window.samples.last?.costUSD ?? 0)) {
+                            window.samples.append(sample)
+                            if window.samples.count > Self.maxSamples {
+                                window.samples = Self.thinSamples(window.samples, limit: Self.maxSamples)
+                            }
+                            dirty = true
+                        }
                     }
 
-                    if sample.u != window.lastUsed || sample.requests != window.lastRequests || abs(sample.costUSD - window.lastCostUSD) > 0.01 {
+                    if !isSoftPendingBounce,
+                       sample.u != window.lastUsed || sample.requests != window.lastRequests || abs(sample.costUSD - window.lastCostUSD) > 0.01 {
                         window.lastUsed = sample.u
                         window.lastRequests = sample.requests
                         window.lastCostUSD = sample.costUSD
                         window.lastTokens = sample.tokens
                         dirty = true
                     }
+
+                    if let cap = capturedEpoch, window.lastCapturedEpoch == nil || cap > window.lastCapturedEpoch! {
+                        window.lastCapturedEpoch = cap
+                        dirty = true
+                    }
                 }
             } else {
                 liveSample = nil
+                if recordObservation && usedFraction.isFinite && usedFraction >= 0 && usedFraction <= 1.0 {
+                    if let cap = capturedEpoch, window.lastCapturedEpoch == nil || cap > window.lastCapturedEpoch! {
+                        window.lastCapturedEpoch = cap
+                        dirty = true
+                    }
+                }
             }
 
-            // Compute active-cycle estimates: distinguish multi-point Theil-Sen slope from single-point ratio.
-            var slopeCost: Double? = nil
-            var activeCostEst: Double? = nil
-            var activeTokEst: Double? = nil
+            // 5. Compute span-weighted `k_act` active-cycle estimate.
+            var activeEst: ActiveEstimate? = nil
             if let live = liveSample {
-                slopeCost = Self.computeTheilSenSlope(
+                let computed = Self.computeActiveEstimate(
                     samples: window.samples,
-                    livePoint: recordObservation ? live : nil,
-                    minSpan: Self.slopeMinSpan,
-                    minPairDu: Self.slopeMinPairDu,
-                    value: \.costUSD
+                    live: live,
+                    includeLiveInSlope: recordObservation,
+                    cycleBounced: window.cycleBounced,
+                    awaitingPostBounceSlope: window.awaitingPostBounceSlope
                 )
-                if slopeCost != nil && window.awaitingPostBounceSlope {
+                if computed.slopeCost != nil && window.awaitingPostBounceSlope {
                     window.awaitingPostBounceSlope = false
                     dirty = true
                 }
-
-                let rawRatioCost = live.costUSD / live.u
-                let ratioCost = rawRatioCost.isFinite ? rawRatioCost : nil
-                // After a mid-cycle quota bounce, suppress raw full-week ratio until a fresh multi-point slope forms.
-                activeCostEst = slopeCost ?? (window.awaitingPostBounceSlope ? nil : ratioCost)
-
-                let slopeTok = Self.computeTheilSenSlope(
-                    samples: window.samples,
-                    livePoint: recordObservation ? live : nil,
-                    minSpan: Self.slopeMinSpan,
-                    minPairDu: Self.slopeMinPairDu,
-                    value: { Double($0.tokens) }
-                )
-                let rawTokRatio = Double(live.tokens) / live.u
-                let tokRatio = rawTokRatio.isFinite ? rawTokRatio : nil
-                activeTokEst = slopeTok ?? (window.awaitingPostBounceSlope ? nil : tokRatio)
+                activeEst = computed
             }
 
             store.windows[key] = window
@@ -380,42 +772,50 @@ public final class QuotaEstimator: Sendable {
             let effectivePriorCost = window.priorCostUSD
             let effectivePriorTokens = window.priorTokens
             let sampleCount = window.samples.count
+            let slopeCost = activeEst?.slopeCost
+            let activeCostEst = activeEst?.activeCostEst
+            let activeTokEst = activeEst?.activeTokEst
 
             // Case 1: Warm-start (historical prior available)
             if let priorCost = effectivePriorCost, priorCost.isFinite, priorCost > 0 {
-                guard let live = liveSample, let activeCost = activeCostEst, activeCost.isFinite, live.u >= Self.warmMinUsed else {
-                    return (
-                        QuotaCapacityEstimate(
-                            fullCostUSD: priorCost,
-                            fullTokens: effectivePriorTokens ?? 0,
-                            isBlendedWithPrior: false,
-                            usedPriorOnly: true,
-                            sampleCount: sampleCount
-                        ),
-                        flushPayload
-                    )
+                guard let live = liveSample, let est = activeEst, let activeCost = activeCostEst, activeCost.isFinite, live.u >= Self.warmMinUsed else {
+                    return priorOnlyResult(flushPayload)
                 }
 
-                // Regime-shift bypass requires an established multi-point Theil-Sen slope (`slopeCost != nil`)
-                // so a single-point cross-device offset or stale snapshot can NEVER discard a valid prior.
+                // Regime-shift bypass requires a sufficiently wide multi-point slope (`span >= shiftMinSpan`),
+                // adaptive span-scaled thresholds (`1.45 + 0.01/span`, `max(0.4, 0.68 - 0.01/span)`),
+                // and directional agreement between `k_act` and `k_c` (unless cross-device offset is detected).
                 if let slope = slopeCost, slope.isFinite {
-                    let ratio = slope / priorCost
-                    let isRegimeShift = live.u >= Self.shiftMinUsed
-                        && live.requests >= Self.shiftMinReqs
-                        && ratio.isFinite
-                        && (ratio > Self.shiftHighRatio || ratio < Self.shiftLowRatio)
-                    if isRegimeShift {
-                        let estTokens = Self.safeRoundedInt(activeTokEst ?? Double(effectivePriorTokens ?? 0), fallback: effectivePriorTokens ?? 0)
-                        return (
-                            QuotaCapacityEstimate(
-                                fullCostUSD: max(slope, live.costUSD),
-                                fullTokens: max(estTokens, live.tokens),
-                                isBlendedWithPrior: false,
-                                usedPriorOnly: false,
-                                sampleCount: sampleCount
-                            ),
-                            flushPayload
-                        )
+                    if est.span >= Self.shiftMinSpan
+                        && live.u >= Self.shiftMinUsed
+                        && live.requests >= Self.shiftMinReqs {
+                        let margin = 0.01 / est.span
+                        let effectiveHigh = Self.shiftHighRatio + margin
+                        let effectiveLow = max(0.4, Self.shiftLowRatio - margin)
+                        let actRatio = activeCost / priorCost
+                        let actHigh = actRatio.isFinite && actRatio > effectiveHigh
+                        let actLow = actRatio.isFinite && actRatio < effectiveLow
+                        let sameDirection: Bool = {
+                            if est.isOffset { return true }
+                            guard let kCum = est.kCumCost, kCum.isFinite, kCum > 0 else { return false }
+                            let cumRatio = kCum / priorCost
+                            if actHigh { return cumRatio > effectiveHigh }
+                            if actLow { return cumRatio < effectiveLow }
+                            return false
+                        }()
+                        if (actHigh || actLow) && sameDirection {
+                            let estTokens = Self.safeRoundedInt(activeTokEst ?? Double(effectivePriorTokens ?? 0), fallback: effectivePriorTokens ?? 0)
+                            return (
+                                QuotaCapacityEstimate(
+                                    fullCostUSD: max(activeCost, live.costUSD),
+                                    fullTokens: max(estTokens, live.tokens),
+                                    isBlendedWithPrior: false,
+                                    usedPriorOnly: false,
+                                    sampleCount: sampleCount
+                                ),
+                                flushPayload
+                            )
+                        }
                     }
                 } else if (activeCost / priorCost) < Self.shiftLowRatio {
                     // Without a multi-point slope, a raw cost/u ratio far below prior is the classic

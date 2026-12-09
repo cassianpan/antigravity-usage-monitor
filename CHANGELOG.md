@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-09
+
+### Fixed & Improved
+
+- **Corrected Monthly and Weekly spend projection & remaining calculations (macOS App + Plugin)**
+  - Billing-cycle monthly projections now extrapolate strictly from actual cycle pace using exact elapsed time (with a trailing 7-day average stabilizer during the first 3 days) instead of multiplying weekly full capacity by `30 / 7`, preventing expired prior-week quota from inflating monthly remaining amounts.
+  - Weekly remaining estimates now scale directly with the official remaining quota fraction `(1 − u) × fullWeek` (falling back to Gemini-only spend when the snapshot is stale or unavailable), eliminating distortion from third-party models or cross-device usage.
+  - Expired `officialWeeklyResetTime` anchors now advance by 7-day multiples to determine the new week start instead of falling back to a rolling 7-day window while awaiting the next sync.
+- **Hardened `QuotaEstimator` calibration & reset anomaly handling (v1 backward compatible)**
+  - Blends Theil-Sen slope with weekly cumulative ratio weighted by sample span (falling back to pure slope on detected intercept offsets) and archives the blended estimate on rollover, preventing short-window model-mix shifts from overestimating full weekly capacity.
+  - Adds a minimum-span gate and span-adaptive thresholds to Regime Shift detection, sharply reducing false regime shifts during heavy early-week usage.
+  - Handles mid-cycle quota bounces with two-tier debouncing (including two-reading confirmation for `u == 0`), separates out-of-order stale snapshots from early resets and non-weekly anchor drifts using snapshot capture timestamps, resets priors cleanly on `plan_tier` changes, and applies exponential backoff for expired-reset background syncs.
+
 ## [0.3.3] - 2026-12-07
 
 ### Removed

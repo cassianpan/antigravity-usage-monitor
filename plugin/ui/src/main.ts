@@ -393,7 +393,7 @@ function mount(): void {
   }
 
   const app = new App(
-    { name: 'Antigravity Usage Monitor', version: '0.3.3' },
+    { name: 'Antigravity Usage Monitor', version: '0.3.4' },
     {},
   );
 
