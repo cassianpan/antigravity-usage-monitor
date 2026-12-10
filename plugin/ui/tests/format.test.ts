@@ -68,7 +68,7 @@ function makePeriod(
 function makePayload(overrides: Partial<DashboardPayload> = {}): DashboardPayload {
   const base: DashboardPayload = {
     schemaVersion: 1,
-    pluginVersion: '0.3.4',
+    pluginVersion: '0.3.5',
     platform: 'darwin',
     generatedAt: '2026-12-01T10:00:00.000Z',
     viewMode: 'dashboard',
@@ -480,7 +480,7 @@ test('renders all three responsive states cleanly (inline, narrow side pane, wid
   // Footer drops "纯本地只读" and shows version
   assert.doesNotMatch(narrowHtml, /纯本地只读/);
   assert.doesNotMatch(narrowHtml, /Local read-only/i);
-  assert.match(narrowHtml, /v0\.3\.4/);
+  assert.match(narrowHtml, /v0\.3\.5/);
   assert.doesNotMatch(narrowHtml, /Fix SQLite read-only path/);
 
   // Opening narrow inline session switcher reveals picker search & second session

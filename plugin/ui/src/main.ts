@@ -35,8 +35,10 @@ import type {
 } from './types';
 
 const FALLBACK_FETCH_DELAY_MS = 600;
-const AUTO_REFRESH_INTERVAL_MS = 30_000;
-const VISIBILITY_REFRESH_MIN_AGE_MS = 15_000;
+const ACTIVE_REFRESH_INTERVAL_MS = 5_000;
+const IDLE_REFRESH_INTERVAL_MS = 15_000;
+const RESUME_REFRESH_MIN_AGE_MS = 3_000;
+const TOOL_CALL_TIMEOUT_MS = 12_000;
 const TIP_ENTER_DELAY_MS = 140;
 const TIP_WARM_WINDOW_MS = 600;
 const TIP_GAP_PX = 7;
@@ -167,9 +169,11 @@ function mount(): void {
   let payload: DashboardPayload | null = null;
   let fallbackLang: Language = inferLanguageFromLocale(navigator.language);
   let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  let autoRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
   let copySessionTimer: ReturnType<typeof setTimeout> | null = null;
   let resizeRaf: number | null = null;
+  let lastWindowWidth = window.innerWidth || 0;
   let connected = false;
   let hasServerTools = true;
   let inFlightToolCalls = 0;
@@ -340,6 +344,42 @@ function mount(): void {
     }
   }
 
+  function isActiveDashboard(): boolean {
+    if (!payload) return false;
+    return (
+      (payload.runningAgents?.totalCount ?? 0) > 0 ||
+      Boolean(payload.activeSession?.outputSpeed?.isRecentlyActive)
+    );
+  }
+
+  function scheduleNextAutoRefresh(): void {
+    if (autoRefreshTimer !== null) {
+      clearTimeout(autoRefreshTimer);
+      autoRefreshTimer = null;
+    }
+    const delayMs = isActiveDashboard()
+      ? ACTIVE_REFRESH_INTERVAL_MS
+      : IDLE_REFRESH_INTERVAL_MS;
+    autoRefreshTimer = setTimeout(() => {
+      autoRefreshTimer = null;
+      void silentRefresh().finally(() => {
+        scheduleNextAutoRefresh();
+      });
+    }, delayMs);
+  }
+
+  function triggerResumeRefresh(): void {
+    if (
+      !document.hidden &&
+      connected &&
+      hasServerTools &&
+      payload?.viewMode === 'dashboard' &&
+      Date.now() - lastRefreshAtMs >= RESUME_REFRESH_MIN_AGE_MS
+    ) {
+      void silentRefresh();
+    }
+  }
+
   function applyPayload(next: DashboardPayload, preserveLocalTabs: boolean): void {
     clearFallbackTimer();
     lastRefreshAtMs = Date.now();
@@ -358,6 +398,7 @@ function mount(): void {
       }
     }
     render();
+    scheduleNextAutoRefresh();
   }
 
   function handleToolResult(
@@ -393,9 +434,30 @@ function mount(): void {
   }
 
   const app = new App(
-    { name: 'Antigravity Usage Monitor', version: '0.3.4' },
+    { name: 'Antigravity Usage Monitor', version: '0.3.5' },
     {},
   );
+
+  async function callServerToolWithTimeout(params: {
+    name: 'app_refresh_data' | 'app_set_preferences';
+    arguments: Record<string, unknown>;
+  }): Promise<{ structuredContent?: unknown; isError?: boolean; content?: unknown }> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        app.callServerTool(params),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error('Request timed out'));
+          }, TOOL_CALL_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+    }
+  }
 
   async function callAppTool(
     name: 'app_refresh_data' | 'app_set_preferences',
@@ -407,7 +469,7 @@ function mount(): void {
     }
     inFlightToolCalls += 1;
     try {
-      const result = await app.callServerTool({ name, arguments: args });
+      const result = await callServerToolWithTimeout({ name, arguments: args });
       handleToolResult(result, preserveLocalTabs);
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
@@ -464,7 +526,7 @@ function mount(): void {
     isSilentRefreshing = true;
     inFlightToolCalls += 1;
     try {
-      const result = await app.callServerTool({
+      const result = await callServerToolWithTimeout({
         name: 'app_refresh_data',
         arguments: {
           period: state.period,
@@ -1040,32 +1102,28 @@ function mount(): void {
     }
     resizeRaf = requestAnimationFrame(() => {
       resizeRaf = null;
-      const nextWidth = window.innerWidth || 400;
+      const rawWidth = window.innerWidth || 0;
+      const expandedFromHidden = lastWindowWidth < 40 && rawWidth >= 40;
+      lastWindowWidth = rawWidth;
+      const nextWidth = rawWidth || 400;
       const wasWide = state.viewportWidth >= WIDE_BREAKPOINT_PX;
       const isWide = nextWidth >= WIDE_BREAKPOINT_PX;
       state.viewportWidth = nextWidth;
       if (payload && payload.viewMode === 'dashboard' && wasWide !== isWide) {
         render();
       }
+      if (expandedFromHidden) {
+        triggerResumeRefresh();
+      }
     });
   });
 
-  // Visible 30-second silent auto-refresh & foreground resume refresh
-  setInterval(() => {
-    void silentRefresh();
-  }, AUTO_REFRESH_INTERVAL_MS);
+  // Dynamic visible silent auto-refresh (5s active / 15s idle) & foreground resume refresh
+  scheduleNextAutoRefresh();
 
-  document.addEventListener('visibilitychange', () => {
-    if (
-      !document.hidden &&
-      connected &&
-      hasServerTools &&
-      payload?.viewMode === 'dashboard' &&
-      Date.now() - lastRefreshAtMs >= VISIBILITY_REFRESH_MIN_AGE_MS
-    ) {
-      void silentRefresh();
-    }
-  });
+  document.addEventListener('visibilitychange', triggerResumeRefresh);
+  window.addEventListener('focus', triggerResumeRefresh);
+  window.addEventListener('pageshow', triggerResumeRefresh);
 
   // Initial lightweight loading render before connect completes
   render();

@@ -206,7 +206,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         timer.tolerance = 0.5
         liveRefreshTimer = timer
         Task { [weak self] in
-            await self?.store.syncOfficialInBackground(force: false)
+            await self?.store.syncOfficialOnPanelOpen()
             await self?.store.checkForUpdatesIfNeeded()
         }
     }

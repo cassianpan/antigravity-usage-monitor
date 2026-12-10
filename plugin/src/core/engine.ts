@@ -19,7 +19,7 @@ import { QuotaEvaluator } from './quota.ts';
 import { inspectRunningAgents } from './runningAgents.ts';
 import { TranscriptIndex } from './transcript.ts';
 
-export const PLUGIN_VERSION = '0.3.4';
+export const PLUGIN_VERSION = '0.3.5';
 
 function readLegacyCalibrationPriorCostUSD(
   calibrationPath: string | null,

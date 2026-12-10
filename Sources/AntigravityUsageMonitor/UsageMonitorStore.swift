@@ -163,7 +163,7 @@ final class UsageMonitorStore {
     @ObservationIgnored private var elapsedResetSyncAttempts: Int = 0
     @ObservationIgnored private var elapsedResetFastSyncSuspended: Bool = false
     @ObservationIgnored private var lastUpdateCheckAt: Date = .distantPast
-    @ObservationIgnored private var lastSeenTotalTokens: Int = 0
+    @ObservationIgnored private var lastSyncedTotalTokens: Int? = nil
     @ObservationIgnored private var hasLoadedInitialReport: Bool = false
 
     init(
@@ -537,15 +537,26 @@ final class UsageMonitorStore {
             }
 
             if let est = payload.weeklyCapacityEstimate,
-               !est.usedPriorOnly,
-               est.fullCostUSD > 0 {
+               est.fullCostUSD > 0,
+               est.fullCostUSD.isFinite {
                 self.preferences.savedFullWeekCostUSD = est.fullCostUSD
                 self.preferences.savedFullWeekTokens = est.fullTokens
             }
 
             let currentTokens = payload.localReport.week.totalTokens
-            let tokensIncreased = currentTokens > self.lastSeenTotalTokens
-            self.lastSeenTotalTokens = currentTokens
+            let tokensIncreasedSinceSync: Bool
+            if let syncedTokens = self.lastSyncedTotalTokens {
+                if currentTokens < syncedTokens {
+                    // Weekly cycle rolled over: re-baseline token watermark.
+                    self.lastSyncedTotalTokens = currentTokens
+                    tokensIncreasedSinceSync = currentTokens > 0
+                } else {
+                    tokensIncreasedSinceSync = currentTokens > syncedTokens
+                }
+            } else {
+                self.lastSyncedTotalTokens = currentTokens
+                tokensIncreasedSinceSync = false
+            }
 
             self.onMenuBarUpdate?()
             NotificationManager.shared.evaluateAlerts(
@@ -580,10 +591,10 @@ final class UsageMonitorStore {
                     Task { [weak self] in
                         await self?.syncOfficialInBackground(force: true)
                     }
-                } else if sinceLastAttempt >= 90 {
+                } else if sinceLastAttempt >= 60 {
                     let needsPeriodicSync = !payload.officialReport.hasSnapshot
-                        || age >= 300
-                        || (tokensIncreased && age >= 120)
+                        || age >= 180
+                        || (tokensIncreasedSinceSync && age >= 60)
                     let needsAuthSelfHeal = self.officialAuthRequired
                         && (payload.officialReport.email?.isEmpty == false)
                         && sinceLastAttempt >= 120
@@ -650,9 +661,19 @@ final class UsageMonitorStore {
         transcriptIndex.flushLedger()
     }
 
+    func syncOfficialOnPanelOpen() async {
+        let age = officialReport.staleAgeSeconds ?? .infinity
+        let sinceLastAttempt = Date().timeIntervalSince(lastAutoSyncAttempt)
+        if (!officialReport.hasSnapshot || age >= 60) && sinceLastAttempt >= 15 {
+            await syncOfficialInBackground(force: true)
+        } else {
+            await syncOfficialInBackground(force: false)
+        }
+    }
+
     func syncOfficialInBackground(force: Bool, userInitiated: Bool = false) async {
         guard !isSyncingOfficial else { return }
-        if !force, Date().timeIntervalSince(lastAutoSyncAttempt) < 90 {
+        if !force, Date().timeIntervalSince(lastAutoSyncAttempt) < 60 {
             return
         }
         retrySyncTask?.cancel()
@@ -661,7 +682,7 @@ final class UsageMonitorStore {
         onSyncStateChanged?(true)
         lastAutoSyncAttempt = Date()
 
-        let result = await silentSyncer.sync(timeoutSeconds: 12.0)
+        let result = await silentSyncer.sync(timeoutSeconds: 22.0)
         isSyncingOfficial = false
         onSyncStateChanged?(false)
 
@@ -672,6 +693,7 @@ final class UsageMonitorStore {
             officialAuthRequired = false
             elapsedResetFastSyncSuspended = false
             bridgeFeedback = nil
+            lastSyncedTotalTokens = localReport.week.totalTokens
             refreshNow()
         case .authRequired:
             let hasKnownAccount = officialReport.hasSnapshot && (officialReport.email?.isEmpty == false)

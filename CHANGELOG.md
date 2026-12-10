@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-10
+
+### Fixed & Improved
+
+- **Fixed macOS background official quota sync delays and weekly estimate drift**
+  - Tracks token growth against the last successful sync (`lastSyncedTotalTokens`) instead of overwriting every 30s local scan, triggers background sync after 60s when active (180s when idle), and widens the `agy` probe timeout to 22s to avoid silent timeouts on slow networks.
+  - Opening the menu bar panel now forces a refresh immediately whenever the snapshot is missing or ≥ 60s old (with a 15s debounce), bypassing the routine background throttle.
+  - Writes calibrated `savedFullWeekCostUSD` / `savedFullWeekTokens` even while `usedPriorOnly` is active so the plugin stays aligned with the macOS app's weekly projection.
+- **Faster Antigravity plugin auto-refresh & deadlock protection**
+  - Replaces the fixed 30s interval with dynamic silent polling (5s while active, 15s while idle) and triggers resume refreshes on `window.focus`, `pageshow`, and sidebar expansion from hidden width (3s cooldown).
+  - Adds a 12s timeout around `app.callServerTool` so dropped host responses can never lock refresh flags permanently, and bumps the MCP App resource URI to `dashboard-v8.html` (retaining `dashboard-v7.html` compatibility) to bust stale UI caches.
+
 ## [0.3.4] - 2026-12-09
 
 ### Fixed & Improved
