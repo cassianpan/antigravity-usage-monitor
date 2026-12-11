@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-11
+
+### Added
+
+- **Per-request breakdown & single-bar session context view in Antigravity Plugin (#18)**
+  - Adds an on-demand app-only `app_get_session_requests` MCP tool derived strictly from local read-only transcripts and SQLite numeric telemetry (zero network calls, no prompt/message reading).
+  - Adds a unified single-bar context indicator in both the wide dashboard and right sidebar showing current occupation against the model's context window (e.g. `1M`), a 4-segment breakdown (Historical cache / New input / Thinking / Reply), session peak marker, and detected compaction count with one-click filtering.
+  - Adds a default-collapsed per-request breakdown panel styled with the project's native chevron headers: displays the session's single most expensive request cost on the collapsed bar (controllable via a new **Show peak request cost when collapsed** toggle in macOS App `Settings › General › Antigravity plugin`, synced live via `UserDefaults`), and expands into a bounded 6-column sortable table with a 1-line detail footer (wide) or Top 5 / Compactions list (sidebar).
+  - Bumps the MCP App resource URI to `dashboard-v9.html` while keeping `dashboard-v8.html` backward compatibility.
+- **Automatic plugin hot-reload via `agy plugin` CLI**
+  - After installing or updating the bundled Antigravity plugin from the macOS app (manual click or startup auto-sync), runs `agy plugin disable/enable` in a timeout-guarded `PosixSpawn` process group with non-blocking pipe draining, preserving explicitly disabled user settings and gracefully falling back to manual reload hints when `agy` is unavailable.
+
 ## [0.3.5] - 2026-12-10
 
 ### Fixed & Improved

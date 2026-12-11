@@ -1,5 +1,27 @@
 import Darwin
 import Foundation
+import os
+
+public struct AntigravityCLICommandOutput: Sendable, Equatable {
+    public let exitCode: Int32
+    public let stdout: Data
+    public let stderr: String
+
+    public init(exitCode: Int32, stdout: Data = Data(), stderr: String = "") {
+        self.exitCode = exitCode
+        self.stdout = stdout
+        self.stderr = stderr
+    }
+}
+
+public enum AntigravityPluginReloadResult: Sendable, Equatable {
+    case reloaded
+    case enabled
+    case skippedDisabled
+    case cliUnavailable
+    case disabledPendingReenable(String)
+    case failed(String)
+}
 
 public struct AntigravityPluginStatus: Sendable, Equatable {
     public let isInstalled: Bool
@@ -367,6 +389,362 @@ public struct AntigravityPluginInstaller: Sendable {
         }
 
         terminateOrphanedPluginServerProcesses()
+    }
+
+    /// Triggers an Antigravity host plugin hot-reload via the official `agy plugin` CLI
+    /// (`disable` -> short pause -> `enable` for installed enabled plugins; `enable` for fresh installs).
+    /// Preserves user-disabled state and unknown list states safely; never falsely reports `.reloaded`.
+    public func reloadPluginViaCLI(
+        wasInstalled: Bool,
+        pauseSeconds: TimeInterval = 1.0,
+        agyLocator: @Sendable () -> URL? = { SilentCLISyncer.locateAgyBinary() },
+        cliRunner: @Sendable (_ executablePath: String, _ arguments: [String], _ timeoutSeconds: TimeInterval) -> AntigravityCLICommandOutput = AntigravityPluginInstaller.runCLICommand,
+        sleepOperation: @Sendable (_ seconds: TimeInterval) -> Void = { seconds in
+            if seconds > 0 {
+                Thread.sleep(forTimeInterval: seconds)
+            }
+        }
+    ) -> AntigravityPluginReloadResult {
+        do {
+            try validateTargetName()
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+
+        guard let agyURL = agyLocator() else {
+            return .cliUnavailable
+        }
+
+        let pluginName = installDirectory.lastPathComponent
+
+        // Fresh install: enable directly without touching disable.
+        if !wasInstalled {
+            let enableOut = cliRunner(agyURL.path, ["plugin", "enable", pluginName], 10.0)
+            if enableOut.exitCode == 0 {
+                return .enabled
+            }
+            return .failed(Self.formatCLIError(enableOut))
+        }
+
+        // Existing install: strictly verify current enabled state before toggling.
+        // Both explicitly disabled and unknown/query-failed states must preserve original status.
+        switch queryPluginEnabledState(agyPath: agyURL.path, pluginName: pluginName, cliRunner: cliRunner) {
+        case .disabled:
+            return .skippedDisabled
+        case .unknown(let reason):
+            return .failed(reason)
+        case .enabled:
+            break
+        }
+
+        let disableOut = cliRunner(agyURL.path, ["plugin", "disable", pluginName], 10.0)
+        if disableOut.exitCode != 0 {
+            // Do not claim `.reloaded` when disable failed; attempt a safety enable in case state changed partially.
+            let safetyEnable = cliRunner(agyURL.path, ["plugin", "enable", pluginName], 10.0)
+            if safetyEnable.exitCode != 0 {
+                return .disabledPendingReenable(Self.formatCLIError(safetyEnable))
+            }
+            return .failed("disable failed: \(Self.formatCLIError(disableOut))")
+        }
+
+        if pauseSeconds > 0 {
+            sleepOperation(pauseSeconds)
+        }
+
+        let enableOut = cliRunner(agyURL.path, ["plugin", "enable", pluginName], 10.0)
+        if enableOut.exitCode == 0 {
+            return .reloaded
+        }
+
+        // One bounded recovery attempt so a transient failure after disable does not strand the plugin disabled.
+        let retryPause = pauseSeconds > 0 ? min(0.5, pauseSeconds) : 0
+        if retryPause > 0 {
+            sleepOperation(retryPause)
+        }
+        let retryOut = cliRunner(agyURL.path, ["plugin", "enable", pluginName], 10.0)
+        if retryOut.exitCode == 0 {
+            return .reloaded
+        }
+        return .disabledPendingReenable(Self.formatCLIError(retryOut))
+    }
+
+    private struct ListedPluginEntry: Decodable {
+        let name: String
+        let enabled: Bool?
+    }
+
+    private enum QueriedPluginState {
+        case enabled
+        case disabled
+        case unknown(String)
+    }
+
+    private func queryPluginEnabledState(
+        agyPath: String,
+        pluginName: String,
+        cliRunner: @Sendable (_ executablePath: String, _ arguments: [String], _ timeoutSeconds: TimeInterval) -> AntigravityCLICommandOutput
+    ) -> QueriedPluginState {
+        let out = cliRunner(agyPath, ["plugin", "list", "--json"], 8.0)
+        guard out.exitCode == 0 else {
+            return .unknown("list failed: \(Self.formatCLIError(out))")
+        }
+        guard !out.stdout.isEmpty,
+              let entries = try? JSONDecoder().decode([ListedPluginEntry].self, from: out.stdout) else {
+            return .unknown("invalid plugin list JSON")
+        }
+        guard let entry = entries.first(where: { $0.name == pluginName }),
+              let enabled = entry.enabled else {
+            return .unknown("plugin status unavailable")
+        }
+        return enabled ? .enabled : .disabled
+    }
+
+    private static func formatCLIError(_ output: AntigravityCLICommandOutput) -> String {
+        let trimmedErr = output.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedErr.isEmpty {
+            return trimmedErr
+        }
+        let trimmedOut = (String(data: output.stdout, encoding: .utf8) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedOut.isEmpty {
+            return trimmedOut
+        }
+        return "exit code \(output.exitCode)"
+    }
+
+    /// Runs an executable directly via `PosixSpawn` in its own process group with non-blocking `poll()`
+    /// pipe draining, bounded capture, descendant-EOF grace, and process-group SIGTERM -> SIGKILL timeout cleanup.
+    public static func runCLICommand(
+        executablePath: String,
+        arguments: [String],
+        timeoutSeconds: TimeInterval
+    ) -> AntigravityCLICommandOutput {
+        var env = ProcessInfo.processInfo.environment
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let extraPaths = ["\(home)/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+        let currentPath = env["PATH"] ?? ""
+        let existingParts = Set(currentPath.split(separator: ":").map(String.init))
+        let missing = extraPaths.filter { !existingParts.contains($0) }
+        if !missing.isEmpty {
+            env["PATH"] = currentPath.isEmpty
+                ? missing.joined(separator: ":")
+                : "\(currentPath):\(missing.joined(separator: ":"))"
+        }
+
+        var outFDs: [Int32] = [-1, -1]
+        guard pipe(&outFDs) == 0 else {
+            return AntigravityCLICommandOutput(exitCode: -1, stderr: String(cString: strerror(errno)))
+        }
+        var errFDs: [Int32] = [-1, -1]
+        guard pipe(&errFDs) == 0 else {
+            let err = errno
+            _ = close(outFDs[0]); _ = close(outFDs[1])
+            return AntigravityCLICommandOutput(exitCode: -1, stderr: String(cString: strerror(err)))
+        }
+
+        let devNull = open("/dev/null", O_RDONLY | O_CLOEXEC)
+        guard devNull >= 0 else {
+            let err = errno
+            _ = close(outFDs[0]); _ = close(outFDs[1])
+            _ = close(errFDs[0]); _ = close(errFDs[1])
+            return AntigravityCLICommandOutput(exitCode: -1, stderr: String(cString: strerror(err)))
+        }
+
+        for fd in [outFDs[0], outFDs[1], errFDs[0], errFDs[1]] {
+            _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        }
+        _ = fcntl(outFDs[0], F_SETFL, fcntl(outFDs[0], F_GETFL) | O_NONBLOCK)
+        _ = fcntl(errFDs[0], F_SETFL, fcntl(errFDs[0], F_GETFL) | O_NONBLOCK)
+
+        var outReadFD: Int32 = outFDs[0]
+        var errReadFD: Int32 = errFDs[0]
+        var outWriteFD: Int32 = outFDs[1]
+        var errWriteFD: Int32 = errFDs[1]
+        var stdinFD: Int32 = devNull
+
+        func closeIfOpen(_ fd: inout Int32) {
+            if fd >= 0 {
+                _ = close(fd)
+                fd = -1
+            }
+        }
+        defer {
+            closeIfOpen(&outReadFD)
+            closeIfOpen(&errReadFD)
+            closeIfOpen(&outWriteFD)
+            closeIfOpen(&errWriteFD)
+            closeIfOpen(&stdinFD)
+        }
+
+        let pid: pid_t
+        do {
+            pid = try PosixSpawn.spawn(
+                PosixSpawn.Options(
+                    executable: executablePath,
+                    arguments: arguments,
+                    environment: env,
+                    dup2Map: [
+                        (stdinFD, STDIN_FILENO),
+                        (outWriteFD, STDOUT_FILENO),
+                        (errWriteFD, STDERR_FILENO),
+                    ],
+                    setProcessGroup: true,
+                    closeOnExecDefault: true,
+                    resetSignalDispositions: true
+                )
+            )
+        } catch {
+            return AntigravityCLICommandOutput(exitCode: -1, stderr: error.localizedDescription)
+        }
+
+        // Close write ends and /dev/null in parent immediately so EOF propagates cleanly.
+        closeIfOpen(&outWriteFD)
+        closeIfOpen(&errWriteFD)
+        closeIfOpen(&stdinFD)
+
+        let maxCapturedBytes = 1024 * 1024
+        var stdoutData = Data()
+        var stderrData = Data()
+        var childExited = false
+        var childExitCode: Int32 = -1
+        var childExitedAtNs: UInt64?
+
+        let clampedTimeout = max(0.2, timeoutSeconds)
+        let deadlineNs = DispatchTime.now().uptimeNanoseconds &+ UInt64(clampedTimeout * 1_000_000_000)
+        let postExitDrainGraceNs: UInt64 = 150_000_000 // 150ms grace if a detached descendant keeps pipes open
+
+        func drainNonBlocking(_ fd: inout Int32, into buffer: inout Data) {
+            guard fd >= 0 else { return }
+            var chunk = [UInt8](repeating: 0, count: 16_384)
+            while true {
+                let n = Darwin.read(fd, &chunk, chunk.count)
+                if n > 0 {
+                    if buffer.count < maxCapturedBytes {
+                        let remaining = maxCapturedBytes - buffer.count
+                        buffer.append(chunk, count: min(n, remaining))
+                    }
+                } else if n == 0 {
+                    closeIfOpen(&fd)
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else if errno == EAGAIN || errno == EWOULDBLOCK {
+                    break
+                } else {
+                    closeIfOpen(&fd)
+                    break
+                }
+            }
+        }
+
+        func decodeWaitStatus(_ rawStatus: Int32) -> Int32 {
+            let signal = rawStatus & 0x7F
+            if signal == 0 {
+                return (rawStatus >> 8) & 0xFF
+            }
+            return 128 + signal
+        }
+
+        var timedOut = false
+        while !childExited || outReadFD >= 0 || errReadFD >= 0 {
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            if !childExited && nowNs >= deadlineNs {
+                timedOut = true
+                break
+            }
+            if let exitedAt = childExitedAtNs, nowNs >= exitedAt &+ postExitDrainGraceNs {
+                // Direct child has already exited, but a descendant kept stdout/stderr open.
+                drainNonBlocking(&outReadFD, into: &stdoutData)
+                drainNonBlocking(&errReadFD, into: &stderrData)
+                closeIfOpen(&outReadFD)
+                closeIfOpen(&errReadFD)
+                break
+            }
+
+            var pfds: [pollfd] = []
+            if outReadFD >= 0 {
+                pfds.append(pollfd(fd: outReadFD, events: Int16(POLLIN), revents: 0))
+            }
+            if errReadFD >= 0 {
+                pfds.append(pollfd(fd: errReadFD, events: Int16(POLLIN), revents: 0))
+            }
+
+            if !pfds.isEmpty {
+                let targetNs: UInt64
+                if let exitedAt = childExitedAtNs {
+                    targetNs = min(deadlineNs, exitedAt &+ postExitDrainGraceNs)
+                } else {
+                    targetNs = deadlineNs
+                }
+                let remainingMs = targetNs > nowNs ? Int32(min(50, max(1, (targetNs - nowNs) / 1_000_000))) : 1
+                _ = pfds.withUnsafeMutableBufferPointer { buf in
+                    Darwin.poll(buf.baseAddress, nfds_t(buf.count), remainingMs)
+                }
+                drainNonBlocking(&outReadFD, into: &stdoutData)
+                drainNonBlocking(&errReadFD, into: &stderrData)
+            } else {
+                usleep(20_000)
+            }
+
+            if !childExited {
+                var rawStatus: Int32 = 0
+                let waited = waitpid(pid, &rawStatus, WNOHANG)
+                if waited == pid {
+                    childExited = true
+                    childExitCode = decodeWaitStatus(rawStatus)
+                    childExitedAtNs = DispatchTime.now().uptimeNanoseconds
+                    drainNonBlocking(&outReadFD, into: &stdoutData)
+                    drainNonBlocking(&errReadFD, into: &stderrData)
+                } else if waited < 0 && errno != EINTR {
+                    childExited = true
+                    childExitCode = -1
+                    childExitedAtNs = DispatchTime.now().uptimeNanoseconds
+                }
+            }
+        }
+
+        if timedOut && !childExited {
+            _ = kill(-pid, SIGTERM)
+            _ = kill(pid, SIGTERM)
+
+            let termDeadlineNs = DispatchTime.now().uptimeNanoseconds &+ 500_000_000
+            while DispatchTime.now().uptimeNanoseconds < termDeadlineNs {
+                var rawStatus: Int32 = 0
+                let waited = waitpid(pid, &rawStatus, WNOHANG)
+                if waited == pid || (waited < 0 && errno != EINTR) {
+                    childExited = true
+                    break
+                }
+                usleep(25_000)
+            }
+
+            if !childExited {
+                _ = kill(-pid, SIGKILL)
+                _ = kill(pid, SIGKILL)
+                var rawStatus: Int32 = 0
+                while waitpid(pid, &rawStatus, 0) < 0 && errno == EINTR {}
+            }
+
+            drainNonBlocking(&outReadFD, into: &stdoutData)
+            drainNonBlocking(&errReadFD, into: &stderrData)
+            closeIfOpen(&outReadFD)
+            closeIfOpen(&errReadFD)
+
+            let stderrText = String(data: stderrData, encoding: .utf8) ?? ""
+            let secsText = clampedTimeout >= 1.0 ? "\(Int(clampedTimeout.rounded()))s" : String(format: "%.1fs", clampedTimeout)
+            return AntigravityCLICommandOutput(
+                exitCode: -1,
+                stdout: stdoutData,
+                stderr: stderrText.isEmpty ? "timed out after \(secsText)" : stderrText
+            )
+        }
+
+        let stderrText = String(data: stderrData, encoding: .utf8) ?? ""
+        return AntigravityCLICommandOutput(
+            exitCode: childExitCode,
+            stdout: stdoutData,
+            stderr: stderrText
+        )
     }
 
     private func removePluginDataDirectoryIfPresent(_ dataDir: URL) throws -> Bool {

@@ -30,6 +30,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   billingDay: 0,
   cnyRate: 7.2,
   collapsedSections: [],
+  showCollapsedPeakCost: true,
 };
 
 export interface PreferencesOverrides {
@@ -37,6 +38,7 @@ export interface PreferencesOverrides {
   currency?: boolean;
   billingDay?: boolean;
   cnyRate?: boolean;
+  showCollapsedPeakCost?: boolean;
 }
 
 export type MacSpendTab = 'month' | 'week' | 'today';
@@ -49,6 +51,7 @@ export interface MacAppDefaults {
   savedFullWeekCostUSD: number | null;
   savedFullWeekTokens: number | null;
   spendTab?: MacSpendTab | null;
+  showCollapsedPeakCost?: boolean | null;
 }
 
 interface PreferencesFile {
@@ -59,6 +62,7 @@ interface PreferencesFile {
   billingDay: number;
   cnyRate: number;
   collapsedSections?: CollapsibleSectionId[];
+  showCollapsedPeakCost?: boolean;
   overrides?: PreferencesOverrides;
 }
 
@@ -69,6 +73,7 @@ export interface PreferencesPatch {
   billingDay?: number;
   cnyRate?: number;
   collapsedSections?: string[];
+  showCollapsedPeakCost?: boolean;
 }
 
 export interface PreferencesStoreOptions {
@@ -184,6 +189,16 @@ export function parseMacAppDefaultsObject(
     spendTab = rawSpendTab;
   }
 
+  let showCollapsedPeakCost: boolean | null = null;
+  const rawShowCollapsedPeakCost = obj['plugin.showCollapsedPeakCost'];
+  if (typeof rawShowCollapsedPeakCost === 'boolean') {
+    showCollapsedPeakCost = rawShowCollapsedPeakCost;
+  } else if (rawShowCollapsedPeakCost === 1) {
+    showCollapsedPeakCost = true;
+  } else if (rawShowCollapsedPeakCost === 0) {
+    showCollapsedPeakCost = false;
+  }
+
   if (
     billingDay === null &&
     currency === null &&
@@ -191,7 +206,8 @@ export function parseMacAppDefaultsObject(
     cnyRate === null &&
     savedFullWeekCostUSD === null &&
     savedFullWeekTokens === null &&
-    spendTab === null
+    spendTab === null &&
+    showCollapsedPeakCost === null
   ) {
     return null;
   }
@@ -206,6 +222,9 @@ export function parseMacAppDefaultsObject(
   };
   if (spendTab !== null) {
     out.spendTab = spendTab;
+  }
+  if (showCollapsedPeakCost !== null) {
+    out.showCollapsedPeakCost = showCollapsedPeakCost;
   }
   return out;
 }
@@ -345,7 +364,11 @@ function sanitizePreferences(
       ? Math.round(raw.cnyRate * 10000) / 10000
       : DEFAULT_PREFERENCES.cnyRate;
   const collapsedSections = sanitizeCollapsedSections(raw.collapsedSections);
-  return { language, currency, billingDay, cnyRate, collapsedSections };
+  const showCollapsedPeakCost: boolean =
+    typeof raw.showCollapsedPeakCost === 'boolean'
+      ? raw.showCollapsedPeakCost
+      : (DEFAULT_PREFERENCES.showCollapsedPeakCost ?? true);
+  return { language, currency, billingDay, cnyRate, collapsedSections, showCollapsedPeakCost };
 }
 
 function sanitizeOverrides(raw: unknown, fallbackPrefs: Preferences): PreferencesOverrides {
@@ -356,6 +379,7 @@ function sanitizeOverrides(raw: unknown, fallbackPrefs: Preferences): Preference
     if (obj.currency === true) out.currency = true;
     if (obj.billingDay === true) out.billingDay = true;
     if (obj.cnyRate === true) out.cnyRate = true;
+    if (obj.showCollapsedPeakCost === true) out.showCollapsedPeakCost = true;
     return out;
   }
 
@@ -366,6 +390,9 @@ function sanitizeOverrides(raw: unknown, fallbackPrefs: Preferences): Preference
   if (fallbackPrefs.currency !== DEFAULT_PREFERENCES.currency) inferred.currency = true;
   if (fallbackPrefs.billingDay !== DEFAULT_PREFERENCES.billingDay) inferred.billingDay = true;
   if (fallbackPrefs.cnyRate !== DEFAULT_PREFERENCES.cnyRate) inferred.cnyRate = true;
+  if (fallbackPrefs.showCollapsedPeakCost !== DEFAULT_PREFERENCES.showCollapsedPeakCost) {
+    inferred.showCollapsedPeakCost = true;
+  }
   return inferred;
 }
 
@@ -379,6 +406,7 @@ function validatePrefsFile(raw: unknown): PreferencesFile | null {
     billingDay: obj.billingDay as number | undefined,
     cnyRate: obj.cnyRate as number | undefined,
     collapsedSections: obj.collapsedSections,
+    showCollapsedPeakCost: obj.showCollapsedPeakCost as boolean | undefined,
   });
   const overrides = sanitizeOverrides(obj.overrides, sanitized);
   return {
@@ -444,6 +472,9 @@ export class PreferencesStore {
     if (patch.cnyRate !== undefined) {
       nextOverrides.cnyRate = true;
     }
+    if (patch.showCollapsedPeakCost !== undefined) {
+      nextOverrides.showCollapsedPeakCost = true;
+    }
 
     const next = sanitizePreferences({
       language: patch.language ?? current.language,
@@ -451,6 +482,7 @@ export class PreferencesStore {
       billingDay: nextBillingDay,
       cnyRate: patch.cnyRate ?? current.cnyRate,
       collapsedSections: patch.collapsedSections ?? current.collapsedSections,
+      showCollapsedPeakCost: patch.showCollapsedPeakCost ?? current.showCollapsedPeakCost,
     });
 
     this.stored = next;
@@ -496,6 +528,10 @@ export class PreferencesStore {
     const followsMacBillingDay =
       !this.overrides.billingDay && mac !== null && mac.billingDay !== null;
     const billingDay: number = followsMacBillingDay ? (mac.billingDay as number) : base.billingDay;
+    const showCollapsedPeakCost: boolean =
+      mac?.showCollapsedPeakCost !== null && mac?.showCollapsedPeakCost !== undefined
+        ? mac.showCollapsedPeakCost
+        : (base.showCollapsedPeakCost ?? true);
 
     const resolved: Preferences = {
       language,
@@ -503,6 +539,7 @@ export class PreferencesStore {
       billingDay,
       cnyRate,
       collapsedSections: [...(base.collapsedSections ?? [])],
+      showCollapsedPeakCost,
     };
 
     if (mac !== null && mac.billingDay !== null) {

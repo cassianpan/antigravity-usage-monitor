@@ -210,6 +210,10 @@ final class AppPreferences {
         didSet { defaults.set(selectedSpendTab.rawValue, forKey: Keys.spendTab) }
     }
 
+    var showCollapsedPeakCost: Bool {
+        didSet { defaults.set(showCollapsedPeakCost, forKey: Keys.showCollapsedPeakCost) }
+    }
+
     // Cross-window settings tab & Login Item status
     var selectedSettingsTab: SettingsTab = .menuBar
     var launchAtLoginEnabled: Bool = false
@@ -270,6 +274,7 @@ final class AppPreferences {
         static let savedFullWeekCostUSD = "quota.savedFullWeekCostUSD"
         static let savedFullWeekTokens = "quota.savedFullWeekTokens"
         static let spendTab = "panel.spendTab"
+        static let showCollapsedPeakCost = "plugin.showCollapsedPeakCost"
     }
 
     init() {
@@ -296,6 +301,7 @@ final class AppPreferences {
             Keys.savedFullWeekCostUSD: 0.0,
             Keys.savedFullWeekTokens: 0,
             Keys.spendTab: SpendWindowTab.week.rawValue,
+            Keys.showCollapsedPeakCost: true,
         ])
 
         // One-time migration: align default menu bar to 5H-only (matching claude-usage-monitor).
@@ -331,5 +337,6 @@ final class AppPreferences {
         self.savedFullWeekCostUSD = max(0, defaults.double(forKey: Keys.savedFullWeekCostUSD))
         self.savedFullWeekTokens = max(0, defaults.integer(forKey: Keys.savedFullWeekTokens))
         self.selectedSpendTab = SpendWindowTab(rawValue: defaults.string(forKey: Keys.spendTab) ?? "") ?? .week
+        self.showCollapsedPeakCost = defaults.bool(forKey: Keys.showCollapsedPeakCost)
     }
 }

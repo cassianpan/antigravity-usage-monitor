@@ -2,6 +2,8 @@ import type {
   DashboardPayload,
   PeriodKey,
   Preferences,
+  SessionRequestsPayload,
+  TranscriptRecord,
   ViewMode,
 } from '../shared/types.ts';
 import { aggregateUsage } from './aggregator.ts';
@@ -17,9 +19,10 @@ import { resolvePaths, type PathResolverOptions, type ResolvedPaths } from './pa
 import { PreferencesStore, type PreferencesPatch } from './preferences.ts';
 import { QuotaEvaluator } from './quota.ts';
 import { inspectRunningAgents } from './runningAgents.ts';
+import { buildSessionRequestItems } from './sessionDetails.ts';
 import { TranscriptIndex } from './transcript.ts';
 
-export const PLUGIN_VERSION = '0.3.5';
+export const PLUGIN_VERSION = '0.4.0';
 
 function readLegacyCalibrationPriorCostUSD(
   calibrationPath: string | null,
@@ -106,6 +109,25 @@ export class UsageMonitorEngine {
     return this.preferencesStore.update(patch, now);
   }
 
+  private async ensureTelemetryReadersInitialized(): Promise<void> {
+    if (this.telemetryReaderInitialized) return;
+    this.telemetryReaderInitialized = true;
+    const sqliteCtor = await loadNodeSqliteAsync();
+    if (!sqliteCtor) return;
+    const readersByBrainDir = new Map<string, ConversationTelemetryReader | null>();
+    for (const src of this.paths.transcriptSources) {
+      if (src.conversationsDir) {
+        readersByBrainDir.set(
+          src.brainDir,
+          new ConversationTelemetryReader(src.conversationsDir, sqliteCtor),
+        );
+      }
+    }
+    if (readersByBrainDir.size > 0) {
+      this.transcriptIndex.setTelemetryReaders(readersByBrainDir);
+    }
+  }
+
   public async buildPayload(options: BuildDashboardOptions): Promise<DashboardPayload> {
     const now = options.now ?? new Date();
     const prefs = this.preferencesStore.load(now);
@@ -114,24 +136,7 @@ export class UsageMonitorEngine {
       options.viewMode === 'dashboard' ? (macDefaults?.spendTab ?? 'month') : 'today';
     const selectedPeriod: PeriodKey = options.selectedPeriod ?? defaultPeriod;
 
-    if (!this.telemetryReaderInitialized) {
-      this.telemetryReaderInitialized = true;
-      const sqliteCtor = await loadNodeSqliteAsync();
-      if (sqliteCtor) {
-        const readersByBrainDir = new Map<string, ConversationTelemetryReader | null>();
-        for (const src of this.paths.transcriptSources) {
-          if (src.conversationsDir) {
-            readersByBrainDir.set(
-              src.brainDir,
-              new ConversationTelemetryReader(src.conversationsDir, sqliteCtor),
-            );
-          }
-        }
-        if (readersByBrainDir.size > 0) {
-          this.transcriptIndex.setTelemetryReaders(readersByBrainDir);
-        }
-      }
-    }
+    await this.ensureTelemetryReadersInitialized();
 
     const quotaCtx = this.quotaEvaluator.loadAndEvaluate(this.paths.snapshotPath, now);
     const scanResult = this.transcriptIndex.refresh({
@@ -185,6 +190,105 @@ export class UsageMonitorEngine {
       activeSession: agg.activeSession,
       sessions: agg.sessions,
       runningAgents: agentInfo.runningAgents,
+    };
+  }
+
+  public async getSessionRequests(options: {
+    conversationId: string;
+    forceRescan?: boolean;
+    now?: Date;
+  }): Promise<SessionRequestsPayload> {
+    const now = options.now ?? new Date();
+    await this.ensureTelemetryReadersInitialized();
+
+    const quotaCtx = this.quotaEvaluator.loadAndEvaluate(this.paths.snapshotPath, now);
+    const scanResult = this.transcriptIndex.refresh({
+      forceRescan: options.forceRescan,
+      now,
+    });
+    const agentInfo = await inspectRunningAgents({
+      desktopDbCandidates: this.paths.desktopDbCandidates,
+      cliDbPath: this.paths.cliDbPath,
+      now,
+    });
+
+    const rawId = options.conversationId.trim().replace(/^conversation:\/\//i, '');
+    const needle = rawId.toLowerCase();
+
+    const recordsByConv = new Map<string, TranscriptRecord[]>();
+    for (const rec of scanResult.records) {
+      let list = recordsByConv.get(rec.conversationId);
+      if (!list) {
+        list = [];
+        recordsByConv.set(rec.conversationId, list);
+      }
+      list.push(rec);
+    }
+
+    let resolvedId: string | null = null;
+    if (needle) {
+      if (recordsByConv.has(rawId)) {
+        resolvedId = rawId;
+      } else {
+        for (const cid of recordsByConv.keys()) {
+          if (cid.toLowerCase() === needle) {
+            resolvedId = cid;
+            break;
+          }
+        }
+        if (!resolvedId) {
+          const prefixMatches: string[] = [];
+          for (const cid of recordsByConv.keys()) {
+            if (cid.toLowerCase().startsWith(needle)) {
+              prefixMatches.push(cid);
+            }
+          }
+          if (prefixMatches.length === 1) {
+            resolvedId = prefixMatches[0];
+          }
+        }
+      }
+    }
+
+    const resolveTitle = (cid: string): string => {
+      const meta = cid ? agentInfo.conversationsById.get(cid) : undefined;
+      const shortId = cid.slice(0, 8);
+      return (
+        meta?.title ||
+        (quotaCtx.snapshotConversationId === cid && quotaCtx.snapshotConversationTitle
+          ? quotaCtx.snapshotConversationTitle
+          : shortId)
+      );
+    };
+
+    if (!resolvedId) {
+      const shortId = rawId.slice(0, 8);
+      return {
+        schemaVersion: 1,
+        conversationId: rawId,
+        shortId,
+        title: resolveTitle(rawId),
+        totalCount: 0,
+        estimatedCostUSD: 0,
+        compactionCount: 0,
+        peakTurnIndex: null,
+        requests: [],
+      };
+    }
+
+    const convRecords = recordsByConv.get(resolvedId) ?? [];
+    const details = buildSessionRequestItems(convRecords);
+
+    return {
+      schemaVersion: 1,
+      conversationId: resolvedId,
+      shortId: resolvedId.slice(0, 8),
+      title: resolveTitle(resolvedId),
+      totalCount: details.items.length,
+      estimatedCostUSD: details.totalCostUSD,
+      compactionCount: details.compactionCount,
+      peakTurnIndex: details.peakTurnIndex,
+      requests: details.items,
     };
   }
 }
@@ -305,4 +409,32 @@ export function formatQuotaText(payload: DashboardPayload): string {
   }
 
   return lines.join('\n');
+}
+
+export function formatSessionRequestsText(
+  payload: SessionRequestsPayload,
+  preferences: Preferences,
+): string {
+  const zh = preferences.language === 'zh';
+  const cost = formatMoney(payload.estimatedCostUSD, preferences.currency, preferences.cnyRate);
+  if (payload.totalCount === 0) {
+    return zh
+      ? `未找到会话「${payload.title || payload.conversationId}」的单次请求记录。`
+      : `No per-turn request records found for session "${payload.title || payload.conversationId}".`;
+  }
+  const peakPart =
+    payload.peakTurnIndex !== null
+      ? zh
+        ? `，最贵单次 #${payload.peakTurnIndex}`
+        : `, peak turn #${payload.peakTurnIndex}`
+      : '';
+  const compactPart =
+    payload.compactionCount > 0
+      ? zh
+        ? `，已压缩 ${payload.compactionCount} 次`
+        : `, compacted ${payload.compactionCount}x`
+      : '';
+  return zh
+    ? `会话「${payload.title}」(${payload.shortId})：共 ${payload.totalCount} 次请求，估算费用 ${cost}${peakPart}${compactPart}。`
+    : `Session "${payload.title}" (${payload.shortId}): ${payload.totalCount} requests, est. cost ${cost}${peakPart}${compactPart}.`;
 }

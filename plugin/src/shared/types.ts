@@ -31,6 +31,7 @@ export interface Preferences {
   collapsedSections?: CollapsibleSectionId[];
   billingDaySource?: BillingDaySource;
   macAppBillingDay?: number;
+  showCollapsedPeakCost?: boolean;
 }
 
 export interface QuotaBucketItem {
@@ -138,6 +139,75 @@ export interface SessionOutputSpeed {
   exactSampleCount: number;
 }
 
+export interface SessionContextSummary {
+  /** Latest turn total occupied tokens: cacheRead + uncachedInput + output. */
+  currentTokens: number;
+  /** Context window denominator in tokens (default 1_000_000, model-aware & auto-scaled if exceeded). */
+  contextWindowTokens: number;
+  /** Peak prompt context (uncachedInput + cacheRead) across chronological turns in this session. */
+  peakContextTokens: number;
+  /** Latest turn breakdown for the single segmented context bar. */
+  latestCacheReadTokens: number;
+  latestUncachedInputTokens: number;
+  latestThinkingTokens: number;
+  latestReplyTokens: number;
+  /** Detected context compaction events count. */
+  compactionCount: number;
+}
+
+export interface SessionPeakRequestSummary {
+  /** 1-based chronological turn index within the session. */
+  turnIndex: number;
+  timestampMs: number;
+  model: string;
+  displayModel: string;
+  estimatedCostUSD: number;
+  uncachedInputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  thinkingTokens?: number;
+  /** Peak request cost / session total cost (0..1). */
+  shareOfSessionCost: number;
+}
+
+export interface SessionRequestItem {
+  /** 1-based chronological turn index within the session. */
+  turnIndex: number;
+  timestampMs: number;
+  model: string;
+  displayModel: string;
+  uncachedInputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  thinkingTokens?: number;
+  replyTokens: number;
+  /** Prompt context length for this turn: uncachedInputTokens + cacheReadTokens. */
+  contextTokens: number;
+  /** cacheReadTokens / (uncachedInputTokens + cacheReadTokens), or 0. */
+  cacheHitRate: number;
+  estimatedCostUSD: number;
+  cacheSavingsUSD: number;
+  isUnpriced: boolean;
+  ttftMs?: number;
+  streamingMs?: number;
+  tokensPerSec?: number;
+  isPeakCost: boolean;
+  compactionFromTokens?: number;
+  compactionToTokens?: number;
+}
+
+export interface SessionRequestsPayload {
+  schemaVersion: 1;
+  conversationId: string;
+  shortId: string;
+  title: string;
+  totalCount: number;
+  estimatedCostUSD: number;
+  compactionCount: number;
+  peakTurnIndex: number | null;
+  requests: SessionRequestItem[];
+}
+
 export interface SessionUsageItem {
   conversationId: string;
   shortId: string;
@@ -162,6 +232,8 @@ export interface SessionUsageItem {
   isRunning: boolean;
   subagentCount: number;
   outputSpeed?: SessionOutputSpeed | null;
+  contextSummary?: SessionContextSummary;
+  peakRequest?: SessionPeakRequestSummary;
 }
 
 export interface RunningAgentsPayload {

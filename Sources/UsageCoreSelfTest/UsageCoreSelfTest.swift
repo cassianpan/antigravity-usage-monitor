@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 import SQLite3
 import UsageCore
 
@@ -1235,6 +1236,205 @@ struct UsageCoreSelfTest {
             try deadCfg.write(to: boundTarget.appendingPathComponent("mcp_config.json"), atomically: true, encoding: .utf8)
             let brokenStatus = instBoundV2.status()
             check(brokenStatus.configuredNodePath == "/nonexistent/old/node" && brokenStatus.configuredNodeBroken, "status() must flag deleted absolute Node path as broken")
+        }
+
+        runner.runCase("S7b: AntigravityPluginInstaller.reloadPluginViaCLI state guards, recovery, and PosixSpawn subprocess limits") {
+            let fakeAgy = URL(fileURLWithPath: "/opt/homebrew/bin/agy")
+            let installDir = URL(fileURLWithPath: "/tmp/.gemini/config/plugins/antigravity-usage-monitor", isDirectory: true)
+            let installer = AntigravityPluginInstaller(installDirectory: installDir, bundledSourceDirectory: nil)
+
+            // 1. Existing enabled plugin -> list, disable, sleep, enable -> .reloaded
+            let trace1 = OSAllocatedUnfairLock(initialState: [String]())
+            let res1 = installer.reloadPluginViaCLI(
+                wasInstalled: true,
+                pauseSeconds: 0.5,
+                agyLocator: { fakeAgy },
+                cliRunner: { _, args, _ in
+                    trace1.withLock { $0.append(args.joined(separator: " ")) }
+                    if args == ["plugin", "list", "--json"] {
+                        return AntigravityCLICommandOutput(
+                            exitCode: 0,
+                            stdout: Data("[{\"name\":\"antigravity-usage-monitor\",\"enabled\":true}]".utf8)
+                        )
+                    }
+                    return AntigravityCLICommandOutput(exitCode: 0)
+                },
+                sleepOperation: { sec in
+                    trace1.withLock { $0.append("sleep:\(sec)") }
+                }
+            )
+            check(res1 == .reloaded, "Update of enabled plugin must return .reloaded")
+            let steps1 = trace1.withLock { $0 }
+            check(
+                steps1 == [
+                    "plugin list --json",
+                    "plugin disable antigravity-usage-monitor",
+                    "sleep:0.5",
+                    "plugin enable antigravity-usage-monitor",
+                ],
+                "Reload sequence mismatch: \(steps1)"
+            )
+
+            // 2. Explicitly disabled plugin stays disabled on update
+            let traceDisabled = OSAllocatedUnfairLock(initialState: [String]())
+            let resDisabled = installer.reloadPluginViaCLI(
+                wasInstalled: true,
+                pauseSeconds: 0.5,
+                agyLocator: { fakeAgy },
+                cliRunner: { _, args, _ in
+                    traceDisabled.withLock { $0.append(args.joined(separator: " ")) }
+                    return AntigravityCLICommandOutput(
+                        exitCode: 0,
+                        stdout: Data("[{\"name\":\"antigravity-usage-monitor\",\"enabled\":false}]".utf8)
+                    )
+                },
+                sleepOperation: { _ in traceDisabled.withLock { $0.append("sleep") } }
+            )
+            check(resDisabled == .skippedDisabled, "Disabled plugin must return .skippedDisabled")
+            check(traceDisabled.withLock { $0 } == ["plugin list --json"], "Disabled plugin must never invoke disable/enable")
+
+            // 3. Unknown list state (timeout / bad JSON / missing entry) preserves original state without toggling
+            let traceUnknown = OSAllocatedUnfairLock(initialState: [String]())
+            let resUnknown = installer.reloadPluginViaCLI(
+                wasInstalled: true,
+                pauseSeconds: 0,
+                agyLocator: { fakeAgy },
+                cliRunner: { _, args, _ in
+                    traceUnknown.withLock { $0.append(args.joined(separator: " ")) }
+                    return AntigravityCLICommandOutput(exitCode: 0, stdout: Data("{invalid".utf8))
+                },
+                sleepOperation: { _ in }
+            )
+            if case .failed = resUnknown {
+                check(true, "Unknown plugin state returned .failed")
+            } else {
+                check(false, "Unknown plugin state must return .failed, got \(resUnknown)")
+            }
+            check(traceUnknown.withLock { $0 } == ["plugin list --json"], "Unknown list state must not toggle plugin")
+
+            // 4. Fresh install calls enable directly -> .enabled
+            let traceFresh = OSAllocatedUnfairLock(initialState: [String]())
+            let resFresh = installer.reloadPluginViaCLI(
+                wasInstalled: false,
+                pauseSeconds: 0.5,
+                agyLocator: { fakeAgy },
+                cliRunner: { _, args, _ in
+                    traceFresh.withLock { $0.append(args.joined(separator: " ")) }
+                    return AntigravityCLICommandOutput(exitCode: 0)
+                },
+                sleepOperation: { _ in traceFresh.withLock { $0.append("sleep") } }
+            )
+            check(resFresh == .enabled, "Fresh install must return .enabled")
+            check(
+                traceFresh.withLock { $0 } == ["plugin enable antigravity-usage-monitor"],
+                "Fresh install must call enable directly"
+            )
+
+            // 5. Missing agy binary degrades gracefully to .cliUnavailable
+            let resMissing = installer.reloadPluginViaCLI(
+                wasInstalled: true,
+                agyLocator: { nil },
+                cliRunner: { _, _, _ in AntigravityCLICommandOutput(exitCode: 0) },
+                sleepOperation: { _ in }
+            )
+            check(resMissing == .cliUnavailable, "Missing agy binary must return .cliUnavailable")
+
+            // 6. Disable failure must NOT claim .reloaded (safety enable runs and returns .failed)
+            let resDisableFail = installer.reloadPluginViaCLI(
+                wasInstalled: true,
+                pauseSeconds: 0,
+                agyLocator: { fakeAgy },
+                cliRunner: { _, args, _ in
+                    if args == ["plugin", "list", "--json"] {
+                        return AntigravityCLICommandOutput(
+                            exitCode: 0,
+                            stdout: Data("[{\"name\":\"antigravity-usage-monitor\",\"enabled\":true}]".utf8)
+                        )
+                    }
+                    if args == ["plugin", "disable", "antigravity-usage-monitor"] {
+                        return AntigravityCLICommandOutput(exitCode: 1, stderr: "busy")
+                    }
+                    return AntigravityCLICommandOutput(exitCode: 0)
+                },
+                sleepOperation: { _ in }
+            )
+            check(resDisableFail == .failed("disable failed: busy"), "Failed disable must return .failed, got \(resDisableFail)")
+
+            // 7. Disable succeeds, first enable fails, bounded retry succeeds -> .reloaded
+            let enableAttempts = OSAllocatedUnfairLock(initialState: 0)
+            let resRetryOK = installer.reloadPluginViaCLI(
+                wasInstalled: true,
+                pauseSeconds: 0,
+                agyLocator: { fakeAgy },
+                cliRunner: { _, args, _ in
+                    if args == ["plugin", "list", "--json"] {
+                        return AntigravityCLICommandOutput(
+                            exitCode: 0,
+                            stdout: Data("[{\"name\":\"antigravity-usage-monitor\",\"enabled\":true}]".utf8)
+                        )
+                    }
+                    if args == ["plugin", "enable", "antigravity-usage-monitor"] {
+                        let n = enableAttempts.withLock { count -> Int in
+                            count += 1
+                            return count
+                        }
+                        return n == 1
+                            ? AntigravityCLICommandOutput(exitCode: 1, stderr: "transient")
+                            : AntigravityCLICommandOutput(exitCode: 0)
+                    }
+                    return AntigravityCLICommandOutput(exitCode: 0)
+                },
+                sleepOperation: { _ in }
+            )
+            check(resRetryOK == .reloaded && enableAttempts.withLock { $0 } == 2, "Bounded retry after disable must recover to .reloaded")
+
+            // 8. Disable succeeds, both enable attempts fail -> .disabledPendingReenable
+            let resStranded = installer.reloadPluginViaCLI(
+                wasInstalled: true,
+                pauseSeconds: 0,
+                agyLocator: { fakeAgy },
+                cliRunner: { _, args, _ in
+                    if args == ["plugin", "list", "--json"] {
+                        return AntigravityCLICommandOutput(
+                            exitCode: 0,
+                            stdout: Data("[{\"name\":\"antigravity-usage-monitor\",\"enabled\":true}]".utf8)
+                        )
+                    }
+                    if args == ["plugin", "enable", "antigravity-usage-monitor"] {
+                        return AntigravityCLICommandOutput(exitCode: 1, stderr: "enable denied")
+                    }
+                    return AntigravityCLICommandOutput(exitCode: 0)
+                },
+                sleepOperation: { _ in }
+            )
+            check(resStranded == .disabledPendingReenable("enable denied"), "Failed enable after disable must return .disabledPendingReenable")
+
+            // 9. Real subprocess tests for runCLICommand: large dual-pipe output, SIGTERM-ignoring timeout, and descendant holding pipe
+            let dualOut = AntigravityPluginInstaller.runCLICommand(
+                executablePath: "/bin/sh",
+                arguments: ["-c", "python3 -c 'import sys; sys.stdout.write(\"A\"*150000); sys.stdout.flush(); sys.stderr.write(\"B\"*150000); sys.stderr.flush()'"],
+                timeoutSeconds: 5.0
+            )
+            check(dualOut.exitCode == 0 && dualOut.stdout.count == 150_000 && dualOut.stderr.utf8.count == 150_000, "runCLICommand must drain >128KB dual pipes without deadlock")
+
+            let termStart = DispatchTime.now().uptimeNanoseconds
+            let termOut = AntigravityPluginInstaller.runCLICommand(
+                executablePath: "/bin/sh",
+                arguments: ["-c", "trap '' TERM; sleep 20"],
+                timeoutSeconds: 0.4
+            )
+            let termElapsedMs = (DispatchTime.now().uptimeNanoseconds - termStart) / 1_000_000
+            check(termOut.exitCode == -1 && termElapsedMs < 2500, "runCLICommand must SIGKILL SIGTERM-ignoring child promptly (elapsed=\(termElapsedMs)ms)")
+
+            let descStart = DispatchTime.now().uptimeNanoseconds
+            let descOut = AntigravityPluginInstaller.runCLICommand(
+                executablePath: "/bin/sh",
+                arguments: ["-c", "(sleep 2) & echo ok"],
+                timeoutSeconds: 4.0
+            )
+            let descElapsedMs = (DispatchTime.now().uptimeNanoseconds - descStart) / 1_000_000
+            let descStdout = String(data: descOut.stdout, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            check(descOut.exitCode == 0 && descStdout == "ok" && descElapsedMs < 1200, "runCLICommand must not block on descendant holding pipes (elapsed=\(descElapsedMs)ms, out=\(descStdout))")
         }
 
         // MARK: - ConversationTelemetry T1 Tests (Synthetic Fixtures Only)

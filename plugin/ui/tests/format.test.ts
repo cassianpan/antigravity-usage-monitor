@@ -19,6 +19,7 @@ import {
   safeRate,
 } from '../src/format';
 import {
+  computeSessionRequestsCacheKey,
   computeSparklinePoints,
   computeSpeedDotPoints,
   createInitialUIState,
@@ -26,6 +27,8 @@ import {
   findUniqueSessionByIdNeedle,
   formatDotSampleCaption,
   formatSparkSampleCaption,
+  getVisibleAuxRequests,
+  getVisibleWideRequests,
   orderedSessions,
   renderDashboard,
   renderErrorState,
@@ -36,7 +39,14 @@ import {
   resolveHoverTip,
   sortSessions,
 } from '../src/render';
-import type { DashboardPayload, PeriodSummaryPayload } from '../src/types';
+import type {
+  DashboardPayload,
+  PeriodSummaryPayload,
+  SessionContextSummaryPayload,
+  SessionPeakRequestSummaryPayload,
+  SessionRequestItemPayload,
+  SessionRequestsPayload,
+} from '../src/types';
 
 function makePeriod(
   key: PeriodSummaryPayload['key'],
@@ -68,7 +78,7 @@ function makePeriod(
 function makePayload(overrides: Partial<DashboardPayload> = {}): DashboardPayload {
   const base: DashboardPayload = {
     schemaVersion: 1,
-    pluginVersion: '0.3.5',
+    pluginVersion: '0.4.0',
     platform: 'darwin',
     generatedAt: '2026-12-01T10:00:00.000Z',
     viewMode: 'dashboard',
@@ -480,7 +490,7 @@ test('renders all three responsive states cleanly (inline, narrow side pane, wid
   // Footer drops "纯本地只读" and shows version
   assert.doesNotMatch(narrowHtml, /纯本地只读/);
   assert.doesNotMatch(narrowHtml, /Local read-only/i);
-  assert.match(narrowHtml, /v0\.3\.5/);
+  assert.match(narrowHtml, /v0\.4\.0/);
   assert.doesNotMatch(narrowHtml, /Fix SQLite read-only path/);
 
   // Opening narrow inline session switcher reveals picker search & second session
@@ -1441,4 +1451,635 @@ test('renders projection copy, prefers projectedRemainingCostUSD, and keeps tool
     weekRunRateTipEn.note,
     'Not enough weekly quota samples yet; extrapolated from current daily pace.',
   );
+});
+
+function makeContextFixture(
+  overrides: Partial<SessionContextSummaryPayload> = {},
+): SessionContextSummaryPayload {
+  return {
+    currentTokens: 274_150,
+    contextWindowTokens: 1_000_000,
+    peakContextTokens: 518_000,
+    latestCacheReadTokens: 248_400,
+    latestUncachedInputTokens: 19_600,
+    latestThinkingTokens: 4_320,
+    latestReplyTokens: 1_830,
+    compactionCount: 2,
+    ...overrides,
+  };
+}
+
+function makePeakRequestFixture(
+  overrides: Partial<SessionPeakRequestSummaryPayload> = {},
+): SessionPeakRequestSummaryPayload {
+  return {
+    turnIndex: 4,
+    timestampMs: Date.parse('2026-12-01T09:26:52.000Z'),
+    model: 'gemini-4-neon-xhigh',
+    displayModel: 'Gemini 4 Neon XHigh',
+    estimatedCostUSD: 3.14,
+    uncachedInputTokens: 44_600,
+    cacheReadTokens: 473_400,
+    outputTokens: 18_940,
+    thinkingTokens: 14_620,
+    shareOfSessionCost: 0.452,
+    ...overrides,
+  };
+}
+
+function makeSessionRequestsFixture(conversationId: string): SessionRequestsPayload {
+  const requests: SessionRequestItemPayload[] = [
+    {
+      turnIndex: 1,
+      timestampMs: Date.parse('2026-12-01T09:02:11.000Z'),
+      model: 'gemini-4-neon-high',
+      displayModel: 'Gemini 4 Neon High',
+      uncachedInputTokens: 42_800,
+      cacheReadTokens: 0,
+      outputTokens: 3_820,
+      replyTokens: 3_820,
+      contextTokens: 42_800,
+      cacheHitRate: 0,
+      estimatedCostUSD: 0.41,
+      cacheSavingsUSD: 0,
+      isUnpriced: false,
+      isPeakCost: false,
+    },
+    {
+      turnIndex: 2,
+      timestampMs: Date.parse('2026-12-01T09:08:03.000Z'),
+      model: 'gemini-4-neon-high',
+      displayModel: 'Gemini 4 Neon High',
+      uncachedInputTokens: 24_600,
+      cacheReadTokens: 152_100,
+      outputTokens: 4_650,
+      thinkingTokens: 3_120,
+      replyTokens: 1_530,
+      contextTokens: 176_700,
+      cacheHitRate: 0.861,
+      estimatedCostUSD: 0.62,
+      cacheSavingsUSD: 0.27,
+      isUnpriced: false,
+      ttftMs: 4_900,
+      streamingMs: 16_200,
+      tokensPerSec: 287.0,
+      isPeakCost: false,
+    },
+    {
+      turnIndex: 3,
+      timestampMs: Date.parse('2026-12-01T09:17:19.000Z'),
+      model: 'gemini-4-neon-xhigh',
+      displayModel: 'Gemini 4 Neon XHigh',
+      uncachedInputTokens: 31_400,
+      cacheReadTokens: 329_000,
+      outputTokens: 8_420,
+      thinkingTokens: 6_180,
+      replyTokens: 2_240,
+      contextTokens: 360_400,
+      cacheHitRate: 0.913,
+      estimatedCostUSD: 1.42,
+      cacheSavingsUSD: 0.59,
+      isUnpriced: false,
+      ttftMs: 7_100,
+      streamingMs: 26_100,
+      tokensPerSec: 322.6,
+      isPeakCost: false,
+    },
+    {
+      turnIndex: 4,
+      timestampMs: Date.parse('2026-12-01T09:26:52.000Z'),
+      model: 'gemini-4-neon-xhigh',
+      displayModel: 'Gemini 4 Neon XHigh',
+      uncachedInputTokens: 44_600,
+      cacheReadTokens: 473_400,
+      outputTokens: 18_940,
+      thinkingTokens: 14_620,
+      replyTokens: 4_320,
+      contextTokens: 518_000,
+      cacheHitRate: 0.914,
+      estimatedCostUSD: 3.14,
+      cacheSavingsUSD: 0.85,
+      isUnpriced: false,
+      ttftMs: 11_400,
+      streamingMs: 54_200,
+      tokensPerSec: 349.4,
+      isPeakCost: true,
+    },
+    {
+      turnIndex: 5,
+      timestampMs: Date.parse('2026-12-01T09:29:15.000Z'),
+      model: 'gemini-4-neon-xhigh',
+      displayModel: 'Gemini 4 Neon XHigh',
+      uncachedInputTokens: 16_200,
+      cacheReadTokens: 28_400,
+      outputTokens: 4_120,
+      thinkingTokens: 2_840,
+      replyTokens: 1_280,
+      contextTokens: 44_600,
+      cacheHitRate: 0.637,
+      estimatedCostUSD: 0.35,
+      cacheSavingsUSD: 0.05,
+      isUnpriced: false,
+      ttftMs: 4_100,
+      streamingMs: 13_200,
+      tokensPerSec: 312.1,
+      isPeakCost: false,
+      compactionFromTokens: 518_000,
+      compactionToTokens: 44_600,
+    },
+    {
+      turnIndex: 6,
+      timestampMs: Date.parse('2026-12-01T09:42:10.000Z'),
+      model: 'gemini-4-neon-high',
+      displayModel: 'Gemini 4 Neon High',
+      uncachedInputTokens: 19_600,
+      cacheReadTokens: 248_400,
+      outputTokens: 6_150,
+      thinkingTokens: 4_320,
+      replyTokens: 1_830,
+      contextTokens: 268_000,
+      cacheHitRate: 0.927,
+      estimatedCostUSD: 1.01,
+      cacheSavingsUSD: 0.45,
+      isUnpriced: false,
+      ttftMs: 6_500,
+      streamingMs: 18_900,
+      tokensPerSec: 325.4,
+      isPeakCost: false,
+      compactionFromTokens: 410_000,
+      compactionToTokens: 268_000,
+    },
+  ];
+  return {
+    schemaVersion: 1,
+    conversationId,
+    shortId: conversationId.slice(0, 8),
+    title: 'Refactor MCP App UI',
+    totalCount: requests.length,
+    estimatedCostUSD: 6.95,
+    compactionCount: 2,
+    peakTurnIndex: 4,
+    requests,
+  };
+}
+
+test('single-bar session context summary renders 4-segment bar, peak tick, compaction copy, and avoids single-char abbreviations in zh and en', () => {
+  const base = makePayload();
+  const baseSession = base.sessions[0]!;
+  const sessionWithCtx = {
+    ...baseSession,
+    turnCount: 6,
+    contextSummary: makeContextFixture(),
+    peakRequest: makePeakRequestFixture(),
+  };
+  const uncompactedSession = {
+    ...base.sessions[1]!,
+    turnCount: 3,
+    contextSummary: makeContextFixture({
+      currentTokens: 110_000,
+      contextWindowTokens: 400_000,
+      peakContextTokens: 110_000,
+      latestCacheReadTokens: 80_000,
+      latestUncachedInputTokens: 20_000,
+      latestThinkingTokens: 6_000,
+      latestReplyTokens: 4_000,
+      compactionCount: 0,
+    }),
+    peakRequest: null,
+  };
+
+  const payloadZh = makePayload({
+    activeSession: sessionWithCtx,
+    sessions: [sessionWithCtx, uncompactedSession],
+  });
+
+  // 1. Wide Chinese: full labels, single segmented bar, peak tick, clickable "已压缩 2 次", remaining free tokens
+  const wideZh = renderDashboard(payloadZh, {
+    ...createInitialUIState(1080),
+    isLoading: false,
+  });
+  assert.match(wideZh, /data-context-summary="wide"/);
+  assert.match(wideZh, /当前上下文/);
+  assert.match(wideZh, /data-action="wide-open-compactions">已压缩 2 次<\/button>/);
+  assert.match(wideZh, />274K<\/strong><span> \/ 1M \(27\.4%\) · 峰值 518K<\/span>/);
+  assert.match(wideZh, /class="ctx-seg-cache"/);
+  assert.match(wideZh, /class="ctx-seg-input"/);
+  assert.match(wideZh, /class="ctx-seg-thinking"/);
+  assert.match(wideZh, /class="ctx-seg-reply"/);
+  assert.match(wideZh, /class="ctx-peak-marker" style="left:51\.8%"/);
+  assert.match(wideZh, />历史缓存<\/span>/);
+  assert.match(wideZh, />新增输入<\/span>/);
+  assert.match(wideZh, />思考过程<\/span>/);
+  assert.match(wideZh, />模型回复<\/span>/);
+  assert.match(wideZh, /剩余 726K/);
+  assert.doesNotMatch(wideZh, />[缓入思回峰]</);
+
+  // 2. Narrow Chinese: "上下文", clickable "已压缩 2 次" (NOT "压缩 2 次"), 2x2 grid with full labels
+  const narrowZh = renderDashboard(payloadZh, {
+    ...createInitialUIState(400),
+    isLoading: false,
+  });
+  assert.match(narrowZh, /data-context-summary="narrow"/);
+  assert.match(narrowZh, /<span class="ctx-label">上下文<\/span>/);
+  assert.match(narrowZh, /data-action="aux-open-compactions">已压缩 2 次<\/button>/);
+  assert.doesNotMatch(narrowZh, />压缩 2 次<\/button>/);
+  assert.match(narrowZh, />274K<\/strong><span> \/ 1M · 峰值 518K<\/span>/);
+  assert.match(narrowZh, /class="ctx-legend-narrow"/);
+  assert.match(narrowZh, />历史缓存<\/span>/);
+  assert.match(narrowZh, />新增输入<\/span>/);
+  assert.match(narrowZh, />思考过程<\/span>/);
+  assert.match(narrowZh, />模型回复<\/span>/);
+  assert.doesNotMatch(narrowZh, />[缓入思回峰]</);
+
+  // 3. Zero compactions renders muted "未压缩" / "No compactions" and respects 400K window
+  const wideUncompactedZh = renderDashboard(payloadZh, {
+    ...createInitialUIState(1080),
+    isLoading: false,
+    selectedSessionId: uncompactedSession.conversationId,
+  });
+  assert.match(wideUncompactedZh, /class="ctx-uncompacted">未压缩<\/span>/);
+  assert.doesNotMatch(wideUncompactedZh, /data-action="wide-open-compactions"/);
+  assert.match(wideUncompactedZh, / \/ 400K \(27\.5%\) · 峰值 110K/);
+  assert.match(wideUncompactedZh, /剩余 290K/);
+
+  // 4. English copy for both wide & narrow (compacted & uncompacted)
+  const payloadEn: DashboardPayload = {
+    ...payloadZh,
+    preferences: { ...payloadZh.preferences, language: 'en' },
+  };
+  const wideEn = renderDashboard(payloadEn, {
+    ...createInitialUIState(1080),
+    isLoading: false,
+  });
+  assert.match(wideEn, /Current context/);
+  assert.match(wideEn, /Compacted 2×/);
+  assert.match(wideEn, /Peak 518K/);
+  assert.match(wideEn, />Cache<\/span>/);
+  assert.match(wideEn, />New input<\/span>/);
+  assert.match(wideEn, />Thinking<\/span>/);
+  assert.match(wideEn, />Reply<\/span>/);
+  assert.match(wideEn, /Free 726K/);
+
+  const narrowEn = renderDashboard(payloadEn, {
+    ...createInitialUIState(400),
+    isLoading: false,
+    selectedSessionId: uncompactedSession.conversationId,
+  });
+  assert.match(narrowEn, /<span class="ctx-label">Context<\/span>/);
+  assert.match(narrowEn, /No compactions/);
+
+  // 5. Omitted cleanly when contextSummary is missing or currentTokens === 0
+  const noCtxPayload = makePayload({
+    activeSession: { ...baseSession, contextSummary: null },
+    sessions: [{ ...baseSession, contextSummary: null }],
+  });
+  const noCtxHtml = renderDashboard(noCtxPayload, {
+    ...createInitialUIState(1080),
+    isLoading: false,
+  });
+  assert.doesNotMatch(noCtxHtml, /data-context-summary/);
+});
+
+test('request details panel defaults to collapsed and honors showCollapsedPeakCost preference', () => {
+  const initState = createInitialUIState(1080);
+  assert.equal(initState.wideRequestsExpanded, false);
+  assert.equal(initState.auxRequestsExpanded, false);
+  assert.equal(initState.requestFilterMode, 'all');
+  assert.equal(initState.auxRequestListMode, 'top5');
+  assert.equal(initState.requestSortBy, 'turn');
+  assert.equal(initState.requestSortDir, 'desc');
+  assert.equal(initState.selectedRequestTurn, null);
+  assert.deepEqual(initState.requestsByConversationId, {});
+
+  const base = makePayload();
+  const sess = {
+    ...base.sessions[0]!,
+    turnCount: 6,
+    contextSummary: makeContextFixture(),
+    peakRequest: makePeakRequestFixture(),
+  };
+
+  // Default (showCollapsedPeakCost omitted -> true) shows amber peak summary on collapsed bar
+  const payloadDefault = makePayload({
+    activeSession: sess,
+    sessions: [sess],
+  });
+  const wideCollapsedShow = renderDashboard(payloadDefault, {
+    ...createInitialUIState(1080),
+    isLoading: false,
+  });
+  assert.match(wideCollapsedShow, /单次请求明细/);
+  assert.match(wideCollapsedShow, /<span class="table-count mono">6<\/span>/);
+  assert.match(wideCollapsedShow, /data-action="wide-open-peak" data-turn="4">最贵 \$3\.14 \(#4\)<\/button>/);
+  assert.match(wideCollapsedShow, /data-action="toggle-wide-requests"[^>]*aria-expanded="false">[\s\S]*class="chevron is-collapsed"/);
+  assert.doesNotMatch(wideCollapsedShow, /req-arrow|>展开查看<\/button>/);
+  assert.doesNotMatch(wideCollapsedShow, /data-wide-requests-body/);
+  assert.doesNotMatch(wideCollapsedShow, /class="req-table"/);
+
+  const narrowCollapsedShow = renderDashboard(payloadDefault, {
+    ...createInitialUIState(400),
+    isLoading: false,
+  });
+  assert.match(narrowCollapsedShow, /单次请求明细/);
+  assert.match(narrowCollapsedShow, /最贵 \$3\.14/);
+  assert.doesNotMatch(narrowCollapsedShow, /data-aux-requests-body/);
+
+  // Explicitly showCollapsedPeakCost: false hides peak cost hint in both wide & narrow collapsed bars
+  const payloadHidePeak = makePayload({
+    preferences: { ...base.preferences, showCollapsedPeakCost: false },
+    activeSession: sess,
+    sessions: [sess],
+  });
+  const wideCollapsedHide = renderDashboard(payloadHidePeak, {
+    ...createInitialUIState(1080),
+    isLoading: false,
+  });
+  assert.match(wideCollapsedHide, /单次请求明细/);
+  assert.doesNotMatch(wideCollapsedHide, /data-action="wide-open-peak"/);
+  assert.doesNotMatch(wideCollapsedHide, /最贵 \$3\.14/);
+
+  const narrowCollapsedHide = renderDashboard(payloadHidePeak, {
+    ...createInitialUIState(400),
+    isLoading: false,
+  });
+  assert.match(narrowCollapsedHide, /单次请求明细/);
+  assert.doesNotMatch(narrowCollapsedHide, /最贵 \$3\.14/);
+  assert.match(narrowCollapsedHide, /data-action="toggle-aux-requests"[^>]*aria-expanded="false">[\s\S]*class="chevron is-collapsed"/);
+  assert.match(narrowCollapsedHide, /<span class="section-meta mono">6<\/span>/);
+  assert.doesNotMatch(narrowCollapsedHide, /req-arrow|>展开<\/span>/);
+});
+
+test('wide expanded 6-column request table supports sorting, filtering, 1-line detail footer, async states, and XSS escaping', () => {
+  const base = makePayload();
+  const sess = {
+    ...base.sessions[0]!,
+    turnCount: 6,
+    contextSummary: makeContextFixture(),
+    peakRequest: makePeakRequestFixture(),
+  };
+  const payload = makePayload({
+    activeSession: sess,
+    sessions: [sess],
+  });
+  const reqData = makeSessionRequestsFixture(sess.conversationId);
+  const cacheKey = computeSessionRequestsCacheKey(sess);
+  assert.ok(cacheKey.startsWith(`${sess.conversationId}:6:${sess.lastUpdatedAt}:`));
+
+  // 1. Loading, error, empty states
+  const loadingHtml = renderDashboard(payload, {
+    ...createInitialUIState(1080),
+    isLoading: false,
+    wideRequestsExpanded: true,
+    requestsByConversationId: {
+      [sess.conversationId]: { cacheKey, loading: true, error: null, data: null },
+    },
+  });
+  assert.match(loadingHtml, /正在加载单次请求明细/);
+
+  const errorHtml = renderDashboard(payload, {
+    ...createInitialUIState(1080),
+    isLoading: false,
+    wideRequestsExpanded: true,
+    requestsByConversationId: {
+      [sess.conversationId]: {
+        cacheKey,
+        loading: false,
+        error: '<script>errXss()</script>',
+        data: null,
+      },
+    },
+  });
+  assert.match(errorHtml, /data-action="retry-session-requests"/);
+  assert.match(errorHtml, /&lt;script&gt;errXss\(\)&lt;\/script&gt;/);
+  assert.doesNotMatch(errorHtml, /<script>/i);
+
+  const emptyHtml = renderDashboard(payload, {
+    ...createInitialUIState(1080),
+    isLoading: false,
+    wideRequestsExpanded: true,
+    requestsByConversationId: {
+      [sess.conversationId]: {
+        cacheKey,
+        loading: false,
+        error: null,
+        data: { ...reqData, totalCount: 0, compactionCount: 0, peakTurnIndex: null, requests: [] },
+      },
+    },
+  });
+  assert.match(emptyHtml, /该会话暂无单次请求记录/);
+
+  // 2. Loaded wide table: 6 columns, peak jump button, 3 filter pills, default selected peak footer
+  const loadedWideHtml = renderDashboard(payload, {
+    ...createInitialUIState(1080),
+    isLoading: false,
+    wideRequestsExpanded: true,
+    requestsByConversationId: {
+      [sess.conversationId]: { cacheKey, loading: false, error: null, data: reqData },
+    },
+  });
+  assert.match(loadedWideHtml, /data-action="wide-jump-peak" data-turn="4"/);
+  assert.match(loadedWideHtml, /最贵单次/);
+  assert.match(loadedWideHtml, /占 45\.2%/);
+  assert.match(loadedWideHtml, /data-filter="all"[^>]*>全部 \(6\)<\/button>/);
+  assert.match(loadedWideHtml, /data-filter="top5"[^>]*>最贵 Top 5<\/button>/);
+  assert.match(loadedWideHtml, /data-filter="compactions"[^>]*>压缩 \(2\)<\/button>/);
+  assert.match(loadedWideHtml, /class="req-table-scroll scroll-y"/);
+  assert.match(loadedWideHtml, /data-sort-by="turn"/);
+  assert.match(loadedWideHtml, /data-sort-by="input"/);
+  assert.match(loadedWideHtml, /data-sort-by="cache"/);
+  assert.match(loadedWideHtml, /data-sort-by="output"/);
+  assert.match(loadedWideHtml, /data-sort-by="cost"/);
+  assert.match(loadedWideHtml, /data-wide-request-detail/);
+  assert.match(loadedWideHtml, /思考 15K \(77%\) · 349 tok\/s · 首字 11\.4s · 省 \$0\.85/);
+  assert.doesNotMatch(loadedWideHtml, /NaN|undefined/);
+
+  // 3. Selecting turn #1 (missing thinking/ttft/tps/savings) omits missing metrics cleanly with no NaN/undefined
+  const turn1SelectedHtml = renderDashboard(payload, {
+    ...createInitialUIState(1080),
+    isLoading: false,
+    wideRequestsExpanded: true,
+    selectedRequestTurn: 1,
+    requestsByConversationId: {
+      [sess.conversationId]: { cacheKey, loading: false, error: null, data: reqData },
+    },
+  });
+  assert.match(turn1SelectedHtml, /上下文 43K/);
+  assert.doesNotMatch(turn1SelectedHtml, /NaN|undefined/);
+
+  // 4. Filtering by compactions selects visible compaction row and renders compaction transition note
+  const compactionsWideHtml = renderDashboard(payload, {
+    ...createInitialUIState(1080),
+    isLoading: false,
+    wideRequestsExpanded: true,
+    requestFilterMode: 'compactions',
+    requestsByConversationId: {
+      [sess.conversationId]: { cacheKey, loading: false, error: null, data: reqData },
+    },
+  });
+  assert.match(compactionsWideHtml, /data-req-row="6"/);
+  assert.match(compactionsWideHtml, /data-req-row="5"/);
+  assert.doesNotMatch(compactionsWideHtml, /data-req-row="1"/);
+  assert.match(compactionsWideHtml, /（上下文 410K → 268K）/);
+
+  // 5. Pure sorting & filtering helpers
+  const byCostDesc = getVisibleWideRequests(reqData.requests, 'all', 'cost', 'desc');
+  assert.equal(byCostDesc[0]?.turnIndex, 4);
+  const byInputAsc = getVisibleWideRequests(reqData.requests, 'all', 'input', 'asc');
+  assert.equal(byInputAsc[0]?.turnIndex, 5);
+  const top5 = getVisibleWideRequests(reqData.requests, 'top5', 'turn', 'asc');
+  assert.equal(top5.length, 5);
+  assert.equal(top5[0]?.turnIndex, 4);
+  assert.equal(top5[1]?.turnIndex, 3);
+  const compOnly = getVisibleWideRequests(reqData.requests, 'compactions', 'turn', 'asc');
+  assert.deepEqual(
+    compOnly.map((r) => r.turnIndex),
+    [5, 6],
+  );
+});
+
+test('narrow expanded request list switches between Top 5 and Compactions cleanly in zh and en', () => {
+  const base = makePayload();
+  const sess = {
+    ...base.sessions[0]!,
+    turnCount: 6,
+    contextSummary: makeContextFixture(),
+    peakRequest: makePeakRequestFixture(),
+  };
+  const reqData = makeSessionRequestsFixture(sess.conversationId);
+  const cacheKey = computeSessionRequestsCacheKey(sess);
+
+  const payloadZh = makePayload({
+    activeSession: sess,
+    sessions: [sess],
+  });
+
+  // 1. Narrow Top 5 mode (zh)
+  const auxTop5Html = renderDashboard(payloadZh, {
+    ...createInitialUIState(400),
+    isLoading: false,
+    auxRequestsExpanded: true,
+    auxRequestListMode: 'top5',
+    requestsByConversationId: {
+      [sess.conversationId]: { cacheKey, loading: false, error: null, data: reqData },
+    },
+  });
+  assert.match(auxTop5Html, /class="aux-peak-card"/);
+  assert.match(auxTop5Html, /data-mode="top5"[^>]*>最贵 Top 5<\/button>/);
+  assert.match(auxTop5Html, /data-mode="compactions"[^>]*>压缩 \(2\)<\/button>/);
+  assert.match(auxTop5Html, /class="aux-req-list scroll-y"/);
+  assert.match(auxTop5Html, /上下文 518K · 输入 45K · 输出 19K/);
+  assert.equal(getVisibleAuxRequests(reqData.requests, 'top5').length, 5);
+  assert.equal(getVisibleAuxRequests(reqData.requests, 'top5')[0]?.turnIndex, 4);
+
+  // 2. Narrow Compactions mode (en)
+  const payloadEn: DashboardPayload = {
+    ...payloadZh,
+    preferences: { ...payloadZh.preferences, language: 'en' },
+  };
+  const auxCompEnHtml = renderDashboard(payloadEn, {
+    ...createInitialUIState(400),
+    isLoading: false,
+    auxRequestsExpanded: true,
+    auxRequestListMode: 'compactions',
+    requestsByConversationId: {
+      [sess.conversationId]: { cacheKey, loading: false, error: null, data: reqData },
+    },
+  });
+  assert.match(auxCompEnHtml, /Request details/);
+  assert.match(auxCompEnHtml, /Top 5 cost/);
+  assert.match(auxCompEnHtml, /Compacted \(2\)/);
+  assert.match(auxCompEnHtml, /518K→45K/);
+  assert.match(auxCompEnHtml, /Context 45K · Input 16K · Output 4\.1K/);
+  assert.deepEqual(
+    getVisibleAuxRequests(reqData.requests, 'compactions').map((r) => r.turnIndex),
+    [5, 6],
+  );
+});
+
+test('request details cache key invalidates on telemetry enrichment, surfaces stale-data refresh errors, and keeps wide selection within filtered rows', () => {
+  const base = makePayload();
+  const sess = {
+    ...base.sessions[0]!,
+    turnCount: 6,
+    primaryModel: 'unknown-model',
+    estimatedCostUSD: 0,
+    thinkingTokens: 0,
+    contextSummary: makeContextFixture(),
+    peakRequest: makePeakRequestFixture({ estimatedCostUSD: 0 }),
+  };
+
+  // 1. Telemetry enrichment changes cache key even when turnCount and lastUpdatedAt stay identical
+  const keyBefore = computeSessionRequestsCacheKey(sess);
+  const enrichedSess = {
+    ...sess,
+    primaryModel: 'gemini-4-neon-xhigh',
+    estimatedCostUSD: 6.95,
+    thinkingTokens: 31_080,
+    peakRequest: makePeakRequestFixture({ estimatedCostUSD: 3.14 }),
+  };
+  const keyAfter = computeSessionRequestsCacheKey(enrichedSess);
+  assert.notEqual(keyBefore, keyAfter);
+
+  const reqData = makeSessionRequestsFixture(enrichedSess.conversationId);
+  const payload = makePayload({
+    activeSession: enrichedSess,
+    sessions: [enrichedSess],
+  });
+
+  // 2. Refresh error alongside cached data renders error banner + Retry in both wide & narrow views
+  const wideStaleErrHtml = renderDashboard(payload, {
+    ...createInitialUIState(1180),
+    isLoading: false,
+    wideRequestsExpanded: true,
+    requestsByConversationId: {
+      [enrichedSess.conversationId]: {
+        cacheKey: keyBefore,
+        loading: false,
+        error: 'Request timed out',
+        data: reqData,
+      },
+    },
+  });
+  assert.match(wideStaleErrHtml, /刷新失败（当前显示旧数据）：Request timed out/);
+  assert.match(wideStaleErrHtml, /data-action="retry-session-requests"/);
+  assert.match(wideStaleErrHtml, /class="req-table"/);
+
+  const auxStaleErrHtml = renderDashboard(payload, {
+    ...createInitialUIState(400),
+    isLoading: false,
+    auxRequestsExpanded: true,
+    requestsByConversationId: {
+      [enrichedSess.conversationId]: {
+        cacheKey: keyBefore,
+        loading: false,
+        error: 'Request timed out',
+        data: reqData,
+      },
+    },
+  });
+  assert.match(auxStaleErrHtml, /刷新失败：Request timed out/);
+  assert.match(auxStaleErrHtml, /data-action="retry-session-requests"/);
+  assert.match(auxStaleErrHtml, /class="aux-req-list scroll-y"/);
+
+  // 3. Selecting non-compaction turn #4 and switching to compactions filter falls back to visible compaction row #5/#6
+  const wideCompFilteredHtml = renderDashboard(payload, {
+    ...createInitialUIState(1180),
+    isLoading: false,
+    wideRequestsExpanded: true,
+    requestFilterMode: 'compactions',
+    selectedRequestTurn: 4,
+    requestsByConversationId: {
+      [enrichedSess.conversationId]: {
+        cacheKey: keyAfter,
+        loading: false,
+        error: null,
+        data: reqData,
+      },
+    },
+  });
+  const detailMatch = wideCompFilteredHtml.match(/data-wide-request-detail>([\s\S]*?)<\/div>/);
+  assert.ok(detailMatch, 'expected wide request detail footer');
+  assert.doesNotMatch(detailMatch[1]!, /#4\b/);
+  assert.match(detailMatch[1]!, /#(5|6)\b/);
+  assert.match(detailMatch[1]!, /上下文/);
 });

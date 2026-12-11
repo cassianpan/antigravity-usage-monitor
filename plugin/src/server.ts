@@ -14,6 +14,7 @@ import { z } from 'zod';
 import type { DashboardPayload, PeriodKey, ViewMode } from './shared/types.ts';
 import {
   formatQuotaText,
+  formatSessionRequestsText,
   formatSessionText,
   formatSummaryText,
   PLUGIN_VERSION,
@@ -21,8 +22,9 @@ import {
 } from './core/engine.ts';
 import type { PathResolverOptions } from './core/paths.ts';
 
-export const DASHBOARD_RESOURCE_URI = 'ui://antigravity-usage-monitor/dashboard-v8.html';
+export const DASHBOARD_RESOURCE_URI = 'ui://antigravity-usage-monitor/dashboard-v9.html';
 const LEGACY_DASHBOARD_RESOURCE_URIS = new Set([
+  'ui://antigravity-usage-monitor/dashboard-v8.html',
   'ui://antigravity-usage-monitor/dashboard-v7.html',
   'ui://antigravity-usage-monitor/dashboard-v6.html',
   'ui://antigravity-usage-monitor/dashboard-v5.html',
@@ -68,9 +70,15 @@ const SetPreferencesArgs = z.object({
   billingDay: z.number().int().min(-1).max(31).optional(),
   cnyRate: z.number().finite().positive().max(1000).optional(),
   collapsedSections: z.array(z.string().max(40)).max(16).optional(),
+  showCollapsedPeakCost: z.boolean().optional(),
   period: PeriodEnum.optional(),
   viewMode: ViewModeEnum.optional(),
   conversationId: z.string().max(200).optional(),
+});
+
+const SessionRequestsArgs = z.object({
+  conversationId: z.string().min(1).max(200),
+  forceRescan: z.boolean().optional(),
 });
 
 const FALLBACK_APP_HTML = `<!doctype html>
@@ -266,6 +274,11 @@ export function getToolDefinitions(): Tool[] {
               enum: ['quota', 'output-speed', 'spend', 'models', 'sessions'],
             },
           },
+          showCollapsedPeakCost: {
+            type: 'boolean',
+            description:
+              'Whether to show the peak single-request cost summary on the collapsed request details bar.',
+          },
           period: { type: 'string', enum: ['5h', 'today', 'week', 'month'] },
           viewMode: {
             type: 'string',
@@ -276,6 +289,34 @@ export function getToolDefinitions(): Tool[] {
             description: 'Optional conversation ID to preserve focus in inline_session view.',
           },
         },
+        additionalProperties: false,
+      },
+      _meta: {
+        ui: {
+          visibility: ['app'],
+        },
+      },
+    },
+    {
+      name: 'app_get_session_requests',
+      title: 'Get Session Requests',
+      description:
+        'App-only tool to fetch per-turn request details, peak cost turn, and context compaction events for a conversation session.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          conversationId: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 200,
+            description: 'Conversation ID or unique ID prefix.',
+          },
+          forceRescan: {
+            type: 'boolean',
+            description: 'Re-scan local transcript files from scratch.',
+          },
+        },
+        required: ['conversationId'],
         additionalProperties: false,
       },
       _meta: {
@@ -470,6 +511,7 @@ export function createUsageMonitorServer(options?: {
         billingDay: args.billingDay,
         cnyRate: args.cnyRate,
         collapsedSections: args.collapsedSections,
+        showCollapsedPeakCost: args.showCollapsedPeakCost,
       });
       const payload = attachPendingVersion(
         await engine.buildPayload({
@@ -480,6 +522,19 @@ export function createUsageMonitorServer(options?: {
       );
       return {
         content: [{ type: 'text', text: formatSummaryText(payload) }],
+        structuredContent: payload as unknown as Record<string, unknown>,
+      };
+    }
+
+    if (toolName === 'app_get_session_requests') {
+      const args = SessionRequestsArgs.parse(rawArgs);
+      const payload = await engine.getSessionRequests({
+        conversationId: args.conversationId,
+        forceRescan: args.forceRescan,
+      });
+      const prefs = engine.getPreferences();
+      return {
+        content: [{ type: 'text', text: formatSessionRequestsText(payload, prefs) }],
         structuredContent: payload as unknown as Record<string, unknown>,
       };
     }

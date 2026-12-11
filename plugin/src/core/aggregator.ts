@@ -20,6 +20,7 @@ import {
   priceFor,
 } from './pricing.ts';
 import type { ConversationMeta } from './runningAgents.ts';
+import { buildSessionRequestItems } from './sessionDetails.ts';
 
 export interface AggregationInput {
   records: TranscriptRecord[];
@@ -735,6 +736,13 @@ function buildSessions(
       const speed = estimateSessionOutputSpeed(convRecords, nowMs);
       if (speed) {
         session.outputSpeed = speed;
+      }
+      const details = buildSessionRequestItems(convRecords);
+      if (details.contextSummary) {
+        session.contextSummary = details.contextSummary;
+      }
+      if (details.peakRequest) {
+        session.peakRequest = details.peakRequest;
       }
     }
   }

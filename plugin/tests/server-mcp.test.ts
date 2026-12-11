@@ -12,7 +12,7 @@ import {
   MCP_APP_MIME_TYPE,
   startUninstallWatchdog,
 } from '../src/server.ts';
-import type { DashboardPayload } from '../src/shared/types.ts';
+import type { DashboardPayload, SessionRequestsPayload } from '../src/shared/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -41,7 +41,7 @@ test('plugin.json and mcp_config.json strictly follow Antigravity plugin schema'
   }
   assert.equal(manifest.name, 'antigravity-usage-monitor');
   assert.equal(manifest.displayName, 'Antigravity Usage Monitor');
-  assert.equal(manifest.version, '0.3.5');
+  assert.equal(manifest.version, '0.4.0');
   assert.equal(manifest.logo, 'assets/brand-logo.svg');
   assert.ok(Array.isArray(manifest.suggestedPrompts) && manifest.suggestedPrompts.length === 3);
   assert.ok(fs.existsSync(path.join(pluginRoot, 'assets', 'brand-logo.svg')));
@@ -111,8 +111,8 @@ test('MCP server exposes required tools, _meta entrypoints/visibility, resource,
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
 
-    // 1. Resources (v7 primary + legacy v6/v5/v4/v3/v2/v1 compatibility)
-    assert.equal(DASHBOARD_RESOURCE_URI, 'ui://antigravity-usage-monitor/dashboard-v8.html');
+    // 1. Resources (v9 primary + legacy v8/v7/v6/v5/v4/v3/v2/v1 compatibility)
+    assert.equal(DASHBOARD_RESOURCE_URI, 'ui://antigravity-usage-monitor/dashboard-v9.html');
     const resources = await client.listResources();
     assert.equal(resources.resources.length, 1);
     assert.equal(resources.resources[0].uri, DASHBOARD_RESOURCE_URI);
@@ -122,6 +122,18 @@ test('MCP server exposes required tools, _meta entrypoints/visibility, resource,
     assert.equal(readRes.contents.length, 1);
     assert.equal(readRes.contents[0].mimeType, MCP_APP_MIME_TYPE);
     assert.ok('text' in readRes.contents[0] && readRes.contents[0].text.includes('<!doctype html>'));
+
+    const legacyV8Res = await client.readResource({
+      uri: 'ui://antigravity-usage-monitor/dashboard-v8.html',
+    });
+    assert.equal(legacyV8Res.contents.length, 1);
+    assert.ok('text' in legacyV8Res.contents[0] && legacyV8Res.contents[0].text.includes('<!doctype html>'));
+
+    const legacyV7Res = await client.readResource({
+      uri: 'ui://antigravity-usage-monitor/dashboard-v7.html',
+    });
+    assert.equal(legacyV7Res.contents.length, 1);
+    assert.ok('text' in legacyV7Res.contents[0] && legacyV7Res.contents[0].text.includes('<!doctype html>'));
 
     const legacyV6Res = await client.readResource({
       uri: 'ui://antigravity-usage-monitor/dashboard-v6.html',
@@ -162,7 +174,7 @@ test('MCP server exposes required tools, _meta entrypoints/visibility, resource,
     // 2. Tools & _meta
     const toolList = await client.listTools();
     const byName = new Map(toolList.tools.map((t) => [t.name, t]));
-    assert.equal(toolList.tools.length, 6);
+    assert.equal(toolList.tools.length, 7);
 
     const openDash = byName.get('open_usage_dashboard');
     assert.ok(openDash);
@@ -191,16 +203,25 @@ test('MCP server exposes required tools, _meta entrypoints/visibility, resource,
     assert.deepEqual(byName.get('app_set_preferences')?._meta, {
       ui: { visibility: ['app'] },
     });
+    assert.deepEqual(byName.get('app_get_session_requests')?._meta, {
+      ui: { visibility: ['app'] },
+    });
 
     // 3. Call open_usage_dashboard with {} (entrypoint invocation contract)
     const dashCall = await client.callTool({ name: 'open_usage_dashboard', arguments: {} });
     const payload = dashCall.structuredContent as unknown as DashboardPayload;
     assert.equal(payload.schemaVersion, 1);
-    assert.equal(payload.pluginVersion, '0.3.5');
+    assert.equal(payload.pluginVersion, '0.4.0');
     assert.equal(payload.viewMode, 'dashboard');
     assert.equal(payload.periods.today.requestCount, 2);
     assert.equal(payload.sessions.length, 2);
     assert.equal(payload.activeSession?.conversationId, 'session-12345678');
+    assert.equal(payload.preferences.showCollapsedPeakCost, true);
+    assert.ok(payload.activeSession?.contextSummary);
+    assert.equal(payload.activeSession?.contextSummary.currentTokens, 105_000);
+    assert.equal(payload.activeSession?.contextSummary.contextWindowTokens, 1_000_000);
+    assert.ok(payload.activeSession?.peakRequest);
+    assert.equal(payload.activeSession?.peakRequest.turnIndex, 1);
 
     // 4. Call inline tools
     const summaryCall = await client.callTool({
@@ -241,6 +262,7 @@ test('MCP server exposes required tools, _meta entrypoints/visibility, resource,
         billingDay: 12,
         cnyRate: 7.3,
         collapsedSections: ['quota', 'sessions'],
+        showCollapsedPeakCost: false,
         viewMode: 'inline_session',
         conversationId: 'session-older999',
       },
@@ -252,6 +274,7 @@ test('MCP server exposes required tools, _meta entrypoints/visibility, resource,
       billingDay: 12,
       cnyRate: 7.3,
       collapsedSections: ['quota', 'sessions'],
+      showCollapsedPeakCost: false,
     });
     assert.equal(prefPayload.viewMode, 'inline_session');
     assert.equal(prefPayload.activeSession?.conversationId, 'session-older999');
@@ -271,9 +294,58 @@ test('MCP server exposes required tools, _meta entrypoints/visibility, resource,
       billingDay: 12,
       cnyRate: 7.3,
       collapsedSections: ['quota', 'sessions'],
+      showCollapsedPeakCost: false,
     });
     assert.equal(refreshPayload.viewMode, 'inline_session');
     assert.equal(refreshPayload.activeSession?.conversationId, 'session-older999');
+
+    // 6. Call app_get_session_requests (exact match, unique prefix, ambiguous prefix, missing ID)
+    const reqExactCall = await client.callTool({
+      name: 'app_get_session_requests',
+      arguments: { conversationId: 'session-12345678' },
+    });
+    const reqExact = reqExactCall.structuredContent as unknown as SessionRequestsPayload;
+    assert.equal(reqExact.schemaVersion, 1);
+    assert.equal(reqExact.conversationId, 'session-12345678');
+    assert.equal(reqExact.shortId, 'session-');
+    assert.equal(reqExact.totalCount, 1);
+    assert.equal(reqExact.peakTurnIndex, 1);
+    assert.equal(reqExact.compactionCount, 0);
+    assert.equal(reqExact.requests.length, 1);
+    assert.equal(reqExact.requests[0].isPeakCost, true);
+    assert.equal(reqExact.requests[0].contextTokens, 100_000);
+
+    const reqPrefixCall = await client.callTool({
+      name: 'app_get_session_requests',
+      arguments: { conversationId: 'conversation://session-older' },
+    });
+    const reqPrefix = reqPrefixCall.structuredContent as unknown as SessionRequestsPayload;
+    assert.equal(reqPrefix.conversationId, 'session-older999');
+    assert.equal(reqPrefix.totalCount, 1);
+    assert.equal(reqPrefix.requests[0].model, 'claude-sonnet-4-5');
+
+    // Ambiguous prefix matches both session-12345678 and session-older999 -> graceful empty result
+    const reqAmbiguousCall = await client.callTool({
+      name: 'app_get_session_requests',
+      arguments: { conversationId: 'session-' },
+    });
+    const reqAmbiguous = reqAmbiguousCall.structuredContent as unknown as SessionRequestsPayload;
+    assert.equal(reqAmbiguous.totalCount, 0);
+    assert.equal(reqAmbiguous.peakTurnIndex, null);
+    assert.equal(reqAmbiguous.compactionCount, 0);
+    assert.deepEqual(reqAmbiguous.requests, []);
+
+    // Non-existent session -> graceful empty result without throwing
+    const reqMissingCall = await client.callTool({
+      name: 'app_get_session_requests',
+      arguments: { conversationId: 'does-not-exist-999' },
+    });
+    const reqMissing = reqMissingCall.structuredContent as unknown as SessionRequestsPayload;
+    assert.equal(reqMissing.conversationId, 'does-not-exist-999');
+    assert.equal(reqMissing.totalCount, 0);
+    assert.equal(reqMissing.estimatedCostUSD, 0);
+    assert.equal(reqMissing.peakTurnIndex, null);
+    assert.deepEqual(reqMissing.requests, []);
 
     await client.close();
     await server.close();

@@ -6,6 +6,7 @@ import {
 import type { McpUiHostContext } from '@modelcontextprotocol/ext-apps';
 import {
   WIDE_BREAKPOINT_PX,
+  computeSessionRequestsCacheKey,
   computeSparklinePoints,
   computeSpeedDotPoints,
   createInitialUIState,
@@ -22,15 +23,21 @@ import {
   renderSessionsTableBody,
   renderTipBubble,
   renderWideFocusSession,
+  renderWideSessionRequests,
   resolveFocusedSession,
   resolveHoverTip,
 } from './render';
 import type {
+  AuxRequestListMode,
   CollapsibleSectionId,
   DashboardPayload,
   Language,
   PeriodKey,
+  RequestFilterMode,
+  RequestSortKey,
+  SessionRequestsPayload,
   SessionSortKey,
+  SessionUsagePayload,
   UIState,
 } from './types';
 
@@ -59,12 +66,56 @@ const SESSION_SORT_KEYS = new Set<SessionSortKey>([
   'cache',
 ]);
 
+const REQUEST_FILTER_MODES = new Set<RequestFilterMode>([
+  'all',
+  'top5',
+  'compactions',
+]);
+
+const AUX_REQUEST_LIST_MODES = new Set<AuxRequestListMode>([
+  'top5',
+  'compactions',
+]);
+
+const REQUEST_SORT_KEYS = new Set<RequestSortKey>([
+  'turn',
+  'input',
+  'cache',
+  'output',
+  'cost',
+]);
+
 function isCollapsibleSectionId(v: unknown): v is CollapsibleSectionId {
   return typeof v === 'string' && COLLAPSIBLE_IDS.has(v as CollapsibleSectionId);
 }
 
 function isSessionSortKey(v: unknown): v is SessionSortKey {
   return typeof v === 'string' && SESSION_SORT_KEYS.has(v as SessionSortKey);
+}
+
+function isRequestFilterMode(v: unknown): v is RequestFilterMode {
+  return typeof v === 'string' && REQUEST_FILTER_MODES.has(v as RequestFilterMode);
+}
+
+function isAuxRequestListMode(v: unknown): v is AuxRequestListMode {
+  return typeof v === 'string' && AUX_REQUEST_LIST_MODES.has(v as AuxRequestListMode);
+}
+
+function isRequestSortKey(v: unknown): v is RequestSortKey {
+  return typeof v === 'string' && REQUEST_SORT_KEYS.has(v as RequestSortKey);
+}
+
+function isSessionRequestsPayload(value: unknown): value is SessionRequestsPayload {
+  if (!value || typeof value !== 'object') {
+    return false;
+  }
+  const obj = value as Record<string, unknown>;
+  return (
+    obj.schemaVersion === 1 &&
+    typeof obj.conversationId === 'string' &&
+    typeof obj.totalCount === 'number' &&
+    Array.isArray(obj.requests)
+  );
 }
 
 function isDashboardPayload(value: unknown): value is DashboardPayload {
@@ -179,6 +230,10 @@ function mount(): void {
   let inFlightToolCalls = 0;
   let isSilentRefreshing = false;
   let lastRefreshAtMs = 0;
+  let nextRequestFetchSeq = 0;
+  const requestFetchSeqById = new Map<string, number>();
+  let pendingScrollToTurn: number | null = null;
+  let pulseScrollTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Floating TipCenter state (mirrors Tips.swift: 140ms enter delay + 600ms warm instant switch)
   let tipLayer = document.getElementById('aum-tip-layer');
@@ -290,6 +345,10 @@ function mount(): void {
     const auxScrollTop = root.querySelector<HTMLElement>('.aux-stream')?.scrollTop ?? 0;
     const railScrollTop = root.querySelector<HTMLElement>('.rail-scroll')?.scrollTop ?? 0;
     const tableScrollTop = root.querySelector<HTMLElement>('.table-scroll')?.scrollTop ?? 0;
+    const reqTableScrollTop =
+      root.querySelector<HTMLElement>('[data-req-table-scroll]')?.scrollTop ?? 0;
+    const auxReqScrollTop =
+      root.querySelector<HTMLElement>('[data-aux-req-list]')?.scrollTop ?? 0;
     const activeEl = document.activeElement as HTMLInputElement | null;
     let activeSearchSelector: string | null = null;
     let selStart: number | null = null;
@@ -325,6 +384,34 @@ function mount(): void {
     const nextTable = root.querySelector<HTMLElement>('.table-scroll');
     if (nextTable && tableScrollTop > 0) {
       nextTable.scrollTop = tableScrollTop;
+    }
+    const nextReqTable = root.querySelector<HTMLElement>('[data-req-table-scroll]');
+    if (pendingScrollToTurn !== null) {
+      const targetRow = root.querySelector<HTMLElement>(
+        `[data-req-row="${pendingScrollToTurn}"]`,
+      );
+      if (targetRow) {
+        pendingScrollToTurn = null;
+        if (typeof targetRow.scrollIntoView === 'function') {
+          targetRow.scrollIntoView({ block: 'nearest' });
+        }
+        targetRow.classList.add('is-jumped');
+        if (pulseScrollTimer !== null) {
+          clearTimeout(pulseScrollTimer);
+        }
+        pulseScrollTimer = setTimeout(() => {
+          pulseScrollTimer = null;
+          targetRow.classList.remove('is-jumped');
+        }, 1300);
+      } else if (nextReqTable && reqTableScrollTop > 0) {
+        nextReqTable.scrollTop = reqTableScrollTop;
+      }
+    } else if (nextReqTable && reqTableScrollTop > 0) {
+      nextReqTable.scrollTop = reqTableScrollTop;
+    }
+    const nextAuxReq = root.querySelector<HTMLElement>('[data-aux-req-list]');
+    if (nextAuxReq && auxReqScrollTop > 0) {
+      nextAuxReq.scrollTop = auxReqScrollTop;
     }
     if (activeSearchSelector) {
       const nextInput = root.querySelector<HTMLInputElement>(activeSearchSelector);
@@ -399,6 +486,16 @@ function mount(): void {
     }
     render();
     scheduleNextAutoRefresh();
+    if (isActiveRequestsExpanded() && payload) {
+      const { session } = resolveFocusedSession(payload, state.selectedSessionId);
+      if (session) {
+        const nextKey = computeSessionRequestsCacheKey(session);
+        const cached = state.requestsByConversationId[session.conversationId];
+        if (!cached || cached.cacheKey !== nextKey || (Boolean(cached.error) && !cached.loading)) {
+          void loadSessionRequests(session, { silent: true });
+        }
+      }
+    }
   }
 
   function handleToolResult(
@@ -434,12 +531,12 @@ function mount(): void {
   }
 
   const app = new App(
-    { name: 'Antigravity Usage Monitor', version: '0.3.5' },
+    { name: 'Antigravity Usage Monitor', version: '0.4.0' },
     {},
   );
 
   async function callServerToolWithTimeout(params: {
-    name: 'app_refresh_data' | 'app_set_preferences';
+    name: 'app_refresh_data' | 'app_set_preferences' | 'app_get_session_requests';
     arguments: Record<string, unknown>;
   }): Promise<{ structuredContent?: unknown; isError?: boolean; content?: unknown }> {
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -484,6 +581,158 @@ function mount(): void {
     }
   }
 
+  function isActiveRequestsExpanded(): boolean {
+    if (!payload || payload.viewMode !== 'dashboard') {
+      return false;
+    }
+    const isWide = state.viewportWidth >= WIDE_BREAKPOINT_PX;
+    return isWide ? state.wideRequestsExpanded : state.auxRequestsExpanded;
+  }
+
+  function resetSessionRequestViewState(): void {
+    state.selectedRequestTurn = null;
+    state.requestFilterMode = 'all';
+    state.auxRequestListMode = 'top5';
+    pendingScrollToTurn = null;
+  }
+
+  function pruneRequestsCache(keepConversationId: string): void {
+    const keys = Object.keys(state.requestsByConversationId);
+    if (keys.length <= 20) {
+      return;
+    }
+    for (const key of keys) {
+      if (key === keepConversationId) {
+        continue;
+      }
+      delete state.requestsByConversationId[key];
+      if (Object.keys(state.requestsByConversationId).length <= 20) {
+        break;
+      }
+    }
+  }
+
+  async function loadSessionRequests(
+    session: SessionUsagePayload,
+    options: { force?: boolean; forceRescan?: boolean; silent?: boolean } = {},
+  ): Promise<void> {
+    const convId = session.conversationId;
+    if (!convId) {
+      return;
+    }
+    const cacheKey = computeSessionRequestsCacheKey(session);
+    const existing = state.requestsByConversationId[convId];
+    const priorCacheKey = existing?.data ? existing.cacheKey : '';
+    if (
+      !options.force &&
+      existing &&
+      existing.cacheKey === cacheKey &&
+      (existing.loading || (existing.data !== null && !existing.error))
+    ) {
+      return;
+    }
+    if (!hasServerTools) {
+      state.requestsByConversationId[convId] = {
+        cacheKey: priorCacheKey,
+        loading: false,
+        error:
+          currentLanguage() === 'zh'
+            ? '当前宿主不支持按需拉取单次请求明细'
+            : 'Host does not support fetching request details',
+        data: existing?.data ?? null,
+      };
+      render();
+      return;
+    }
+    if (!connected) {
+      return;
+    }
+
+    const seq = ++nextRequestFetchSeq;
+    requestFetchSeqById.set(convId, seq);
+    state.requestsByConversationId[convId] = {
+      cacheKey,
+      loading: true,
+      error: null,
+      data: existing?.data ?? null,
+    };
+    if (!options.silent && !existing?.data) {
+      render();
+    }
+
+    try {
+      const toolArgs: Record<string, unknown> = { conversationId: convId };
+      if (options.forceRescan) {
+        toolArgs.forceRescan = true;
+      }
+      const result = await callServerToolWithTimeout({
+        name: 'app_get_session_requests',
+        arguments: toolArgs,
+      });
+      if (requestFetchSeqById.get(convId) !== seq) {
+        return;
+      }
+      const latest = state.requestsByConversationId[convId];
+      if (result.isError) {
+        const msg =
+          extractTextFromResult(result) ||
+          (currentLanguage() === 'zh'
+            ? '读取单次请求明细失败'
+            : 'Failed to load request details');
+        state.requestsByConversationId[convId] = {
+          cacheKey: priorCacheKey,
+          loading: false,
+          error: msg,
+          data: latest?.data ?? null,
+        };
+      } else if (isSessionRequestsPayload(result.structuredContent)) {
+        state.requestsByConversationId[convId] = {
+          cacheKey,
+          loading: false,
+          error: null,
+          data: result.structuredContent,
+        };
+        pruneRequestsCache(convId);
+      } else {
+        state.requestsByConversationId[convId] = {
+          cacheKey: priorCacheKey,
+          loading: false,
+          error:
+            currentLanguage() === 'zh'
+              ? '未收到结构化单次请求数据'
+              : 'No structured request details received',
+          data: latest?.data ?? null,
+        };
+      }
+    } catch (err) {
+      if (requestFetchSeqById.get(convId) !== seq) {
+        return;
+      }
+      const latest = state.requestsByConversationId[convId];
+      const detail = err instanceof Error ? err.message : String(err);
+      state.requestsByConversationId[convId] = {
+        cacheKey: priorCacheKey,
+        loading: false,
+        error: detail,
+        data: latest?.data ?? null,
+      };
+    }
+    render();
+  }
+
+  function ensureFocusedSessionRequestsLoaded(
+    options: { force?: boolean; forceRescan?: boolean; silent?: boolean } = {},
+  ): void {
+    if (!payload) {
+      return;
+    }
+    const { session } = resolveFocusedSession(payload, state.selectedSessionId);
+    if (!session) {
+      return;
+    }
+    void loadSessionRequests(session, options);
+  }
+
   async function refreshData(forceRescan: boolean): Promise<void> {
     if (state.isRefreshing) {
       return;
@@ -504,6 +753,13 @@ function mount(): void {
         args.conversationId = payload.activeSession.conversationId;
       }
       await callAppTool('app_refresh_data', args, true);
+      if (forceRescan && isActiveRequestsExpanded()) {
+        ensureFocusedSessionRequestsLoaded({
+          force: true,
+          forceRescan: true,
+          silent: true,
+        });
+      }
     } finally {
       state.isRefreshing = false;
       render();
@@ -862,20 +1118,143 @@ function mount(): void {
       case 'select-session': {
         const sessionId = actionEl.dataset.sessionId;
         if (sessionId) {
+          const prevFocusedId = payload
+            ? resolveFocusedSession(payload, state.selectedSessionId).session?.conversationId ?? null
+            : null;
           state.selectedSessionId = sessionId;
           state.auxPickerOpen = false;
           state.sessionsExpanded = false;
           state.narrowSessionQuery = '';
+          if (prevFocusedId !== sessionId) {
+            resetSessionRequestViewState();
+          }
           render();
+          if (isActiveRequestsExpanded()) {
+            ensureFocusedSessionRequestsLoaded();
+          }
         }
         break;
       }
       case 'follow-latest': {
+        const prevFocusedId = payload
+          ? resolveFocusedSession(payload, state.selectedSessionId).session?.conversationId ?? null
+          : null;
         state.selectedSessionId = null;
         state.auxPickerOpen = false;
         state.sessionsExpanded = false;
         state.narrowSessionQuery = '';
+        const nextFocusedId = payload
+          ? resolveFocusedSession(payload, null).session?.conversationId ?? null
+          : null;
+        if (prevFocusedId !== nextFocusedId) {
+          resetSessionRequestViewState();
+        }
         render();
+        if (isActiveRequestsExpanded()) {
+          ensureFocusedSessionRequestsLoaded();
+        }
+        break;
+      }
+      case 'toggle-wide-requests': {
+        state.wideRequestsExpanded = !state.wideRequestsExpanded;
+        if (!state.wideRequestsExpanded) {
+          pendingScrollToTurn = null;
+        }
+        render();
+        if (state.wideRequestsExpanded) {
+          ensureFocusedSessionRequestsLoaded();
+        }
+        break;
+      }
+      case 'toggle-aux-requests': {
+        state.auxRequestsExpanded = !state.auxRequestsExpanded;
+        render();
+        if (state.auxRequestsExpanded) {
+          ensureFocusedSessionRequestsLoaded();
+        }
+        break;
+      }
+      case 'wide-open-peak': {
+        const turn = Number.parseInt(actionEl.dataset.turn ?? '', 10);
+        state.wideRequestsExpanded = true;
+        state.requestFilterMode = 'all';
+        state.requestSortBy = 'cost';
+        state.requestSortDir = 'desc';
+        state.selectedRequestTurn = Number.isInteger(turn) && turn > 0 ? turn : null;
+        pendingScrollToTurn = state.selectedRequestTurn;
+        render();
+        ensureFocusedSessionRequestsLoaded();
+        break;
+      }
+      case 'wide-jump-peak': {
+        const turn = Number.parseInt(actionEl.dataset.turn ?? '', 10);
+        state.requestFilterMode = 'all';
+        state.requestSortBy = 'cost';
+        state.requestSortDir = 'desc';
+        state.selectedRequestTurn = Number.isInteger(turn) && turn > 0 ? turn : null;
+        pendingScrollToTurn = state.selectedRequestTurn;
+        render();
+        break;
+      }
+      case 'wide-open-compactions': {
+        state.wideRequestsExpanded = true;
+        state.requestFilterMode = 'compactions';
+        state.selectedRequestTurn = null;
+        pendingScrollToTurn = null;
+        render();
+        ensureFocusedSessionRequestsLoaded();
+        break;
+      }
+      case 'aux-open-compactions': {
+        state.auxRequestsExpanded = true;
+        state.auxRequestListMode = 'compactions';
+        render();
+        ensureFocusedSessionRequestsLoaded();
+        break;
+      }
+      case 'set-request-filter': {
+        const filter = actionEl.dataset.filter;
+        if (isRequestFilterMode(filter) && state.requestFilterMode !== filter) {
+          state.requestFilterMode = filter;
+          render();
+        }
+        break;
+      }
+      case 'set-aux-request-mode': {
+        const mode = actionEl.dataset.mode;
+        if (isAuxRequestListMode(mode) && state.auxRequestListMode !== mode) {
+          state.auxRequestListMode = mode;
+          render();
+        }
+        break;
+      }
+      case 'sort-requests': {
+        const col = actionEl.dataset.sortBy;
+        if (isRequestSortKey(col)) {
+          if (state.requestFilterMode === 'top5') {
+            state.requestFilterMode = 'all';
+            state.requestSortBy = col;
+            state.requestSortDir = 'desc';
+          } else if (state.requestSortBy === col) {
+            state.requestSortDir = state.requestSortDir === 'desc' ? 'asc' : 'desc';
+          } else {
+            state.requestSortBy = col;
+            state.requestSortDir = 'desc';
+          }
+          render();
+        }
+        break;
+      }
+      case 'select-request': {
+        const turn = Number.parseInt(actionEl.dataset.turn ?? '', 10);
+        if (Number.isInteger(turn) && turn > 0 && state.selectedRequestTurn !== turn) {
+          state.selectedRequestTurn = turn;
+          render();
+        }
+        break;
+      }
+      case 'retry-session-requests': {
+        ensureFocusedSessionRequestsLoaded({ force: true, forceRescan: true });
         break;
       }
       case 'copy-session-id': {
@@ -1013,15 +1392,23 @@ function mount(): void {
       );
       if (matched && state.selectedSessionId !== matched.conversationId) {
         state.selectedSessionId = matched.conversationId;
+        resetSessionRequestViewState();
         hoveredSparkIdx = null;
         hoveredDotIdx = null;
         const focusEl = root.querySelector<HTMLElement>('[data-focus-zone]');
         if (focusEl) {
           focusEl.innerHTML = renderWideFocusSession(payload, state);
         }
+        const reqZoneEl = root.querySelector<HTMLElement>('[data-wide-requests-zone]');
+        if (reqZoneEl) {
+          reqZoneEl.innerHTML = renderWideSessionRequests(payload, state);
+        }
         const speedEl = root.querySelector<HTMLElement>('[data-output-speed-zone]');
         if (speedEl) {
           speedEl.outerHTML = renderOutputSpeedSection(payload, state, true);
+        }
+        if (state.wideRequestsExpanded) {
+          ensureFocusedSessionRequestsLoaded();
         }
       }
       const { tbodyHtml, countText } = renderSessionsTableBody(
@@ -1088,11 +1475,18 @@ function mount(): void {
     const filtered = exactMatch ? [exactMatch] : filterSessions(payload, target.value, false);
     const chosen = exactMatch ?? (filtered.length === 1 ? filtered[0] : null);
     if (chosen) {
+      const prevFocusedId = resolveFocusedSession(payload, state.selectedSessionId).session?.conversationId ?? null;
       state.selectedSessionId = chosen.conversationId;
       state.auxPickerOpen = false;
       state.sessionsExpanded = false;
       state.narrowSessionQuery = '';
+      if (prevFocusedId !== chosen.conversationId) {
+        resetSessionRequestViewState();
+      }
       render();
+      if (isActiveRequestsExpanded()) {
+        ensureFocusedSessionRequestsLoaded();
+      }
     }
   });
 
@@ -1111,6 +1505,9 @@ function mount(): void {
       state.viewportWidth = nextWidth;
       if (payload && payload.viewMode === 'dashboard' && wasWide !== isWide) {
         render();
+        if (isActiveRequestsExpanded()) {
+          ensureFocusedSessionRequestsLoaded({ silent: true });
+        }
       }
       if (expandedFromHidden) {
         triggerResumeRefresh();
@@ -1139,6 +1536,10 @@ function mount(): void {
       if (ctx?.locale && !payload) {
         fallbackLang = inferLanguageFromLocale(ctx.locale);
         render();
+      }
+
+      if (isActiveRequestsExpanded()) {
+        ensureFocusedSessionRequestsLoaded({ silent: true });
       }
 
       if (!payload && hasServerTools) {

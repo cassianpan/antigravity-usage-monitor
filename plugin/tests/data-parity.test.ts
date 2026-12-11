@@ -31,6 +31,7 @@ function buildSampleXmlPlist(opts: {
   cnyRate?: number;
   savedFullWeekCostUSD?: number;
   savedFullWeekTokens?: number;
+  showCollapsedPeakCost?: boolean;
 }): string {
   const entries: string[] = [];
   if (opts.billingDay !== undefined) {
@@ -55,6 +56,11 @@ function buildSampleXmlPlist(opts: {
   if (opts.savedFullWeekTokens !== undefined) {
     entries.push(
       `  <key>quota.savedFullWeekTokens</key>\n  <integer>${opts.savedFullWeekTokens}</integer>`,
+    );
+  }
+  if (opts.showCollapsedPeakCost !== undefined) {
+    entries.push(
+      `  <key>plugin.showCollapsedPeakCost</key>\n  <${opts.showCollapsedPeakCost ? 'true' : 'false'}/>`,
     );
   }
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -249,6 +255,114 @@ test('PreferencesStore inherits macOS defaults, tracks explicit overrides, suppo
     assert.equal(unified.language, 'zh');
     assert.equal(unified.currency, 'CNY');
     assert.equal(unified.cnyRate, 6.65);
+    assert.equal(unified.showCollapsedPeakCost, true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('showCollapsedPeakCost parses boolean and 1/0 from macOS plist, live-follows macOS app, and falls back on non-macOS & legacy preferences', () => {
+  // 1. parseMacAppDefaultsObject handles boolean, 1/0, invalid values, and preserves all-null -> null
+  assert.equal(parseMacAppDefaultsObject({ 'plugin.showCollapsedPeakCost': 'true' }), null);
+  assert.equal(parseMacAppDefaultsObject({ 'plugin.showCollapsedPeakCost': 2 }), null);
+  assert.equal(parseMacAppDefaultsObject({}), null);
+
+  const onlyFalse = parseMacAppDefaultsObject({ 'plugin.showCollapsedPeakCost': false });
+  assert.ok(onlyFalse);
+  assert.equal(onlyFalse.showCollapsedPeakCost, false);
+
+  const onlyZero = parseMacAppDefaultsObject({ 'plugin.showCollapsedPeakCost': 0 });
+  assert.ok(onlyZero);
+  assert.equal(onlyZero.showCollapsedPeakCost, false);
+
+  const onlyOne = parseMacAppDefaultsObject({ 'plugin.showCollapsedPeakCost': 1 });
+  assert.ok(onlyOne);
+  assert.equal(onlyOne.showCollapsedPeakCost, true);
+
+  const root = makeTempDir('aum-peak-pref-');
+  try {
+    // 2. macOS plist XML <false/> / <true/> parsing
+    if (process.platform === 'darwin') {
+      clearMacAppDefaultsCache();
+      const plistPath = path.join(root, 'peak-flag.plist');
+      fs.writeFileSync(
+        plistPath,
+        buildSampleXmlPlist({ showCollapsedPeakCost: false }),
+        'utf8',
+      );
+      const loadedFalse = readMacAppDefaults(plistPath);
+      assert.ok(loadedFalse);
+      assert.equal(loadedFalse.showCollapsedPeakCost, false);
+
+      clearMacAppDefaultsCache();
+      fs.writeFileSync(
+        plistPath,
+        buildSampleXmlPlist({ showCollapsedPeakCost: true }),
+        'utf8',
+      );
+      const loadedTrue = readMacAppDefaults(plistPath);
+      assert.ok(loadedTrue);
+      assert.equal(loadedTrue.showCollapsedPeakCost, true);
+    }
+
+    // 3. macOS live-following wins immediately over plugin-stored value
+    let macFlag: boolean | null = null;
+    const macPrefsPath = path.join(root, 'mac-prefs.json');
+    const macStore = new PreferencesStore(macPrefsPath, {
+      platform: 'darwin',
+      macDefaultsReader: () => ({
+        billingDay: 15,
+        currency: 'USD',
+        language: 'zh',
+        cnyRate: 7.2,
+        savedFullWeekCostUSD: null,
+        savedFullWeekTokens: null,
+        showCollapsedPeakCost: macFlag,
+      }),
+    });
+    assert.equal(macStore.load().showCollapsedPeakCost, true);
+    macStore.update({ showCollapsedPeakCost: true });
+    macFlag = false;
+    assert.equal(macStore.load().showCollapsedPeakCost, false);
+    macFlag = true;
+    assert.equal(macStore.load().showCollapsedPeakCost, true);
+
+    // 4. Non-macOS persists plugin preference across reloads
+    const linuxPrefsPath = path.join(root, 'linux-prefs.json');
+    const linuxStore = new PreferencesStore(linuxPrefsPath, {
+      platform: 'linux',
+      macDefaultsReader: () => null,
+    });
+    assert.equal(linuxStore.load().showCollapsedPeakCost, true);
+    assert.equal(linuxStore.update({ showCollapsedPeakCost: false }).showCollapsedPeakCost, false);
+
+    const linuxReloaded = new PreferencesStore(linuxPrefsPath, {
+      platform: 'linux',
+      macDefaultsReader: () => null,
+    });
+    assert.equal(linuxReloaded.load().showCollapsedPeakCost, false);
+    assert.equal(linuxReloaded.update({ showCollapsedPeakCost: true }).showCollapsedPeakCost, true);
+
+    // 5. Legacy preferences.json missing showCollapsedPeakCost defaults to true
+    const legacyPath = path.join(root, 'legacy-no-peak.json');
+    fs.writeFileSync(
+      legacyPath,
+      JSON.stringify({
+        version: 1,
+        updatedAt: '2026-12-01T00:00:00Z',
+        language: 'en',
+        currency: 'USD',
+        billingDay: 0,
+        cnyRate: 7.2,
+        collapsedSections: [],
+      }),
+      'utf8',
+    );
+    const legacyStore = new PreferencesStore(legacyPath, {
+      platform: 'linux',
+      macDefaultsReader: () => null,
+    });
+    assert.equal(legacyStore.load().showCollapsedPeakCost, true);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

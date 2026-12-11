@@ -969,8 +969,8 @@ struct SettingsView: View {
                         .foregroundStyle(statusColor)
 
                     Text(zh
-                         ? "侧边栏全屏看板与对话查询；Antigravity 运行中安装或卸载后，按 ⌘R（View → Reload）即可刷新侧边栏入口"
-                         : "Sidebar dashboard and in-chat queries. Press ⌘R (View → Reload) in Antigravity to refresh sidebar entries.")
+                         ? "侧边栏与全屏看板、单次请求明细与对话查询；安装或更新后自动通过 agy CLI 触发热重载"
+                         : "Sidebar & full dashboard, per-request details, and chat queries. Hot-reloads via agy CLI after install or update.")
                         .font(.system(size: 10.5))
                         .foregroundStyle(Palette.tertiary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1087,6 +1087,30 @@ struct SettingsView: View {
                     .foregroundStyle(store.pluginFeedbackIsError ? Palette.critical : Palette.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(zh ? "折叠时显示最贵单次金额" : "Show peak request cost when collapsed")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Palette.text)
+                    Text(zh
+                         ? "在插件单次请求明细折叠条上显示当前会话最贵一次请求的费用"
+                         : "Display the single most expensive request cost on the collapsed requests bar")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Palette.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 10)
+                Toggle(
+                    zh ? "折叠时显示最贵单次金额" : "Show peak request cost when collapsed",
+                    isOn: $preferences.showCollapsedPeakCost
+                )
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .tint(Palette.accent)
+            }
+            .padding(.top, 2)
         }
     }
 

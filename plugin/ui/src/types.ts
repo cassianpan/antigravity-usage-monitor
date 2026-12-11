@@ -27,6 +27,7 @@ export interface PreferencesPayload {
   collapsedSections?: CollapsibleSectionId[];
   billingDaySource?: BillingDaySource;
   macAppBillingDay?: number;
+  showCollapsedPeakCost?: boolean;
 }
 
 export interface QuotaBucketPayload {
@@ -138,6 +139,65 @@ export interface SessionOutputSpeedPayload {
   exactSampleCount: number;
 }
 
+export interface SessionContextSummaryPayload {
+  currentTokens: number;
+  contextWindowTokens: number;
+  peakContextTokens: number;
+  latestCacheReadTokens: number;
+  latestUncachedInputTokens: number;
+  latestThinkingTokens: number;
+  latestReplyTokens: number;
+  compactionCount: number;
+}
+
+export interface SessionPeakRequestSummaryPayload {
+  turnIndex: number;
+  timestampMs: number;
+  model: string;
+  displayModel: string;
+  estimatedCostUSD: number;
+  uncachedInputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  thinkingTokens?: number;
+  shareOfSessionCost: number;
+}
+
+export interface SessionRequestItemPayload {
+  turnIndex: number;
+  timestampMs: number;
+  model: string;
+  displayModel: string;
+  uncachedInputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  thinkingTokens?: number;
+  replyTokens: number;
+  contextTokens: number;
+  cacheHitRate: number;
+  estimatedCostUSD: number;
+  cacheSavingsUSD: number;
+  isUnpriced: boolean;
+  ttftMs?: number;
+  streamingMs?: number;
+  tokensPerSec?: number;
+  isPeakCost: boolean;
+  compactionFromTokens?: number;
+  compactionToTokens?: number;
+}
+
+export interface SessionRequestsPayload {
+  schemaVersion: 1;
+  conversationId: string;
+  shortId: string;
+  title: string;
+  totalCount: number;
+  estimatedCostUSD: number;
+  compactionCount: number;
+  peakTurnIndex: number | null;
+  requests: SessionRequestItemPayload[];
+}
+
 export type SessionSource = 'desktop' | 'cli';
 
 export interface SessionUsagePayload {
@@ -164,6 +224,8 @@ export interface SessionUsagePayload {
   isRunning: boolean;
   subagentCount: number;
   outputSpeed?: SessionOutputSpeedPayload | null;
+  contextSummary?: SessionContextSummaryPayload | null;
+  peakRequest?: SessionPeakRequestSummaryPayload | null;
 }
 
 export interface RunningAgentsPayload {
@@ -192,6 +254,19 @@ export interface DashboardPayload {
   runningAgents: RunningAgentsPayload;
 }
 
+export type RequestFilterMode = 'all' | 'top5' | 'compactions';
+
+export type AuxRequestListMode = 'top5' | 'compactions';
+
+export type RequestSortKey = 'turn' | 'input' | 'cache' | 'output' | 'cost';
+
+export interface SessionRequestsCacheEntry {
+  cacheKey: string;
+  loading: boolean;
+  error: string | null;
+  data: SessionRequestsPayload | null;
+}
+
 export interface UIState {
   period: PeriodKey;
   sessionQuery: string;
@@ -206,6 +281,14 @@ export interface UIState {
   sessionsExpanded: boolean;
   collapsedSections: Set<CollapsibleSectionId>;
   expandedUnusedQuotaGroups: Set<string>;
+  wideRequestsExpanded: boolean;
+  auxRequestsExpanded: boolean;
+  requestFilterMode: RequestFilterMode;
+  auxRequestListMode: AuxRequestListMode;
+  requestSortBy: RequestSortKey;
+  requestSortDir: SortDirection;
+  selectedRequestTurn: number | null;
+  requestsByConversationId: Record<string, SessionRequestsCacheEntry>;
   isLoading: boolean;
   isRefreshing: boolean;
   isSavingPref: boolean;

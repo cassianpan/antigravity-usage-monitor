@@ -13,6 +13,7 @@ import {
   safeFinite,
 } from './format';
 import type {
+  AuxRequestListMode,
   CollapsibleSectionId,
   Currency,
   DailyTrendPointPayload,
@@ -23,7 +24,11 @@ import type {
   PeriodKey,
   PeriodSummaryPayload,
   QuotaBucketPayload,
+  RequestFilterMode,
+  RequestSortKey,
+  SessionContextSummaryPayload,
   SessionOutputSpeedPayload,
+  SessionRequestItemPayload,
   SessionSortKey,
   SessionUsagePayload,
   SortDirection,
@@ -160,6 +165,14 @@ export function createInitialUIState(viewportWidth = 400): UIState {
     sessionsExpanded: false,
     collapsedSections: new Set<CollapsibleSectionId>(),
     expandedUnusedQuotaGroups: new Set<string>(),
+    wideRequestsExpanded: false,
+    auxRequestsExpanded: false,
+    requestFilterMode: 'all',
+    auxRequestListMode: 'top5',
+    requestSortBy: 'turn',
+    requestSortDir: 'desc',
+    selectedRequestTurn: null,
+    requestsByConversationId: {},
     isLoading: true,
     isRefreshing: false,
     isSavingPref: false,
@@ -1244,7 +1257,9 @@ function renderNarrowCurrentSessionSection(
         <div class="cache-bar-track">
           <div class="cache-bar-fill" style="width:${(cacheRateFrac * 100).toFixed(1)}%"></div>
         </div>
-      </div>`;
+      </div>
+      ${renderSessionContextBlock(s.contextSummary, lang, 'narrow')}
+      ${renderNarrowSessionRequests(payload, state, s)}`;
 
   return `<section class="section${collapsed ? ' is-collapsed' : ''}" data-section="sessions">
     <div class="section-head">
@@ -1405,7 +1420,884 @@ export function renderWideFocusSession(
         </div>
         <span class="focus-hit-right">${escapeHtml(zh ? '缓存命中率' : 'Cache hit')}<strong class="mono">${escapeHtml(cacheRateStr)}</strong></span>
       </div>
-    </div>`;
+    </div>
+    ${renderSessionContextBlock(sel.contextSummary, lang, 'wide')}`;
+}
+
+export function computeSessionRequestsCacheKey(session: SessionUsagePayload): string {
+  const turns = Math.max(0, Math.round(safeFinite(session.turnCount)));
+  const costMicro = Math.round(safeFinite(session.estimatedCostUSD) * 1_000_000);
+  const totalTok = Math.round(safeFinite(session.totalTokens));
+  const thinkTok = Math.round(safeFinite(session.thinkingTokens ?? 0));
+  const exactSamples = Math.round(safeFinite(session.outputSpeed?.exactSampleCount ?? 0));
+  const avgTtft = Math.round(safeFinite(session.outputSpeed?.averageTtftMs ?? 0));
+  const peakTurn = Math.round(safeFinite(session.peakRequest?.turnIndex ?? 0));
+  const peakCostMicro = Math.round(safeFinite(session.peakRequest?.estimatedCostUSD ?? 0) * 1_000_000);
+  const compCount = Math.round(safeFinite(session.contextSummary?.compactionCount ?? 0));
+  const curCtx = Math.round(safeFinite(session.contextSummary?.currentTokens ?? 0));
+  const peakCtx = Math.round(safeFinite(session.contextSummary?.peakContextTokens ?? 0));
+  return [
+    session.conversationId,
+    turns,
+    String(session.lastUpdatedAt ?? ''),
+    session.primaryModel,
+    costMicro,
+    totalTok,
+    thinkTok,
+    exactSamples,
+    avgTtft,
+    peakTurn,
+    peakCostMicro,
+    compCount,
+    curCtx,
+    peakCtx,
+  ].join(':');
+}
+
+function isCompactionRequest(item: SessionRequestItemPayload): boolean {
+  return (
+    typeof item.compactionFromTokens === 'number' &&
+    Number.isFinite(item.compactionFromTokens) &&
+    typeof item.compactionToTokens === 'number' &&
+    Number.isFinite(item.compactionToTokens)
+  );
+}
+
+function formatContextWindowTokens(tokens: number): string {
+  const safe = Math.max(0, Math.round(safeFinite(tokens, 0)));
+  if (safe >= 1_000_000) {
+    const m = safe / 1_000_000;
+    return Number.isInteger(m) ? `${m}M` : `${Number(m.toFixed(2))}M`;
+  }
+  if (safe >= 1_000) {
+    const k = safe / 1_000;
+    return Number.isInteger(k) ? `${k}K` : `${Number(k.toFixed(1))}K`;
+  }
+  return `${safe}`;
+}
+
+function formatRequestTokens(tokens: number): string {
+  const safe = Math.max(0, Math.trunc(safeFinite(tokens, 0)));
+  if (safe >= 1_000_000) {
+    return `${(safe / 1_000_000).toFixed(2)}M`;
+  }
+  if (safe >= 10_000) {
+    return `${Math.round(safe / 1_000)}K`;
+  }
+  if (safe >= 1_000) {
+    return `${(safe / 1_000).toFixed(1)}K`;
+  }
+  return `${safe}`;
+}
+
+function formatClockHHMMSS(timestampMs: number, includeDate = false): string {
+  if (!Number.isFinite(timestampMs) || timestampMs <= 0) {
+    return '--:--:--';
+  }
+  const d = new Date(timestampMs);
+  if (Number.isNaN(d.getTime())) {
+    return '--:--:--';
+  }
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  if (!includeDate) {
+    return `${hh}:${mm}:${ss}`;
+  }
+  const mo = String(d.getMonth() + 1).padStart(2, '0');
+  const da = String(d.getDate()).padStart(2, '0');
+  return `${mo}/${da} ${hh}:${mm}`;
+}
+
+function requestsSpanMultipleDays(requests: SessionRequestItemPayload[]): boolean {
+  if (requests.length < 2) {
+    return false;
+  }
+  let firstDay: string | null = null;
+  for (const r of requests) {
+    if (!Number.isFinite(r.timestampMs) || r.timestampMs <= 0) {
+      continue;
+    }
+    const day = new Date(r.timestampMs).toDateString();
+    if (firstDay === null) {
+      firstDay = day;
+    } else if (day !== firstDay) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function compareByCostDesc(a: SessionRequestItemPayload, b: SessionRequestItemPayload): number {
+  const costDiff = safeFinite(b.estimatedCostUSD) - safeFinite(a.estimatedCostUSD);
+  if (Math.abs(costDiff) > 1e-9) {
+    return costDiff;
+  }
+  const ctxDiff = safeFinite(b.contextTokens) - safeFinite(a.contextTokens);
+  if (Math.abs(ctxDiff) > 1e-9) {
+    return ctxDiff;
+  }
+  return safeFinite(b.turnIndex) - safeFinite(a.turnIndex);
+}
+
+export function getVisibleWideRequests(
+  requests: SessionRequestItemPayload[],
+  filterMode: RequestFilterMode,
+  sortBy: RequestSortKey,
+  sortDir: SortDirection,
+): SessionRequestItemPayload[] {
+  if (requests.length === 0) {
+    return [];
+  }
+  if (filterMode === 'top5') {
+    return requests.slice().sort(compareByCostDesc).slice(0, 5);
+  }
+  const hasCompactions = requests.some(isCompactionRequest);
+  const list =
+    filterMode === 'compactions' && hasCompactions
+      ? requests.filter(isCompactionRequest)
+      : requests.slice();
+  const dir = sortDir === 'asc' ? 1 : -1;
+  return list.sort((a, b) => {
+    let diff = 0;
+    switch (sortBy) {
+      case 'input':
+        diff = safeFinite(a.uncachedInputTokens) - safeFinite(b.uncachedInputTokens);
+        break;
+      case 'cache':
+        diff = safeFinite(a.cacheReadTokens) - safeFinite(b.cacheReadTokens);
+        break;
+      case 'output':
+        diff = safeFinite(a.outputTokens) - safeFinite(b.outputTokens);
+        break;
+      case 'cost':
+        diff = safeFinite(a.estimatedCostUSD) - safeFinite(b.estimatedCostUSD);
+        break;
+      case 'turn':
+      default:
+        diff = safeFinite(a.turnIndex) - safeFinite(b.turnIndex);
+        break;
+    }
+    if (Math.abs(diff) > 1e-9) {
+      return diff * dir;
+    }
+    return (safeFinite(a.turnIndex) - safeFinite(b.turnIndex)) * dir;
+  });
+}
+
+export function getVisibleAuxRequests(
+  requests: SessionRequestItemPayload[],
+  mode: AuxRequestListMode,
+): SessionRequestItemPayload[] {
+  if (requests.length === 0) {
+    return [];
+  }
+  const compactions = requests.filter(isCompactionRequest);
+  if (mode === 'compactions' && compactions.length > 0) {
+    return compactions;
+  }
+  return requests.slice().sort(compareByCostDesc).slice(0, 5);
+}
+
+function renderSessionContextBlock(
+  ctx: SessionContextSummaryPayload | null | undefined,
+  lang: Language,
+  variant: 'wide' | 'narrow',
+): string {
+  if (!ctx || safeFinite(ctx.currentTokens) <= 0) {
+    return '';
+  }
+  const zh = lang === 'zh';
+  const current = Math.max(0, safeFinite(ctx.currentTokens));
+  const windowTok = Math.max(1, safeFinite(ctx.contextWindowTokens, 1_000_000));
+  const peak = Math.max(0, safeFinite(ctx.peakContextTokens));
+  const cache = Math.max(0, safeFinite(ctx.latestCacheReadTokens));
+  const input = Math.max(0, safeFinite(ctx.latestUncachedInputTokens));
+  const thinking = Math.max(0, safeFinite(ctx.latestThinkingTokens));
+  const reply = Math.max(0, safeFinite(ctx.latestReplyTokens));
+  const compCount = Math.max(0, Math.round(safeFinite(ctx.compactionCount)));
+
+  const usedFrac = clamp01(current / windowTok);
+  const usedPct = usedFrac * 100;
+  const fillWidthPct = Math.min(100, Math.max(usedPct, 2));
+  const peakPct = clamp01(peak / windowTok) * 100;
+  const remaining = Math.max(0, windowTok - current);
+
+  const partSum = cache + input + thinking + reply;
+  const cacheShare = partSum > 0 ? (cache / partSum) * 100 : 0;
+  const inputShare = partSum > 0 ? (input / partSum) * 100 : 0;
+  const thinkingShare = partSum > 0 ? (thinking / partSum) * 100 : 0;
+  const replyShare = partSum > 0 ? (reply / partSum) * 100 : 0;
+
+  const currentStr = formatRequestTokens(current);
+  const windowStr = formatContextWindowTokens(windowTok);
+  const peakStr = formatRequestTokens(peak);
+  const freeStr = formatRequestTokens(remaining);
+
+  const titleLabel =
+    variant === 'wide'
+      ? zh
+        ? '当前上下文'
+        : 'Current context'
+      : zh
+        ? '上下文'
+        : 'Context';
+  const compAction = variant === 'wide' ? 'wide-open-compactions' : 'aux-open-compactions';
+  const compHtml =
+    compCount > 0
+      ? `<button type="button" class="ctx-compact-btn" data-action="${compAction}">${escapeHtml(
+          zh ? `已压缩 ${compCount} 次` : `Compacted ${compCount}×`,
+        )}</button>`
+      : `<span class="ctx-uncompacted">${escapeHtml(zh ? '未压缩' : 'No compactions')}</span>`;
+
+  const peakSuffix =
+    peak > 0 ? ` · ${zh ? '峰值' : 'Peak'} ${peakStr}` : '';
+  const rightStatsText =
+    variant === 'wide'
+      ? ` / ${windowStr} (${usedPct.toFixed(1)}%)${peakSuffix}`
+      : ` / ${windowStr}${peakSuffix}`;
+
+  const barTitle = zh
+    ? `当前占用 ${currentStr} / ${windowStr}（${usedPct.toFixed(1)}%）${peak > 0 ? `，本会话峰值 ${peakStr}` : ''}`
+    : `Current ${currentStr} / ${windowStr} (${usedPct.toFixed(1)}%)${peak > 0 ? `, session peak ${peakStr}` : ''}`;
+
+  const parts = [
+    {
+      cls: 'cache',
+      label: zh ? '历史缓存' : 'Cache',
+      tokens: cache,
+      share: cacheShare,
+      minWidth: '',
+    },
+    {
+      cls: 'input',
+      label: zh ? '新增输入' : 'New input',
+      tokens: input,
+      share: inputShare,
+      minWidth: ';min-width:2px',
+    },
+    {
+      cls: 'thinking',
+      label: zh ? '思考过程' : 'Thinking',
+      tokens: thinking,
+      share: thinkingShare,
+      minWidth: ';min-width:2px',
+    },
+    {
+      cls: 'reply',
+      label: zh ? '模型回复' : 'Reply',
+      tokens: reply,
+      share: replyShare,
+      minWidth: ';min-width:2px',
+    },
+  ];
+
+  const segmentsHtml = parts
+    .filter((p) => p.tokens > 0)
+    .map(
+      (p) =>
+        `<div class="ctx-seg-${p.cls}" style="width:${p.share.toFixed(1)}%${p.minWidth}" title="${escapeHtml(
+          `${p.label} ${formatRequestTokens(p.tokens)} (${p.share.toFixed(1)}%)`,
+        )}"></div>`,
+    )
+    .join('');
+
+  const peakMarkerHtml =
+    peak > 0
+      ? `<div class="ctx-peak-marker" style="left:${peakPct.toFixed(1)}%" title="${escapeHtml(
+          `${zh ? '本会话峰值' : 'Session peak'} ${peakStr}`,
+        )}"></div>`
+      : '';
+
+  const legendHtml =
+    variant === 'wide'
+      ? `<div class="ctx-legend-wide">
+          <div class="ctx-legend-items">
+            ${parts
+              .map(
+                (p) => `<span class="ctx-legend-item">
+                  <span class="ctx-swatch ${p.cls}" aria-hidden="true"></span>
+                  <span>${escapeHtml(p.label)}</span>
+                  <strong class="mono">${escapeHtml(formatRequestTokens(p.tokens))}</strong>
+                  <span class="mono">${p.share.toFixed(1)}%</span>
+                </span>`,
+              )
+              .join('')}
+          </div>
+          <span class="ctx-free mono">${escapeHtml(
+            zh ? `剩余 ${freeStr}` : `Free ${freeStr}`,
+          )}</span>
+        </div>`
+      : `<div class="ctx-legend-narrow">
+          ${parts
+            .map(
+              (p) => `<div class="ctx-narrow-item">
+                <span class="ctx-narrow-label">
+                  <span class="ctx-swatch ${p.cls}" aria-hidden="true"></span>
+                  <span class="truncate">${escapeHtml(p.label)}</span>
+                </span>
+                <span class="ctx-narrow-val mono">${escapeHtml(formatRequestTokens(p.tokens))}<span class="ctx-narrow-pct">${(
+                p.share >= 10 ? p.share.toFixed(0) : p.share.toFixed(1)
+              )}%</span></span>
+              </div>`,
+            )
+            .join('')}
+        </div>`;
+
+  return `<div class="ctx-block ctx-block-${variant}" data-context-summary="${variant}">
+    <div class="ctx-head">
+      <div class="ctx-head-left">
+        <span class="ctx-label">${escapeHtml(titleLabel)}</span>
+        ${compHtml}
+      </div>
+      <span class="ctx-nums mono"><strong>${escapeHtml(currentStr)}</strong><span>${escapeHtml(rightStatsText)}</span></span>
+    </div>
+    <div class="ctx-bar-wrap" role="img" aria-label="${escapeHtml(barTitle)}" title="${escapeHtml(barTitle)}">
+      <div class="ctx-bar-track">
+        <div class="ctx-seg-group" style="width:${fillWidthPct.toFixed(1)}%">${segmentsHtml}</div>
+      </div>
+      ${peakMarkerHtml}
+    </div>
+    ${legendHtml}
+  </div>`;
+}
+
+function renderRequestSortHeaderButton(
+  col: RequestSortKey,
+  label: string,
+  activeCol: RequestSortKey,
+  activeDir: SortDirection,
+): string {
+  const active = activeCol === col;
+  const arrow = active
+    ? `<span class="sort-arrow">${activeDir === 'desc' ? SORT_DESC_SVG : SORT_ASC_SVG}</span>`
+    : '';
+  return `<button type="button" class="sort-th-btn${active ? ' active' : ''}" data-action="sort-requests" data-sort-by="${col}" aria-sort="${
+    active ? (activeDir === 'desc' ? 'descending' : 'ascending') : 'none'
+  }">${escapeHtml(label)}${arrow}</button>`;
+}
+
+function findPeakRequestItem(
+  requests: SessionRequestItemPayload[],
+  peakTurnIndex: number | null,
+): SessionRequestItemPayload | null {
+  const flagged = requests.find((r) => r.isPeakCost);
+  if (flagged) {
+    return flagged;
+  }
+  if (peakTurnIndex !== null) {
+    const byTurn = requests.find((r) => r.turnIndex === peakTurnIndex);
+    if (byTurn) {
+      return byTurn;
+    }
+  }
+  return null;
+}
+
+export function renderWideSessionRequests(
+  payload: DashboardPayload,
+  state: UIState,
+): string {
+  const lang = payload.preferences.language;
+  const zh = lang === 'zh';
+  const currency = payload.preferences.currency;
+  const cnyRate = payload.preferences.cnyRate;
+  const { session: sel } = resolveFocusedSession(payload, state.selectedSessionId);
+  if (!sel) {
+    return '';
+  }
+
+  const turns = Math.max(0, Math.round(safeFinite(sel.turnCount)));
+  const entry = state.requestsByConversationId[sel.conversationId];
+  const data = entry?.data ?? null;
+  const displayCount = data ? Math.max(data.totalCount, data.requests.length) : turns;
+  const expanded = state.wideRequestsExpanded;
+
+  if (displayCount === 0 && !sel.peakRequest && !expanded) {
+    return '';
+  }
+
+  const showCollapsedPeak =
+    !expanded &&
+    payload.preferences.showCollapsedPeakCost !== false &&
+    sel.peakRequest !== null &&
+    sel.peakRequest !== undefined &&
+    safeFinite(sel.peakRequest.estimatedCostUSD) > 0;
+
+  const collapsedPeakHtml = showCollapsedPeak
+    ? `<span class="collapsed-summary mono"><button type="button" class="req-peak-link" data-action="wide-open-peak" data-turn="${Math.round(
+        safeFinite(sel.peakRequest!.turnIndex),
+      )}">${escapeHtml(
+        zh
+          ? `最贵 ${formatMoney(sel.peakRequest!.estimatedCostUSD, currency, cnyRate)} (#${Math.round(
+              safeFinite(sel.peakRequest!.turnIndex),
+            )})`
+          : `Peak ${formatMoney(sel.peakRequest!.estimatedCostUSD, currency, cnyRate)} (#${Math.round(
+              safeFinite(sel.peakRequest!.turnIndex),
+            )})`,
+      )}</button></span>`
+    : '';
+
+  let bodyHtml = '';
+  if (expanded) {
+    if (!data && entry?.error) {
+      bodyHtml = `<div class="req-drawer-body" data-wide-requests-body>
+        <div class="req-state-bar is-error">
+          <span>${escapeHtml(
+            zh ? `加载单次请求明细失败：${entry.error}` : `Failed to load request details: ${entry.error}`,
+          )}</span>
+          <button type="button" class="mini-btn" data-action="retry-session-requests">${escapeHtml(
+            zh ? '重试' : 'Retry',
+          )}</button>
+        </div>
+      </div>`;
+    } else if (!data) {
+      bodyHtml = `<div class="req-drawer-body" data-wide-requests-body>
+        <div class="req-state-bar">
+          <span class="req-loading-label"><span class="pulse-dot"></span><span>${escapeHtml(
+            zh ? '正在加载单次请求明细…' : 'Loading request details…',
+          )}</span></span>
+        </div>
+      </div>`;
+    } else if (data.requests.length === 0) {
+      bodyHtml = `<div class="req-drawer-body" data-wide-requests-body>
+        <div class="req-state-bar">
+          <span>${escapeHtml(
+            zh ? '该会话暂无单次请求记录' : 'No individual requests recorded for this session',
+          )}</span>
+        </div>
+      </div>`;
+    } else {
+      const reqs = data.requests;
+      const compCount = reqs.filter(isCompactionRequest).length;
+      const peakItem = findPeakRequestItem(reqs, data.peakTurnIndex);
+      const effectiveFilter: RequestFilterMode =
+        state.requestFilterMode === 'compactions' && compCount === 0
+          ? 'all'
+          : state.requestFilterMode;
+      const rows = getVisibleWideRequests(
+        reqs,
+        effectiveFilter,
+        state.requestSortBy,
+        state.requestSortDir,
+      );
+      const multiDay = requestsSpanMultipleDays(reqs);
+
+      const activeSortCol: RequestSortKey =
+        effectiveFilter === 'top5' ? 'cost' : state.requestSortBy;
+      const activeSortDir: SortDirection =
+        effectiveFilter === 'top5' ? 'desc' : state.requestSortDir;
+
+      const peakShare =
+        peakItem && sel.peakRequest && sel.peakRequest.turnIndex === peakItem.turnIndex && Number.isFinite(sel.peakRequest.shareOfSessionCost)
+          ? clamp01(sel.peakRequest.shareOfSessionCost)
+          : peakItem && safeFinite(data.estimatedCostUSD) > 0
+            ? clamp01(safeFinite(peakItem.estimatedCostUSD) / safeFinite(data.estimatedCostUSD))
+            : 0;
+
+      const toolbarLeftHtml =
+        peakItem && !peakItem.isUnpriced && safeFinite(peakItem.estimatedCostUSD) > 0
+          ? `<button type="button" class="req-peak-jump" data-action="wide-jump-peak" data-turn="${Math.max(
+              0,
+              Math.round(safeFinite(peakItem.turnIndex)),
+            )}">
+              <span class="req-badge req-badge-peak">${escapeHtml(zh ? '最贵单次' : 'Peak')}</span>
+              <span class="mono req-peak-turn">#${Math.max(
+                0,
+                Math.round(safeFinite(peakItem.turnIndex)),
+              )}</span>
+              <span class="mono req-peak-cost">${escapeHtml(
+                formatMoney(peakItem.estimatedCostUSD, currency, cnyRate),
+              )}</span>
+              <span class="req-peak-share">${escapeHtml(
+                zh
+                  ? `占 ${(peakShare * 100).toFixed(1)}%`
+                  : `${(peakShare * 100).toFixed(1)}% of session`,
+              )}</span>
+            </button>`
+          : `<span class="subtle mono">${escapeHtml(
+              zh ? `共 ${reqs.length} 次请求` : `${reqs.length} requests`,
+            )}</span>`;
+
+      const filterDefs: Array<[RequestFilterMode, string]> = [
+        ['all', zh ? `全部 (${reqs.length})` : `All (${reqs.length})`],
+        ['top5', zh ? '最贵 Top 5' : 'Top 5 cost'],
+      ];
+      if (compCount > 0) {
+        filterDefs.push([
+          'compactions',
+          zh ? `压缩 (${compCount})` : `Compacted (${compCount})`,
+        ]);
+      }
+
+      const filtersHtml = `<div class="req-pills" role="group" aria-label="${escapeHtml(
+        zh ? '请求筛选' : 'Filter requests',
+      )}">${filterDefs
+        .map(
+          ([key, label]) =>
+            `<button type="button" class="req-pill${effectiveFilter === key ? ' active' : ''}" data-action="set-request-filter" data-filter="${key}" aria-pressed="${effectiveFilter === key}">${escapeHtml(
+              label,
+            )}</button>`,
+        )
+        .join('')}</div>`;
+
+      const staleErrorHtml = entry?.error
+        ? `<div class="req-state-bar is-error">
+            <span>${escapeHtml(
+              zh ? `刷新失败（当前显示旧数据）：${entry.error}` : `Refresh failed (showing cached data): ${entry.error}`,
+            )}</span>
+            <button type="button" class="mini-btn" data-action="retry-session-requests">${escapeHtml(
+              zh ? '重试' : 'Retry',
+            )}</button>
+          </div>`
+        : '';
+
+      const selReq =
+        (state.selectedRequestTurn !== null
+          ? rows.find((r) => r.turnIndex === state.selectedRequestTurn)
+          : undefined) ??
+        (peakItem && rows.some((r) => r.turnIndex === peakItem.turnIndex)
+          ? peakItem
+          : undefined) ??
+        rows[0] ??
+        null;
+
+      const rowsHtml = rows
+        .map((r) => {
+          const turnIdx = Math.max(0, Math.round(safeFinite(r.turnIndex)));
+          const isPeak = r.isPeakCost;
+          const isComp = isCompactionRequest(r);
+          const isSel = selReq !== null && r.turnIndex === selReq.turnIndex;
+          const rowClasses = [
+            isSel ? 'is-selected' : '',
+            !isSel && isPeak ? 'is-peak' : '',
+            !isSel && !isPeak && isComp ? 'is-compact' : '',
+          ]
+            .filter(Boolean)
+            .join(' ');
+          const modelLabel = r.displayModel || r.model;
+          const cachePct = Math.round(clamp01(r.cacheHitRate) * 100);
+          const costHtml = r.isUnpriced
+            ? `<span class="subtle">${escapeHtml(zh ? '未定价' : 'Unpriced')}</span>`
+            : `<span class="${isPeak ? 'req-cost-peak' : ''}">${escapeHtml(
+                formatMoney(r.estimatedCostUSD, currency, cnyRate),
+              )}</span>`;
+          return `<tr class="${rowClasses}" data-action="select-request" data-turn="${turnIdx}" data-req-row="${turnIdx}">
+            <td class="req-col-turn mono">
+              <span class="req-turn-cell">
+                <span class="req-turn-num">#${turnIdx}</span>
+                <span class="req-turn-time">${escapeHtml(formatClockHHMMSS(r.timestampMs, multiDay))}</span>
+                ${isPeak ? `<span class="req-badge req-badge-peak">${escapeHtml(zh ? '最贵' : 'Peak')}</span>` : ''}
+                ${isComp ? `<span class="req-badge req-badge-compact">${escapeHtml(zh ? '压缩' : 'Compacted')}</span>` : ''}
+              </span>
+            </td>
+            <td class="req-col-model"><span class="req-model-text truncate" title="${escapeHtml(r.model)}">${escapeHtml(modelLabel)}</span></td>
+            <td class="num mono req-col-in">${escapeHtml(formatRequestTokens(r.uncachedInputTokens))}</td>
+            <td class="num mono req-col-cache"><span class="req-cache-val">${escapeHtml(
+              formatRequestTokens(r.cacheReadTokens),
+            )}</span><span class="req-cache-pct">${cachePct}%</span></td>
+            <td class="num mono req-col-out">${escapeHtml(formatRequestTokens(r.outputTokens))}</td>
+            <td class="num mono req-col-cost">${costHtml}</td>
+          </tr>`;
+        })
+        .join('');
+
+      let detailFooterHtml = '';
+      if (selReq) {
+        const selTurnIdx = Math.max(0, Math.round(safeFinite(selReq.turnIndex)));
+        const compNote = isCompactionRequest(selReq)
+          ? `<span class="mono req-detail-comp">${escapeHtml(
+              zh
+                ? `（上下文 ${formatRequestTokens(selReq.compactionFromTokens!)} → ${formatRequestTokens(
+                    selReq.compactionToTokens!,
+                  )}）`
+                : ` (Context ${formatRequestTokens(selReq.compactionFromTokens!)} → ${formatRequestTokens(
+                    selReq.compactionToTokens!,
+                  )})`,
+            )}</span>`
+          : '';
+        const rightMetrics: string[] = [];
+        if (
+          typeof selReq.thinkingTokens === 'number' &&
+          Number.isFinite(selReq.thinkingTokens) &&
+          selReq.thinkingTokens > 0
+        ) {
+          const thinkPct =
+            selReq.outputTokens > 0
+              ? Math.round(clamp01(selReq.thinkingTokens / selReq.outputTokens) * 100)
+              : 0;
+          rightMetrics.push(
+            zh
+              ? `思考 ${formatRequestTokens(selReq.thinkingTokens)} (${thinkPct}%)`
+              : `Thinking ${formatRequestTokens(selReq.thinkingTokens)} (${thinkPct}%)`,
+          );
+        }
+        if (
+          typeof selReq.tokensPerSec === 'number' &&
+          Number.isFinite(selReq.tokensPerSec) &&
+          selReq.tokensPerSec > 0
+        ) {
+          rightMetrics.push(`${Math.round(selReq.tokensPerSec)} tok/s`);
+        }
+        const ttftStr = formatTtftMs(selReq.ttftMs);
+        if (ttftStr) {
+          rightMetrics.push(zh ? `首字 ${ttftStr}` : `TTFT ${ttftStr}`);
+        }
+        if (Number.isFinite(selReq.cacheSavingsUSD) && selReq.cacheSavingsUSD > 0) {
+          rightMetrics.push(
+            zh
+              ? `省 ${formatMoney(selReq.cacheSavingsUSD, currency, cnyRate)}`
+              : `Saved ${formatMoney(selReq.cacheSavingsUSD, currency, cnyRate)}`,
+          );
+        }
+        if (rightMetrics.length === 0) {
+          rightMetrics.push(
+            zh
+              ? `上下文 ${formatRequestTokens(selReq.contextTokens)}`
+              : `Context ${formatRequestTokens(selReq.contextTokens)}`,
+          );
+        }
+        detailFooterHtml = `<div class="req-detail-footer" data-wide-request-detail>
+          <span class="req-detail-left truncate">
+            <strong class="mono">#${selTurnIdx}</strong>
+            <span>·</span>
+            <span>${escapeHtml(selReq.displayModel || selReq.model)}</span>
+            ${compNote}
+          </span>
+          <span class="req-detail-right mono">${escapeHtml(rightMetrics.join(' · '))}</span>
+        </div>`;
+      }
+
+      bodyHtml = `<div class="req-drawer-body" data-wide-requests-body>
+        ${staleErrorHtml}
+        <div class="req-toolbar">
+          ${toolbarLeftHtml}
+          ${filtersHtml}
+        </div>
+        <div class="req-table-scroll scroll-y" data-req-table-scroll>
+          <table class="req-table">
+            <thead>
+              <tr>
+                <th class="req-col-turn">${renderRequestSortHeaderButton('turn', zh ? '# / 时间' : '# / Time', activeSortCol, activeSortDir)}</th>
+                <th class="req-col-model">${escapeHtml(zh ? '模型' : 'Model')}</th>
+                <th class="num req-col-in">${renderRequestSortHeaderButton('input', zh ? '新增输入' : 'New input', activeSortCol, activeSortDir)}</th>
+                <th class="num req-col-cache">${renderRequestSortHeaderButton('cache', zh ? '缓存命中' : 'Cache', activeSortCol, activeSortDir)}</th>
+                <th class="num req-col-out">${renderRequestSortHeaderButton('output', zh ? '输出' : 'Output', activeSortCol, activeSortDir)}</th>
+                <th class="num req-col-cost">${renderRequestSortHeaderButton('cost', zh ? '估算费用' : 'Est. cost', activeSortCol, activeSortDir)}</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        </div>
+        ${detailFooterHtml}
+      </div>`;
+    }
+  }
+
+  return `<div class="req-toggle-bar${!expanded ? ' is-collapsed' : ''}">
+    <div class="req-toggle-left">
+      <button type="button" class="section-toggle" data-action="toggle-wide-requests" aria-expanded="${expanded}">
+        <span class="table-title">${escapeHtml(zh ? '单次请求明细' : 'Request details')}</span>
+        ${renderChevron(!expanded)}
+      </button>
+      <span class="table-count mono">${displayCount}</span>
+    </div>
+    ${collapsedPeakHtml}
+  </div>
+  ${bodyHtml}`;
+}
+
+function renderNarrowSessionRequests(
+  payload: DashboardPayload,
+  state: UIState,
+  session: SessionUsagePayload,
+): string {
+  const lang = payload.preferences.language;
+  const zh = lang === 'zh';
+  const currency = payload.preferences.currency;
+  const cnyRate = payload.preferences.cnyRate;
+  const turns = Math.max(0, Math.round(safeFinite(session.turnCount)));
+  const entry = state.requestsByConversationId[session.conversationId];
+  const data = entry?.data ?? null;
+  const displayCount = data ? Math.max(data.totalCount, data.requests.length) : turns;
+  const expanded = state.auxRequestsExpanded;
+
+  if (displayCount === 0 && !session.peakRequest && !expanded) {
+    return '';
+  }
+
+  const showCollapsedPeak =
+    !expanded &&
+    payload.preferences.showCollapsedPeakCost !== false &&
+    session.peakRequest !== null &&
+    session.peakRequest !== undefined &&
+    safeFinite(session.peakRequest.estimatedCostUSD) > 0;
+
+  const rightToggleHtml = showCollapsedPeak
+    ? `<span class="collapsed-summary mono"><span class="req-cost-peak">${escapeHtml(
+        zh
+          ? `最贵 ${formatMoney(session.peakRequest!.estimatedCostUSD, currency, cnyRate)}`
+          : `Peak ${formatMoney(session.peakRequest!.estimatedCostUSD, currency, cnyRate)}`,
+      )}</span><span class="subtle">· ${displayCount}</span></span>`
+    : `<span class="section-meta mono">${displayCount}</span>`;
+
+  let bodyHtml = '';
+  if (expanded) {
+    if (!data && entry?.error) {
+      bodyHtml = `<div class="aux-req-state is-error" data-aux-requests-body>
+        <span>${escapeHtml(zh ? `加载失败：${entry.error}` : `Load failed: ${entry.error}`)}</span>
+        <button type="button" class="mini-btn" data-action="retry-session-requests">${escapeHtml(
+          zh ? '重试' : 'Retry',
+        )}</button>
+      </div>`;
+    } else if (!data) {
+      bodyHtml = `<div class="aux-req-state" data-aux-requests-body>
+        <span class="req-loading-label"><span class="pulse-dot"></span><span>${escapeHtml(
+          zh ? '正在加载请求明细…' : 'Loading requests…',
+        )}</span></span>
+      </div>`;
+    } else if (data.requests.length === 0) {
+      bodyHtml = `<div class="aux-req-state" data-aux-requests-body>
+        <span>${escapeHtml(zh ? '暂无单次请求记录' : 'No requests recorded')}</span>
+      </div>`;
+    } else {
+      const reqs = data.requests;
+      const compCount = reqs.filter(isCompactionRequest).length;
+      const peakItem = findPeakRequestItem(reqs, data.peakTurnIndex);
+      const effectiveMode: AuxRequestListMode =
+        state.auxRequestListMode === 'compactions' && compCount > 0 ? 'compactions' : 'top5';
+      const rows = getVisibleAuxRequests(reqs, effectiveMode);
+      const multiDay = requestsSpanMultipleDays(reqs);
+
+      const peakShare =
+        peakItem && session.peakRequest && session.peakRequest.turnIndex === peakItem.turnIndex && Number.isFinite(session.peakRequest.shareOfSessionCost)
+          ? clamp01(session.peakRequest.shareOfSessionCost)
+          : peakItem && safeFinite(data.estimatedCostUSD) > 0
+            ? clamp01(safeFinite(peakItem.estimatedCostUSD) / safeFinite(data.estimatedCostUSD))
+            : 0;
+
+      const peakCardHtml =
+        peakItem && !peakItem.isUnpriced && safeFinite(peakItem.estimatedCostUSD) > 0
+          ? `<div class="aux-peak-card">
+              <div class="aux-peak-top">
+                <span class="req-badge req-badge-peak">${escapeHtml(zh ? '最贵单次' : 'Peak')}</span>
+                <span class="mono aux-peak-turn">#${Math.max(
+                  0,
+                  Math.round(safeFinite(peakItem.turnIndex)),
+                )}</span>
+                <span class="mono subtle">${escapeHtml(formatClockHHMMSS(peakItem.timestampMs, multiDay))}</span>
+                <span class="mono req-cost-peak">${escapeHtml(
+                  formatMoney(peakItem.estimatedCostUSD, currency, cnyRate),
+                )}</span>
+                <span class="subtle">${escapeHtml(
+                  zh ? `占 ${(peakShare * 100).toFixed(1)}%` : `${(peakShare * 100).toFixed(1)}%`,
+                )}</span>
+              </div>
+              <div class="aux-peak-sub mono truncate">${escapeHtml(
+                zh
+                  ? `输入 ${formatRequestTokens(peakItem.uncachedInputTokens)} · 缓存 ${formatRequestTokens(
+                      peakItem.cacheReadTokens,
+                    )} (${Math.round(clamp01(peakItem.cacheHitRate) * 100)}%) · 输出 ${formatRequestTokens(
+                      peakItem.outputTokens,
+                    )}`
+                  : `Input ${formatRequestTokens(peakItem.uncachedInputTokens)} · Cache ${formatRequestTokens(
+                      peakItem.cacheReadTokens,
+                    )} (${Math.round(clamp01(peakItem.cacheHitRate) * 100)}%) · Output ${formatRequestTokens(
+                      peakItem.outputTokens,
+                    )}`,
+              )}</div>
+            </div>`
+          : '';
+
+      const modeBarHtml = `<div class="aux-req-bar">
+        <div class="req-pills" role="group" aria-label="${escapeHtml(
+          zh ? '请求视图切换' : 'Switch request list view',
+        )}">
+          <button type="button" class="req-pill${effectiveMode === 'top5' ? ' active' : ''}" data-action="set-aux-request-mode" data-mode="top5" aria-pressed="${effectiveMode === 'top5'}">${escapeHtml(
+        zh ? '最贵 Top 5' : 'Top 5 cost',
+      )}</button>
+          ${
+            compCount > 0
+              ? `<button type="button" class="req-pill${effectiveMode === 'compactions' ? ' active' : ''}" data-action="set-aux-request-mode" data-mode="compactions" aria-pressed="${effectiveMode === 'compactions'}">${escapeHtml(
+                  zh ? `压缩 (${compCount})` : `Compacted (${compCount})`,
+                )}</button>`
+              : ''
+          }
+        </div>
+      </div>`;
+
+      const listHtml = `<div class="aux-req-list scroll-y" data-aux-req-list>${rows
+        .map((r) => {
+          const turnIdx = Math.max(0, Math.round(safeFinite(r.turnIndex)));
+          const isPeak = r.isPeakCost;
+          const isComp = isCompactionRequest(r);
+          const rowCls = isPeak ? ' is-peak' : isComp ? ' is-compact' : '';
+          const costHtml = r.isUnpriced
+            ? `<span class="subtle">${escapeHtml(zh ? '未定价' : 'Unpriced')}</span>`
+            : `<span class="aux-req-cost mono${isPeak ? ' req-cost-peak' : ''}">${escapeHtml(
+                formatMoney(r.estimatedCostUSD, currency, cnyRate),
+              )}</span>`;
+          return `<div class="aux-req-row${rowCls}">
+            <div class="aux-req-left">
+              <div class="aux-req-head mono">
+                <strong>#${turnIdx}</strong>
+                <span class="subtle">${escapeHtml(formatClockHHMMSS(r.timestampMs, multiDay))}</span>
+                ${isPeak ? `<span class="req-badge req-badge-peak">${escapeHtml(zh ? '最贵' : 'Peak')}</span>` : ''}
+                ${
+                  isComp
+                    ? `<span class="req-badge req-badge-compact">${escapeHtml(
+                        `${formatRequestTokens(r.compactionFromTokens!)}→${formatRequestTokens(
+                          r.compactionToTokens!,
+                        )}`,
+                      )}</span>`
+                    : ''
+                }
+              </div>
+              <div class="aux-req-sub mono truncate">${escapeHtml(
+                zh
+                  ? `上下文 ${formatRequestTokens(r.contextTokens)} · 输入 ${formatRequestTokens(
+                      r.uncachedInputTokens,
+                    )} · 输出 ${formatRequestTokens(r.outputTokens)}`
+                  : `Context ${formatRequestTokens(r.contextTokens)} · Input ${formatRequestTokens(
+                      r.uncachedInputTokens,
+                    )} · Output ${formatRequestTokens(r.outputTokens)}`,
+              )}</div>
+            </div>
+            ${costHtml}
+          </div>`;
+        })
+        .join('')}</div>`;
+
+      const staleErrorHtml = entry?.error
+        ? `<div class="aux-req-state is-error">
+            <span>${escapeHtml(
+              zh ? `刷新失败：${entry.error}` : `Refresh failed: ${entry.error}`,
+            )}</span>
+            <button type="button" class="mini-btn" data-action="retry-session-requests">${escapeHtml(
+              zh ? '重试' : 'Retry',
+            )}</button>
+          </div>`
+        : '';
+
+      bodyHtml = `<div class="aux-req-body" data-aux-requests-body>
+        ${staleErrorHtml}
+        ${peakCardHtml}
+        ${modeBarHtml}
+        ${listHtml}
+      </div>`;
+    }
+  }
+
+  return `<div class="aux-req-block${!expanded ? ' is-collapsed' : ''}" data-section="aux-session-requests">
+    <button type="button" class="section-toggle section-toggle-full aux-req-toggle" data-action="toggle-aux-requests" aria-expanded="${expanded}">
+      <span class="section-title" style="font-size:11.5px">
+        <span>${escapeHtml(zh ? '单次请求明细' : 'Request details')}</span>
+        ${renderChevron(!expanded)}
+      </span>
+      ${rightToggleHtml}
+    </button>
+    ${bodyHtml}
+  </div>`;
 }
 
 export interface SessionsTableBodyOptions {
@@ -2286,6 +3178,9 @@ export function renderDashboard(
         <section class="wide-col-right">
           <div class="focus-zone" data-section="focus-session" data-focus-zone>
             ${renderWideFocusSession(payload, state)}
+          </div>
+          <div class="req-drawer-zone" data-section="session-requests" data-wide-requests-zone>
+            ${renderWideSessionRequests(payload, state)}
           </div>
           ${renderWideSessionsSection(payload, state)}
         </section>

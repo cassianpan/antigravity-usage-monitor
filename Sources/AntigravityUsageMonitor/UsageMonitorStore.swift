@@ -1014,12 +1014,25 @@ final class UsageMonitorStore {
             guard shouldAutoSync else { return }
 
             self.isManagingPlugin = true
-            let synced = await Task.detached(priority: .utility) {
-                _ = try? installer.installOrUpdate()
-                return installer.status()
+            let zh = self.preferences.language.isChinese
+            let (synced, autoReload) = await Task.detached(priority: .utility) { () -> (AntigravityPluginStatus, AntigravityPluginReloadResult?) in
+                do {
+                    try installer.installOrUpdate()
+                    let reload = installer.reloadPluginViaCLI(wasInstalled: true)
+                    return (installer.status(), reload)
+                } catch {
+                    return (installer.status(), nil)
+                }
             }.value
             self.isManagingPlugin = false
             self.pluginStatus = synced
+            if case .disabledPendingReenable(let detail) = autoReload {
+                let versionSuffix = synced.installedVersion.map { " v\($0)" } ?? ""
+                self.pluginFeedbackIsError = true
+                self.pluginFeedback = zh
+                    ? "插件文件已自动更新至\(versionSuffix)，但重新启用失败（\(detail)）。请在 Antigravity 中手动重新启用，或执行 agy plugin enable antigravity-usage-monitor。"
+                    : "Plugin files updated to\(versionSuffix), but automatic re-enable failed (\(detail)). Re-enable it in Antigravity or run agy plugin enable antigravity-usage-monitor."
+            }
         }
     }
 
@@ -1034,10 +1047,11 @@ final class UsageMonitorStore {
 
         pluginActionTask?.cancel()
         pluginActionTask = Task { [weak self] in
-            let outcome: Result<AntigravityPluginStatus, any Error> = await Task.detached(priority: .userInitiated) {
+            let outcome: Result<(AntigravityPluginStatus, AntigravityPluginReloadResult), any Error> = await Task.detached(priority: .userInitiated) {
                 do {
                     try installer.installOrUpdate()
-                    return .success(installer.status())
+                    let reloadResult = installer.reloadPluginViaCLI(wasInstalled: wasInstalled)
+                    return .success((installer.status(), reloadResult))
                 } catch {
                     return .failure(error)
                 }
@@ -1046,27 +1060,55 @@ final class UsageMonitorStore {
             guard !Task.isCancelled, let self else { return }
             self.isManagingPlugin = false
             switch outcome {
-            case .success(let updated):
+            case .success(let (updated, reloadResult)):
                 self.pluginStatus = updated
                 self.pluginFeedbackIsError = false
                 let versionSuffix = updated.installedVersion.map { " v\($0)" } ?? ""
                 let isAntigravityOpen = self.runningProcesses.contains(where: { $0.name == "Antigravity" })
-                if wasInstalled {
+                switch reloadResult {
+                case .reloaded:
                     self.pluginFeedback = isAntigravityOpen
                         ? (zh
-                            ? "插件已更新至\(versionSuffix)。在 Antigravity 中按 ⌘R（View → Reload）或在 MCP Servers 点 ⋮ → Restart 加载最新版本。"
-                            : "Plugin updated to\(versionSuffix). Press ⌘R (View → Reload) or choose ⋮ → Restart in MCP Servers.")
+                            ? "插件已更新至\(versionSuffix) 并自动热重载（若侧边栏正开着旧面板，关掉重开即可刷新界面）。"
+                            : "Plugin updated to\(versionSuffix) and hot-reloaded (reopen the panel if an older view is still open).")
                         : (zh
-                            ? "插件已更新至\(versionSuffix)。"
-                            : "Plugin updated to\(versionSuffix).")
-                } else {
-                    self.pluginFeedback = isAntigravityOpen
+                            ? "插件已更新至\(versionSuffix) 并完成重载。"
+                            : "Plugin updated to\(versionSuffix) and reloaded.")
+                case .enabled:
+                    self.pluginFeedback = wasInstalled
                         ? (zh
-                            ? "插件\(versionSuffix) 已安装。对话工具下一轮生效；在 Antigravity 中按 ⌘R（View → Reload）即可显示侧边栏入口。"
-                            : "Plugin\(versionSuffix) installed. Tools activate next turn; press ⌘R (View → Reload) in Antigravity to show the sidebar entry.")
+                            ? "插件已更新至\(versionSuffix) 并已启用。"
+                            : "Plugin updated to\(versionSuffix) and enabled.")
                         : (zh
-                            ? "插件\(versionSuffix) 已安装，下次启动 Antigravity 自动生效。"
-                            : "Plugin\(versionSuffix) installed and ready for Antigravity.")
+                            ? "插件\(versionSuffix) 已安装并自动启用。"
+                            : "Plugin\(versionSuffix) installed and enabled.")
+                case .skippedDisabled:
+                    self.pluginFeedback = zh
+                        ? "插件文件已更新至\(versionSuffix)（当前在 Antigravity 中处于停用状态，已保留停用设置）。"
+                        : "Plugin files updated to\(versionSuffix) (kept disabled to preserve your Antigravity setting)."
+                case .disabledPendingReenable(let detail):
+                    self.pluginFeedbackIsError = true
+                    self.pluginFeedback = zh
+                        ? "插件文件已更新至\(versionSuffix)，但自动重新启用失败（\(detail)）。请在 Antigravity 中手动重新启用，或执行 agy plugin enable antigravity-usage-monitor。"
+                        : "Plugin files updated to\(versionSuffix), but automatic re-enable failed (\(detail)). Re-enable it in Antigravity or run agy plugin enable antigravity-usage-monitor."
+                case .cliUnavailable, .failed:
+                    if wasInstalled {
+                        self.pluginFeedback = isAntigravityOpen
+                            ? (zh
+                                ? "插件已更新至\(versionSuffix)。在 Antigravity 中按 ⌘R（View → Reload）或在 MCP Servers 点 ⋮ → Restart 加载最新版本。"
+                                : "Plugin updated to\(versionSuffix). Press ⌘R (View → Reload) or choose ⋮ → Restart in MCP Servers.")
+                            : (zh
+                                ? "插件已更新至\(versionSuffix)。"
+                                : "Plugin updated to\(versionSuffix).")
+                    } else {
+                        self.pluginFeedback = isAntigravityOpen
+                            ? (zh
+                                ? "插件\(versionSuffix) 已安装。对话工具下一轮生效；在 Antigravity 中按 ⌘R（View → Reload）即可显示侧边栏入口。"
+                                : "Plugin\(versionSuffix) installed. Tools activate next turn; press ⌘R (View → Reload) in Antigravity to show the sidebar entry.")
+                            : (zh
+                                ? "插件\(versionSuffix) 已安装，下次启动 Antigravity 自动生效。"
+                                : "Plugin\(versionSuffix) installed and ready for Antigravity.")
+                    }
                 }
             case .failure(let error):
                 self.pluginFeedbackIsError = true
