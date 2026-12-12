@@ -22,7 +22,7 @@ import { inspectRunningAgents } from './runningAgents.ts';
 import { buildSessionRequestItems } from './sessionDetails.ts';
 import { TranscriptIndex } from './transcript.ts';
 
-export const PLUGIN_VERSION = '0.5.0';
+export const PLUGIN_VERSION = '0.5.1';
 
 function readLegacyCalibrationPriorCostUSD(
   calibrationPath: string | null,

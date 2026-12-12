@@ -342,6 +342,7 @@ export interface UIState {
   sessionSortDir: SortDirection;
   selectedSessionId: string | null;
   auxPickerOpen: boolean;
+  openSelectId: string | null;
   showAllModels: boolean;
   showSpeedDotChart: boolean;
   sessionsExpanded: boolean;

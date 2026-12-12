@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  computeDropdownPlacement,
+  findSelectedOptionIndex,
+  renderSelectMenu,
+  renderSelectTrigger,
+  resolveNextSelectIndex,
+} from '../src/dropdown';
+import {
   clamp01,
   escapeHtml,
   extractSessionNeedle,
@@ -37,7 +44,9 @@ import {
   renderOutputSpeedSection,
   renderSessionsTableBody,
   renderTipBubble,
+  resolveBillingDaySelectSpec,
   resolveHoverTip,
+  resolveSelectSpec,
   sortSessions,
 } from '../src/render';
 import type {
@@ -815,23 +824,63 @@ test('supports bidirectional session ID copy/paste, table sorting, only-running 
   assert.match(runningOnly.tbodyHtml, /Refactor MCP App UI/);
   assert.doesNotMatch(runningOnly.tbodyHtml, /Fix SQLite read-only path/);
 
-  // 5. Billing day dropdown shows macOS app follow option selected when billingDaySource === 'mac_app'
-  assert.match(lockedWideHtml, /<option value="-1" selected>跟随客户端（每月 23 日）<\/option>/);
+  // 5. Billing day custom dropdown shows macOS app follow option selected when billingDaySource === 'mac_app'
+  assert.doesNotMatch(lockedWideHtml, /<select\b/i);
+  assert.match(lockedWideHtml, /data-select-trigger="billing-day"/);
+  assert.match(lockedWideHtml, /data-select-value="-1"/);
+  assert.match(lockedWideHtml, /跟随客户端（每月 23 日）/);
+  const followSpec = resolveBillingDaySelectSpec(payload);
+  assert.equal(followSpec.value, '-1');
+  assert.equal(followSpec.options[0]?.value, '-1');
+  assert.equal(followSpec.options[0]?.label, '跟随客户端（每月 23 日）');
+  const followMenuHtml = renderSelectMenu({
+    id: followSpec.id,
+    options: followSpec.options,
+    value: followSpec.value,
+    activeIndex: 0,
+    ariaLabelledBy: followSpec.ariaLabelledBy,
+  });
+  assert.match(
+    followMenuHtml,
+    /aria-selected="true"[^>]*data-select-option-idx="0"[^>]*data-select-option-value="-1"[^>]*>[\s\S]*跟随客户端（每月 23 日）/,
+  );
+
+  const pluginOverridePayload = makePayload({
+    preferences: {
+      language: 'zh',
+      currency: 'USD',
+      billingDay: 10,
+      cnyRate: 7.2,
+      billingDaySource: 'plugin',
+      macAppBillingDay: 0,
+    },
+  });
   const pluginOverrideHtml = renderDashboard(
-    makePayload({
-      preferences: {
-        language: 'zh',
-        currency: 'USD',
-        billingDay: 10,
-        cnyRate: 7.2,
-        billingDaySource: 'plugin',
-        macAppBillingDay: 0,
-      },
-    }),
+    pluginOverridePayload,
     { ...createInitialUIState(420), isLoading: false },
   );
-    assert.match(pluginOverrideHtml, /<option value="-1">跟随客户端（自然月）<\/option>/);
-  assert.match(pluginOverrideHtml, /<option value="10" selected>每月 10 日<\/option>/);
+  assert.doesNotMatch(pluginOverrideHtml, /<select\b/i);
+  assert.match(pluginOverrideHtml, /data-select-value="10"/);
+  assert.match(pluginOverrideHtml, /每月 10 日/);
+  const overrideSpec = resolveBillingDaySelectSpec(pluginOverridePayload);
+  assert.equal(overrideSpec.value, '10');
+  assert.equal(overrideSpec.options[0]?.value, '-1');
+  assert.equal(overrideSpec.options[0]?.label, '跟随客户端（自然月）');
+  const overrideMenuHtml = renderSelectMenu({
+    id: overrideSpec.id,
+    options: overrideSpec.options,
+    value: overrideSpec.value,
+    activeIndex: 11,
+    ariaLabelledBy: overrideSpec.ariaLabelledBy,
+  });
+  assert.match(
+    overrideMenuHtml,
+    /aria-selected="false"[^>]*data-select-option-value="-1"[^>]*>[\s\S]*跟随客户端（自然月）/,
+  );
+  assert.match(
+    overrideMenuHtml,
+    /aria-selected="true"[^>]*data-select-option-value="10"[^>]*>[\s\S]*每月 10 日/,
+  );
 });
 
 test('resolves and renders data hover tips safely (mini bars, model rows, projected spend)', () => {
@@ -2267,4 +2316,108 @@ test('collaboration strip, model hover attribution, and grouped/flat session tre
     flatSorted.tbodyHtml.indexOf('Mid Solo') < flatSorted.tbodyHtml.indexOf('Cheap Root Big Tree'),
     'Flat mode must sort root by its own cost ($10 > $1)',
   );
+});
+
+test('custom dropdown component renders safely, computes upward/downward placement, and resolves keyboard navigation', () => {
+  // 1. Billing day options without macOS app (e.g. Windows) in zh and en
+  const winPayloadZh = makePayload({
+    platform: 'win32',
+    preferences: { language: 'zh', currency: 'USD', billingDay: 0, cnyRate: 7.2 },
+  });
+  const zhSpec = resolveSelectSpec('billing-day', winPayloadZh);
+  assert.ok(zhSpec);
+  assert.equal(zhSpec.options.length, 32); // 0 + 1..31
+  assert.equal(zhSpec.value, '0');
+  assert.equal(zhSpec.options[0]?.label, '自然月');
+  assert.equal(zhSpec.options[9]?.label, '每月 9 日');
+  assert.equal(zhSpec.options[31]?.label, '每月 31 日');
+  assert.equal(resolveSelectSpec('unknown-id', winPayloadZh), null);
+
+  const winPayloadEn = makePayload({
+    platform: 'win32',
+    preferences: { language: 'en', currency: 'USD', billingDay: 9, cnyRate: 7.2 },
+  });
+  const enSpec = resolveBillingDaySelectSpec(winPayloadEn);
+  assert.equal(enSpec.value, '9');
+  assert.equal(enSpec.options[0]?.label, 'Calendar month');
+  assert.equal(enSpec.options[9]?.label, 'Day 9');
+
+  // 2. Trigger and menu escape untrusted labels/values and wire ARIA state properly
+  const xssOpts = [
+    { value: 'a" onclick="alert(1)', label: '<script>evil()</script>' },
+    { value: 'b', label: 'Safe Option', disabled: true },
+    { value: 'c', label: 'Third Option' },
+  ];
+  const triggerHtml = renderSelectTrigger({
+    id: 'test-sel',
+    options: xssOpts,
+    value: 'a" onclick="alert(1)',
+    open: true,
+    disabled: false,
+    ariaLabel: 'Billing <day>',
+    className: 'billing-select',
+  });
+  assert.doesNotMatch(triggerHtml, /<script>/i);
+  assert.match(triggerHtml, /aria-expanded="true"/);
+  assert.match(triggerHtml, /role="combobox"/);
+  assert.match(triggerHtml, /aria-label="Billing &lt;day&gt;"/);
+  assert.match(triggerHtml, /is-open/);
+
+  const menuHtml = renderSelectMenu({
+    id: 'test-sel',
+    options: xssOpts,
+    value: 'c',
+    activeIndex: 2,
+    ariaLabel: 'Billing <day>',
+  });
+  assert.doesNotMatch(menuHtml, /<script>/i);
+  assert.match(menuHtml, /role="listbox"/);
+  assert.match(menuHtml, /aria-activedescendant="aum-select-opt-test-sel-2"/);
+  assert.match(menuHtml, /aum-select-check/);
+  assert.match(menuHtml, /is-disabled" role="option" aria-selected="false" tabindex="-1" data-select-option-idx="1"[^>]*disabled/);
+
+  // 3. Placement prefers opening upward from bottom footer and clamps horizontally in narrow viewports
+  const footerPlacement = computeDropdownPlacement(
+    { left: 72, top: 660, right: 152, bottom: 682, width: 80, height: 22 },
+    { width: 1080, height: 700 },
+    { preferredWidthPx: 148, estimatedContentHeightPx: 400 },
+  );
+  assert.equal(footerPlacement.direction, 'up');
+  assert.equal(footerPlacement.top, null);
+  assert.equal(footerPlacement.bottom, 46); // 700 - 660 + 6
+  assert.equal(footerPlacement.width, 148);
+  assert.equal(footerPlacement.maxHeight, 260);
+  assert.equal(footerPlacement.left, 72);
+
+  // Near top edge flips downward
+  const topPlacement = computeDropdownPlacement(
+    { left: 20, top: 12, right: 120, bottom: 34, width: 100, height: 22 },
+    { width: 400, height: 500 },
+    { preferredWidthPx: 140, estimatedContentHeightPx: 260 },
+  );
+  assert.equal(topPlacement.direction, 'down');
+  assert.equal(topPlacement.bottom, null);
+  assert.equal(topPlacement.top, 40); // 34 + 6
+
+  // Near right edge clamps left inside viewport margin
+  const rightEdgePlacement = computeDropdownPlacement(
+    { left: 260, top: 460, right: 330, bottom: 482, width: 70, height: 22 },
+    { width: 340, height: 500 },
+    { preferredWidthPx: 180, estimatedContentHeightPx: 260 },
+  );
+  assert.equal(rightEdgePlacement.left, 152); // 340 - 8 - 180
+
+  // 4. Keyboard navigation skips disabled items and clamps cleanly at ends
+  assert.equal(findSelectedOptionIndex(xssOpts, 'c'), 2);
+  assert.equal(findSelectedOptionIndex(xssOpts, 'missing'), 0);
+  assert.equal(resolveNextSelectIndex(xssOpts, 0, 'ArrowDown'), 2); // skips disabled index 1
+  assert.equal(resolveNextSelectIndex(xssOpts, 2, 'ArrowDown'), 2); // clamps at end
+  assert.equal(resolveNextSelectIndex(xssOpts, 2, 'ArrowUp'), 0); // skips disabled index 1
+  assert.equal(resolveNextSelectIndex(xssOpts, 0, 'ArrowUp'), 0); // clamps at start
+  assert.equal(resolveNextSelectIndex(xssOpts, 0, 'End'), 2);
+  assert.equal(resolveNextSelectIndex(xssOpts, 2, 'Home'), 0);
+  assert.equal(resolveNextSelectIndex(zhSpec.options, 0, 'PageDown'), 8);
+  assert.equal(resolveNextSelectIndex(zhSpec.options, 30, 'PageDown'), 31);
+  assert.equal(resolveNextSelectIndex(zhSpec.options, 5, 'PageUp'), 0);
+  assert.equal(resolveNextSelectIndex([], 0, 'ArrowDown'), -1);
 });

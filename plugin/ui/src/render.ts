@@ -1,4 +1,8 @@
 import {
+  renderSelectTrigger,
+  type SelectOption,
+} from './dropdown';
+import {
   clamp01,
   escapeHtml,
   extractSessionNeedle,
@@ -165,6 +169,7 @@ export function createInitialUIState(viewportWidth = 400): UIState {
     sessionSortDir: 'desc',
     selectedSessionId: null,
     auxPickerOpen: false,
+    openSelectId: null,
     showAllModels: false,
     showSpeedDotChart: false,
     sessionsExpanded: false,
@@ -3183,21 +3188,34 @@ function renderTopBar(payload: DashboardPayload, state: UIState, isWide: boolean
   </header>`;
 }
 
-function renderFooter(payload: DashboardPayload, state: UIState): string {
-  const lang = payload.preferences.language;
-  const zh = lang === 'zh';
+export interface ResolvedSelectSpec {
+  id: string;
+  options: SelectOption[];
+  value: string;
+  ariaLabel: string;
+  ariaLabelledBy?: string;
+}
+
+export function resolveBillingDaySelectSpec(
+  payload: DashboardPayload,
+): ResolvedSelectSpec {
+  const zh = payload.preferences.language === 'zh';
   const prefs = payload.preferences;
   const billingDay = Math.max(
     0,
     Math.min(31, Math.round(safeFinite(prefs.billingDay, 0))),
   );
   const hasMacBillingDay =
-    typeof prefs.macAppBillingDay === 'number' && Number.isFinite(prefs.macAppBillingDay);
+    typeof prefs.macAppBillingDay === 'number' &&
+    Number.isFinite(prefs.macAppBillingDay);
   const followsMac = hasMacBillingDay && prefs.billingDaySource === 'mac_app';
 
-  const options: string[] = [];
+  const options: SelectOption[] = [];
   if (hasMacBillingDay) {
-    const macDay = Math.max(0, Math.min(31, Math.round(prefs.macAppBillingDay as number)));
+    const macDay = Math.max(
+      0,
+      Math.min(31, Math.round(prefs.macAppBillingDay as number)),
+    );
     const macDayLabel =
       macDay > 0
         ? zh
@@ -3206,34 +3224,63 @@ function renderFooter(payload: DashboardPayload, state: UIState): string {
         : zh
           ? '自然月'
           : 'Calendar month';
-    options.push(
-      `<option value="-1"${followsMac ? ' selected' : ''}>${escapeHtml(
-        zh ? `跟随客户端（${macDayLabel}）` : `Follow app (${macDayLabel})`,
-      )}</option>`,
-    );
+    options.push({
+      value: '-1',
+      label: zh ? `跟随客户端（${macDayLabel}）` : `Follow app (${macDayLabel})`,
+    });
   }
 
-  options.push(
-    `<option value="0"${!followsMac && billingDay === 0 ? ' selected' : ''}>${escapeHtml(
-      zh ? '自然月' : 'Calendar month',
-    )}</option>`,
-  );
+  options.push({
+    value: '0',
+    label: zh ? '自然月' : 'Calendar month',
+  });
   for (let d = 1; d <= 31; d += 1) {
-    options.push(
-      `<option value="${d}"${!followsMac && billingDay === d ? ' selected' : ''}>${escapeHtml(
-        zh ? `每月 ${d} 日` : `Day ${d}`,
-      )}</option>`,
-    );
+    options.push({
+      value: String(d),
+      label: zh ? `每月 ${d} 日` : `Day ${d}`,
+    });
   }
+
+  return {
+    id: 'billing-day',
+    options,
+    value: followsMac ? '-1' : String(billingDay),
+    ariaLabel: zh ? '账单日' : 'Billing day',
+    ariaLabelledBy: 'aum-billing-day-label',
+  };
+}
+
+export function resolveSelectSpec(
+  selectId: string,
+  payload: DashboardPayload,
+): ResolvedSelectSpec | null {
+  if (selectId === 'billing-day') {
+    return resolveBillingDaySelectSpec(payload);
+  }
+  return null;
+}
+
+function renderFooter(payload: DashboardPayload, state: UIState): string {
+  const zh = payload.preferences.language === 'zh';
+  const spec = resolveBillingDaySelectSpec(payload);
 
   return `<footer class="footer">
-    <label class="billing-control">
+    <div class="billing-control" data-select-root="${escapeHtml(spec.id)}">
       ${SLIDERS_SVG}
-      <span>${escapeHtml(zh ? '账单日' : 'Billing day')}</span>
-      <select class="billing-select" data-action="set-billing-day" ${
-        state.isSavingPref ? 'disabled' : ''
-      }>${options.join('')}</select>
-    </label>
+      <span class="billing-label" id="${escapeHtml(spec.ariaLabelledBy ?? 'aum-billing-day-label')}">${escapeHtml(
+        zh ? '账单日' : 'Billing day',
+      )}</span>
+      ${renderSelectTrigger({
+        id: spec.id,
+        options: spec.options,
+        value: spec.value,
+        open: state.openSelectId === spec.id,
+        disabled: state.isSavingPref,
+        ariaLabel: spec.ariaLabel,
+        ariaLabelledBy: spec.ariaLabelledBy,
+        className: 'billing-select',
+      })}
+    </div>
     <span class="mono">v${escapeHtml(payload.pluginVersion)}</span>
   </footer>`;
 }

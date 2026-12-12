@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-13
+
+### Fixed
+
+- **Fixed unreadable white-on-white Billing Day dropdown on Windows in Antigravity Plugin**
+  - Replaces the native `<select>` element in the plugin footer with a custom floating dropdown portal styled by dedicated light/dark surface tokens, eliminating Chromium's Windows popup compositing issue where translucent dark backgrounds turned opaque white with white text.
+  - Supports upward/downward auto-flipping within viewport bounds, keyboard navigation (`Arrow`, `Home`/`End`, `PageUp`/`PageDown`, `Enter`/`Space`, `Escape`, and `Tab` focus restoration), outside-click and window-blur dismissal, and open/scroll state preservation across background silent refreshes.
+  - Bumps the MCP App resource URI to `dashboard-v11.html` (preserving `dashboard-v10.html` and earlier compatibility).
+
 ## [0.5.0] - 2026-12-12
 
 ### Added

@@ -66,6 +66,13 @@
   --aum-tip-muted: rgba(20, 21, 24, 0.60);
   --aum-tip-sep: rgba(20, 21, 24, 0.08);
 
+  --aum-menu-bg: rgba(255, 255, 255, 0.98);
+  --aum-menu-border: rgba(20, 21, 24, 0.14);
+  --aum-menu-shadow: 0 10px 28px rgba(15, 23, 42, 0.16), 0 2px 6px rgba(15, 23, 42, 0.08);
+  --aum-menu-hover: rgba(20, 21, 24, 0.06);
+  --aum-menu-selected: rgba(79, 140, 255, 0.11);
+  --aum-menu-scrollbar: rgba(20, 21, 24, 0.22);
+
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
 
@@ -139,6 +146,13 @@
   --aum-tip-muted: rgba(255, 255, 255, 0.58);
   --aum-tip-sep: rgba(255, 255, 255, 0.09);
 
+  --aum-menu-bg: rgba(30, 32, 38, 0.98);
+  --aum-menu-border: rgba(255, 255, 255, 0.15);
+  --aum-menu-shadow: 0 10px 30px rgba(0, 0, 0, 0.54), 0 2px 8px rgba(0, 0, 0, 0.32);
+  --aum-menu-hover: rgba(255, 255, 255, 0.08);
+  --aum-menu-selected: rgba(79, 140, 255, 0.18);
+  --aum-menu-scrollbar: rgba(255, 255, 255, 0.22);
+
   color-scheme: dark;
 }
 
@@ -209,6 +223,13 @@
     --aum-tip-text: rgba(255, 255, 255, 0.92);
     --aum-tip-muted: rgba(255, 255, 255, 0.58);
     --aum-tip-sep: rgba(255, 255, 255, 0.09);
+
+    --aum-menu-bg: rgba(30, 32, 38, 0.98);
+    --aum-menu-border: rgba(255, 255, 255, 0.15);
+    --aum-menu-shadow: 0 10px 30px rgba(0, 0, 0, 0.54), 0 2px 8px rgba(0, 0, 0, 0.32);
+    --aum-menu-hover: rgba(255, 255, 255, 0.08);
+    --aum-menu-selected: rgba(79, 140, 255, 0.18);
+    --aum-menu-scrollbar: rgba(255, 255, 255, 0.22);
 
     color-scheme: dark;
   }
@@ -3020,16 +3041,195 @@ button {
   min-width: 0;
 }
 
-.billing-select {
+.billing-label {
+  white-space: nowrap;
+  flex: none;
+}
+
+.aum-select-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
   height: 22px;
+  min-width: 72px;
   max-width: 190px;
-  padding: 0 6px;
-  border-radius: 4px;
+  padding: 0 6px 0 8px;
+  border-radius: 5px;
   border: 1px solid var(--color-border-primary);
   background: var(--aum-input-bg);
   color: var(--color-text-primary);
   font-size: 11px;
+  line-height: 1;
+  text-align: left;
   cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.aum-select-trigger:hover:not(:disabled) {
+  background: var(--aum-hover-bg);
+  border-color: var(--color-text-tertiary);
+}
+
+.aum-select-trigger:focus-visible,
+.aum-select-trigger.is-open {
+  outline: none;
+  border-color: var(--aum-accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--aum-accent) 22%, transparent);
+}
+
+.aum-select-trigger:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.aum-select-value {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.aum-select-chevron {
+  flex: none;
+  color: var(--color-text-tertiary);
+  transition: transform 0.14s ease, color 0.12s ease;
+}
+
+.aum-select-trigger:hover:not(:disabled) .aum-select-chevron,
+.aum-select-trigger.is-open .aum-select-chevron {
+  color: var(--color-text-primary);
+}
+
+.aum-select-trigger.is-open .aum-select-chevron {
+  transform: rotate(180deg);
+}
+
+/* Custom floating dropdown portal (cross-platform light/dark consistent) */
+.aum-select-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 100;
+}
+
+.aum-select-menu {
+  position: fixed;
+  pointer-events: auto;
+  padding: 4px;
+  border-radius: 8px;
+  background: var(--aum-menu-bg);
+  color: var(--aum-tip-text);
+  border: 1px solid var(--aum-menu-border);
+  box-shadow: var(--aum-menu-shadow);
+  backdrop-filter: blur(18px) saturate(175%);
+  -webkit-backdrop-filter: blur(18px) saturate(175%);
+  outline: none;
+  animation: aum-menu-in 0.11s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes aum-menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.aum-select-menu[data-direction="down"] {
+  animation-name: aum-menu-in-down;
+}
+
+@keyframes aum-menu-in-down {
+  from {
+    opacity: 0;
+    transform: translateY(-3px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .aum-select-menu,
+  .aum-select-menu[data-direction="down"] {
+    animation: none;
+  }
+}
+
+.aum-select-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--aum-menu-scrollbar) transparent;
+}
+
+.aum-select-list::-webkit-scrollbar {
+  width: 5px;
+}
+
+.aum-select-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.aum-select-list::-webkit-scrollbar-thumb {
+  background: var(--aum-menu-scrollbar);
+  border-radius: 999px;
+}
+
+.aum-select-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: var(--aum-tip-text);
+  font-size: 11.5px;
+  line-height: 1;
+  text-align: left;
+  cursor: pointer;
+  flex: none;
+  transition: background 0.08s ease, color 0.08s ease;
+}
+
+.aum-select-option.is-active:not(:disabled) {
+  background: var(--aum-menu-hover);
+}
+
+.aum-select-option.is-selected {
+  background: var(--aum-menu-selected);
+  color: var(--color-text-info);
+  font-weight: 560;
+}
+
+.aum-select-option.is-selected.is-active:not(:disabled) {
+  background: color-mix(in srgb, var(--aum-accent) 22%, transparent);
+}
+
+.aum-select-option:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.aum-select-option-label {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.aum-select-check {
+  flex: none;
+  color: var(--color-text-info);
 }
 
 /* Inline compact mode (<= 360px height, no internal scrolling) */

@@ -5,6 +5,13 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import type { McpUiHostContext } from '@modelcontextprotocol/ext-apps';
 import {
+  computeDropdownPlacement,
+  findSelectedOptionIndex,
+  getSelectOptionId,
+  renderSelectMenu,
+  resolveNextSelectIndex,
+} from './dropdown';
+import {
   WIDE_BREAKPOINT_PX,
   computeSessionRequestsCacheKey,
   computeSparklinePoints,
@@ -26,6 +33,7 @@ import {
   renderWideSessionRequests,
   resolveFocusedSession,
   resolveHoverTip,
+  resolveSelectSpec,
 } from './render';
 import type {
   AuxRequestListMode,
@@ -252,7 +260,291 @@ function mount(): void {
   let hoveredSparkIdx: number | null = null;
   let hoveredDotIdx: number | null = null;
 
+  // Floating custom select portal (avoids Windows Chromium native <select> dark-mode popup bugs)
+  let dropdownLayer = document.getElementById('aum-dropdown-layer');
+  if (!dropdownLayer) {
+    dropdownLayer = document.createElement('div');
+    dropdownLayer.id = 'aum-dropdown-layer';
+    dropdownLayer.className = 'aum-select-layer';
+    document.body.appendChild(dropdownLayer);
+  }
+  const dropdownHost: HTMLElement = dropdownLayer;
+  let selectActiveIndex = -1;
+  let openSelectOptionsKey = '';
+  let lastSelectPointerX = Number.NaN;
+  let lastSelectPointerY = Number.NaN;
+
   const state: UIState = createInitialUIState(window.innerWidth || 400);
+
+  function selectSpecSignature(
+    spec: NonNullable<ReturnType<typeof resolveSelectSpec>>,
+  ): string {
+    return `${spec.value}\n${spec.options
+      .map((opt) => `${opt.value}\t${opt.label}\t${opt.disabled ? 1 : 0}`)
+      .join('\n')}`;
+  }
+
+  function getOpenSelectTrigger(selectId: string): HTMLButtonElement | null {
+    return root.querySelector<HTMLButtonElement>(
+      `[data-select-trigger="${CSS.escape(selectId)}"]`,
+    );
+  }
+
+  function syncSelectTriggerExpanded(selectId: string, open: boolean): void {
+    const trigger = getOpenSelectTrigger(selectId);
+    if (!trigger) {
+      return;
+    }
+    trigger.setAttribute('aria-expanded', open ? 'true' : 'false');
+    trigger.classList.toggle('is-open', open);
+  }
+
+  function positionSelectMenu(selectId: string): boolean {
+    const trigger = getOpenSelectTrigger(selectId);
+    const menu = dropdownHost.querySelector<HTMLElement>('[data-select-menu]');
+    const list = dropdownHost.querySelector<HTMLElement>('[data-select-list]');
+    if (!trigger || !menu || !list || trigger.disabled) {
+      return false;
+    }
+    const rect = trigger.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) {
+      return false;
+    }
+    const vw = window.innerWidth || 400;
+    const vh = window.innerHeight || 600;
+    if (rect.bottom < 0 || rect.top > vh || rect.right < 0 || rect.left > vw) {
+      return false;
+    }
+
+    menu.style.width = 'max-content';
+    const naturalWidth = Math.ceil(menu.offsetWidth);
+    const optionCount = list.querySelectorAll('[data-select-option-idx]').length;
+    const estimatedContentHeightPx = optionCount * 26 + 10;
+
+    const placement = computeDropdownPlacement(
+      rect,
+      { width: vw, height: vh },
+      {
+        preferredWidthPx: naturalWidth,
+        estimatedContentHeightPx,
+      },
+    );
+
+    menu.dataset.direction = placement.direction;
+    menu.style.left = `${placement.left}px`;
+    menu.style.width = `${placement.width}px`;
+    if (placement.direction === 'up' && placement.bottom !== null) {
+      menu.style.top = '';
+      menu.style.bottom = `${placement.bottom}px`;
+    } else if (placement.top !== null) {
+      menu.style.bottom = '';
+      menu.style.top = `${placement.top}px`;
+    }
+    list.style.maxHeight = `${Math.max(48, placement.maxHeight - 8)}px`;
+    return true;
+  }
+
+  function scrollSelectOptionIntoView(
+    index: number,
+    align: 'center' | 'nearest',
+  ): void {
+    const list = dropdownHost.querySelector<HTMLElement>('[data-select-list]');
+    if (!list || index < 0) {
+      return;
+    }
+    const optEl = list.querySelector<HTMLElement>(
+      `[data-select-option-idx="${index}"]`,
+    );
+    if (!optEl) {
+      return;
+    }
+    const optTop = optEl.offsetTop;
+    const optBottom = optTop + optEl.offsetHeight;
+    if (align === 'center') {
+      const target = optTop - (list.clientHeight - optEl.offsetHeight) / 2;
+      const maxScroll = Math.max(0, list.scrollHeight - list.clientHeight);
+      list.scrollTop = Math.max(0, Math.min(maxScroll, Math.round(target)));
+      return;
+    }
+    if (optTop < list.scrollTop) {
+      list.scrollTop = optTop;
+    } else if (optBottom > list.scrollTop + list.clientHeight) {
+      list.scrollTop = optBottom - list.clientHeight;
+    }
+  }
+
+  function setSelectActiveIndex(
+    nextIndex: number,
+    scrollMode: 'nearest' | 'none',
+  ): void {
+    const selectId = state.openSelectId;
+    if (selectId === null || nextIndex < 0) {
+      return;
+    }
+    const menu = dropdownHost.querySelector<HTMLElement>('[data-select-menu]');
+    if (!menu) {
+      return;
+    }
+    if (selectActiveIndex !== nextIndex) {
+      if (selectActiveIndex >= 0) {
+        const prevEl = menu.querySelector<HTMLElement>(
+          `[data-select-option-idx="${selectActiveIndex}"]`,
+        );
+        if (prevEl) {
+          prevEl.classList.remove('is-active');
+        }
+      }
+      selectActiveIndex = nextIndex;
+      const nextEl = menu.querySelector<HTMLElement>(
+        `[data-select-option-idx="${nextIndex}"]`,
+      );
+      if (nextEl) {
+        nextEl.classList.add('is-active');
+      }
+      menu.setAttribute(
+        'aria-activedescendant',
+        getSelectOptionId(selectId, nextIndex),
+      );
+    }
+    if (scrollMode === 'nearest') {
+      scrollSelectOptionIntoView(nextIndex, 'nearest');
+    }
+  }
+
+  function closeSelect(options: { restoreFocus?: boolean } = {}): void {
+    const prevId = state.openSelectId;
+    if (prevId === null) {
+      return;
+    }
+    state.openSelectId = null;
+    selectActiveIndex = -1;
+    openSelectOptionsKey = '';
+    dropdownHost.innerHTML = '';
+    syncSelectTriggerExpanded(prevId, false);
+    if (options.restoreFocus) {
+      const trigger = getOpenSelectTrigger(prevId);
+      if (trigger && !trigger.disabled) {
+        trigger.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  function openSelect(selectId: string): void {
+    if (!payload || state.isSavingPref) {
+      return;
+    }
+    const spec = resolveSelectSpec(selectId, payload);
+    if (!spec || spec.options.length === 0) {
+      return;
+    }
+    const trigger = getOpenSelectTrigger(selectId);
+    if (!trigger || trigger.disabled) {
+      return;
+    }
+    hideTip();
+    if (state.openSelectId !== null && state.openSelectId !== selectId) {
+      closeSelect({ restoreFocus: false });
+    }
+    state.openSelectId = selectId;
+    selectActiveIndex = findSelectedOptionIndex(spec.options, spec.value);
+    lastSelectPointerX = Number.NaN;
+    lastSelectPointerY = Number.NaN;
+    openSelectOptionsKey = selectSpecSignature(spec);
+    syncSelectTriggerExpanded(selectId, true);
+    dropdownHost.innerHTML = renderSelectMenu({
+      id: spec.id,
+      options: spec.options,
+      value: spec.value,
+      activeIndex: selectActiveIndex,
+      ariaLabel: spec.ariaLabel,
+      ariaLabelledBy: spec.ariaLabelledBy,
+    });
+    if (!positionSelectMenu(selectId)) {
+      closeSelect({ restoreFocus: false });
+      return;
+    }
+    scrollSelectOptionIntoView(selectActiveIndex, 'center');
+    const menu = dropdownHost.querySelector<HTMLElement>('[data-select-menu]');
+    menu?.focus({ preventScroll: true });
+  }
+
+  function syncOpenSelectPortal(): void {
+    const selectId = state.openSelectId;
+    if (selectId === null) {
+      return;
+    }
+    if (!payload || state.isSavingPref) {
+      closeSelect({ restoreFocus: false });
+      return;
+    }
+    const spec = resolveSelectSpec(selectId, payload);
+    const trigger = getOpenSelectTrigger(selectId);
+    if (!spec || spec.options.length === 0 || !trigger || trigger.disabled) {
+      closeSelect({ restoreFocus: false });
+      return;
+    }
+    const nextKey = selectSpecSignature(spec);
+    if (nextKey !== openSelectOptionsKey || !dropdownHost.firstElementChild) {
+      const prevScrollTop =
+        dropdownHost.querySelector<HTMLElement>('[data-select-list]')?.scrollTop ?? 0;
+      const wasFocused = dropdownHost.contains(document.activeElement);
+      selectActiveIndex =
+        selectActiveIndex >= 0 &&
+        selectActiveIndex < spec.options.length &&
+        !spec.options[selectActiveIndex]?.disabled
+          ? selectActiveIndex
+          : findSelectedOptionIndex(spec.options, spec.value);
+      openSelectOptionsKey = nextKey;
+      dropdownHost.innerHTML = renderSelectMenu({
+        id: spec.id,
+        options: spec.options,
+        value: spec.value,
+        activeIndex: selectActiveIndex,
+        ariaLabel: spec.ariaLabel,
+        ariaLabelledBy: spec.ariaLabelledBy,
+      });
+      if (!positionSelectMenu(selectId)) {
+        closeSelect({ restoreFocus: false });
+        return;
+      }
+      const nextList = dropdownHost.querySelector<HTMLElement>('[data-select-list]');
+      if (nextList && prevScrollTop > 0) {
+        nextList.scrollTop = prevScrollTop;
+      }
+      if (wasFocused) {
+        dropdownHost
+          .querySelector<HTMLElement>('[data-select-menu]')
+          ?.focus({ preventScroll: true });
+      }
+      return;
+    }
+    if (!positionSelectMenu(selectId)) {
+      closeSelect({ restoreFocus: false });
+    }
+  }
+
+  function commitSelectOption(selectId: string, optionIndex: number): void {
+    if (!payload) {
+      closeSelect({ restoreFocus: false });
+      return;
+    }
+    const spec = resolveSelectSpec(selectId, payload);
+    const opt = spec?.options[optionIndex];
+    if (!spec || !opt || opt.disabled) {
+      return;
+    }
+    const changed = opt.value !== spec.value;
+    closeSelect({ restoreFocus: true });
+    if (!changed) {
+      return;
+    }
+    if (selectId === 'billing-day') {
+      const parsed = Number.parseInt(opt.value, 10);
+      if (Number.isInteger(parsed) && parsed >= -1 && parsed <= 31) {
+        void savePreferences({ billingDay: parsed });
+      }
+    }
+  }
 
   function clearTipTimer(): void {
     if (tipEnterTimer !== null) {
@@ -429,6 +721,7 @@ function mount(): void {
     if (shownTipKey !== null) {
       placeAndShowTip(shownTipKey);
     }
+    syncOpenSelectPortal();
   }
 
   function isActiveDashboard(): boolean {
@@ -873,6 +1166,9 @@ function mount(): void {
 
   // Delegated UI event listeners (CSP-safe: zero inline handlers)
   root.addEventListener('pointerover', (event) => {
+    if (state.openSelectId !== null) {
+      return;
+    }
     const target = event.target as HTMLElement | null;
     const tipEl = target?.closest<HTMLElement>('[data-tip-key]');
     const nextKey = tipEl?.dataset.tipKey ?? null;
@@ -1069,13 +1365,133 @@ function mount(): void {
 
   document.addEventListener(
     'scroll',
-    () => {
+    (event) => {
       if (shownTipKey !== null || hoveredTipKey !== null) {
         hideTip();
+      }
+      if (state.openSelectId !== null) {
+        const target = event.target as Node | null;
+        if (target && dropdownHost.contains(target)) {
+          return;
+        }
+        if (!positionSelectMenu(state.openSelectId)) {
+          closeSelect({ restoreFocus: false });
+        }
       }
     },
     { capture: true, passive: true },
   );
+
+  document.addEventListener(
+    'pointerdown',
+    (event) => {
+      if (state.openSelectId === null) {
+        return;
+      }
+      const target = event.target as Node | null;
+      if (target && dropdownHost.contains(target)) {
+        return;
+      }
+      const trigger = getOpenSelectTrigger(state.openSelectId);
+      if (target && trigger && trigger.contains(target)) {
+        return;
+      }
+      closeSelect({ restoreFocus: false });
+    },
+    { capture: true },
+  );
+
+  dropdownHost.addEventListener('click', (event) => {
+    if (state.openSelectId === null) {
+      return;
+    }
+    const target = event.target as HTMLElement | null;
+    const optBtn = target?.closest<HTMLButtonElement>('[data-select-option-idx]');
+    if (!optBtn || optBtn.disabled) {
+      return;
+    }
+    const idx = Number.parseInt(optBtn.dataset.selectOptionIdx ?? '', 10);
+    if (Number.isInteger(idx) && idx >= 0) {
+      commitSelectOption(state.openSelectId, idx);
+    }
+  });
+
+  dropdownHost.addEventListener('pointermove', (event) => {
+    if (state.openSelectId === null) {
+      return;
+    }
+    if (
+      event.clientX === lastSelectPointerX &&
+      event.clientY === lastSelectPointerY
+    ) {
+      return;
+    }
+    lastSelectPointerX = event.clientX;
+    lastSelectPointerY = event.clientY;
+    const target = event.target as HTMLElement | null;
+    const optBtn = target?.closest<HTMLButtonElement>('[data-select-option-idx]');
+    if (!optBtn || optBtn.disabled) {
+      return;
+    }
+    const idx = Number.parseInt(optBtn.dataset.selectOptionIdx ?? '', 10);
+    if (Number.isInteger(idx) && idx >= 0 && idx !== selectActiveIndex) {
+      setSelectActiveIndex(idx, 'none');
+    }
+  });
+
+  document.addEventListener('keydown', (event) => {
+    if (state.openSelectId === null) {
+      return;
+    }
+    if (!payload) {
+      closeSelect({ restoreFocus: false });
+      return;
+    }
+    const spec = resolveSelectSpec(state.openSelectId, payload);
+    if (!spec) {
+      closeSelect({ restoreFocus: false });
+      return;
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeSelect({ restoreFocus: true });
+      return;
+    }
+    if (event.key === 'Tab') {
+      closeSelect({ restoreFocus: true });
+      return;
+    }
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      if (selectActiveIndex >= 0) {
+        commitSelectOption(state.openSelectId, selectActiveIndex);
+      }
+      return;
+    }
+    if (
+      event.key === 'ArrowDown' ||
+      event.key === 'ArrowUp' ||
+      event.key === 'Home' ||
+      event.key === 'End' ||
+      event.key === 'PageDown' ||
+      event.key === 'PageUp'
+    ) {
+      event.preventDefault();
+      const nextIdx = resolveNextSelectIndex(
+        spec.options,
+        selectActiveIndex,
+        event.key,
+      );
+      if (nextIdx >= 0) {
+        setSelectActiveIndex(nextIdx, 'nearest');
+      }
+    }
+  });
+
+  window.addEventListener('blur', () => {
+    closeSelect({ restoreFocus: false });
+  });
 
   root.addEventListener('click', (event) => {
     hideTip();
@@ -1363,6 +1779,17 @@ function mount(): void {
         }
         break;
       }
+      case 'toggle-select': {
+        const selectId = actionEl.dataset.selectId;
+        if (selectId) {
+          if (state.openSelectId === selectId) {
+            closeSelect({ restoreFocus: true });
+          } else {
+            openSelect(selectId);
+          }
+        }
+        break;
+      }
       case 'copy-hint': {
         const cmd = payload?.officialQuota.setupHintCommand || 'agy statusline';
         void copyText(cmd).then((ok) => {
@@ -1383,16 +1810,6 @@ function mount(): void {
       }
       default:
         break;
-    }
-  });
-
-  root.addEventListener('change', (event) => {
-    const target = event.target as HTMLSelectElement | null;
-    if (target?.dataset.action === 'set-billing-day') {
-      const parsed = Number.parseInt(target.value, 10);
-      if (Number.isInteger(parsed) && parsed >= -1 && parsed <= 31) {
-        void savePreferences({ billingDay: parsed });
-      }
     }
   });
 
@@ -1470,6 +1887,19 @@ function mount(): void {
     }
     const keyTarget = event.target as HTMLElement | null;
     if (
+      state.openSelectId === null &&
+      (event.key === 'ArrowDown' || event.key === 'ArrowUp') &&
+      keyTarget?.dataset.action === 'toggle-select'
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      const selectId = keyTarget.dataset.selectId;
+      if (selectId) {
+        openSelect(selectId);
+      }
+      return;
+    }
+    if (
       (event.key === 'Enter' || event.key === ' ') &&
       keyTarget?.dataset.action === 'toggle-speed-chart' &&
       keyTarget.tagName !== 'BUTTON'
@@ -1523,9 +1953,14 @@ function mount(): void {
       const isWide = nextWidth >= WIDE_BREAKPOINT_PX;
       state.viewportWidth = nextWidth;
       if (payload && payload.viewMode === 'dashboard' && wasWide !== isWide) {
+        closeSelect({ restoreFocus: false });
         render();
         if (isActiveRequestsExpanded()) {
           ensureFocusedSessionRequestsLoaded({ silent: true });
+        }
+      } else if (state.openSelectId !== null) {
+        if (!positionSelectMenu(state.openSelectId)) {
+          closeSelect({ restoreFocus: false });
         }
       }
       if (expandedFromHidden) {
