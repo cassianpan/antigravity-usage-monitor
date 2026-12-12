@@ -91,6 +91,26 @@ export interface PeriodSummary {
   geminiUncachedInputTokens?: number;
 }
 
+export type CollaborationMode = 'solo' | 'swarm' | 'teamwork' | 'subagent';
+
+export interface ModelSourceShare {
+  mode: CollaborationMode;
+  share: number;
+  costUSD: number;
+  totalTokens: number;
+  requestCount: number;
+  conversationCount: number;
+}
+
+export interface CollaborationModeSummary {
+  mode: CollaborationMode;
+  costUSD: number;
+  share: number;
+  totalTokens: number;
+  requestCount: number;
+  conversationCount: number;
+}
+
 export interface ModelBreakdownItem {
   modelId: string;
   displayName: string;
@@ -106,6 +126,8 @@ export interface ModelBreakdownItem {
   cacheHitRate: number;
   requestCount: number;
   isUnpriced: boolean;
+  sourceBreakdown?: ModelSourceShare[];
+  hasNonSoloSources?: boolean;
 }
 
 export interface DailyTrendPoint {
@@ -208,6 +230,34 @@ export interface SessionRequestsPayload {
   requests: SessionRequestItem[];
 }
 
+export interface SessionChildItem {
+  conversationId: string;
+  shortId: string;
+  title: string;
+  agentName: string;
+  mode: CollaborationMode;
+  primaryModel: string;
+  displayModel: string;
+  estimatedCostUSD: number;
+  uncachedInputCostUSD?: number;
+  outputCostUSD?: number;
+  cacheReadCostUSD?: number;
+  cacheSavingsUSD?: number;
+  uncachedInputTokens?: number;
+  cacheReadTokens?: number;
+  outputTokens?: number;
+  thinkingTokens?: number;
+  thinkingShare?: number;
+  cacheHitRate?: number;
+  totalTokens: number;
+  turnCount: number;
+  lastUpdatedAt: string;
+  isRunning: boolean;
+  outputSpeed?: SessionOutputSpeed | null;
+  contextSummary?: SessionContextSummary;
+  peakRequest?: SessionPeakRequestSummary;
+}
+
 export interface SessionUsageItem {
   conversationId: string;
   shortId: string;
@@ -234,6 +284,19 @@ export interface SessionUsageItem {
   outputSpeed?: SessionOutputSpeed | null;
   contextSummary?: SessionContextSummary;
   peakRequest?: SessionPeakRequestSummary;
+  collaborationMode?: CollaborationMode;
+  agentName?: string;
+  parentConversationId?: string;
+  rootConversationId?: string;
+  childSessions?: SessionChildItem[];
+  subtreeEstimatedCostUSD?: number;
+  subtreeTotalTokens?: number;
+  subtreeTurnCount?: number;
+  subtreeLastUpdatedAt?: string;
+  dominantChildMode?: CollaborationMode;
+  childPrimaryModel?: string;
+  childPrimaryDisplayModel?: string;
+  hasModelDrift?: boolean;
 }
 
 export interface RunningAgentsPayload {
@@ -258,6 +321,7 @@ export interface DashboardPayload {
   officialQuota: OfficialQuotaPayload;
   periods: Record<PeriodKey, PeriodSummary>;
   modelsByPeriod: Record<PeriodKey, ModelBreakdownItem[]>;
+  collaborationByPeriod?: Record<PeriodKey, CollaborationModeSummary[]>;
   dailyTrend: DailyTrendPoint[];
   activeSession: SessionUsageItem | null;
   sessions: SessionUsageItem[];

@@ -1,5 +1,97 @@
 import fs from 'node:fs';
-import type { RunningAgentsPayload, SessionSource } from '../shared/types.ts';
+import path from 'node:path';
+import type { CollaborationMode, RunningAgentsPayload, SessionSource } from '../shared/types.ts';
+
+export interface RawTopologyInput {
+  conversationId: string;
+  parentConversationId: string;
+  agentName: string;
+  nestingDepth: number;
+}
+
+export interface TopologyClassification {
+  conversationId: string;
+  parentConversationId: string;
+  rootConversationId: string;
+  agentName: string;
+  nestingDepth: number;
+  mode: CollaborationMode;
+}
+
+const BUILTIN_SUBAGENT_NAMES = new Set(['browser', 'research', 'self', 'image-generator']);
+const MAX_TOPOLOGY_CHAIN_DEPTH = 16;
+
+function isTeamworkAgentName(raw: string): boolean {
+  const lower = raw.trim().toLowerCase();
+  return lower === 'teamwork' || lower.startsWith('teamwork_');
+}
+
+/**
+ * Pure collaboration topology classifier matching Swift `ConversationTopologyClassifier.classify`:
+ * priority: teamwork > solo (no parent) > builtin subagent > swarm (swarm.json ancestor) > subagent.
+ */
+export function classifyConversationTopology(
+  rows: RawTopologyInput[],
+  swarmCoordinatorIds: Set<string>,
+): Map<string, TopologyClassification> {
+  const rowById = new Map<string, RawTopologyInput>();
+  for (const row of rows) {
+    if (row.conversationId) {
+      rowById.set(row.conversationId, row);
+    }
+  }
+
+  const result = new Map<string, TopologyClassification>();
+  for (const [cid, row] of rowById.entries()) {
+    const chain: string[] = [cid];
+    const visited = new Set<string>([cid]);
+    let cursor = row.parentConversationId;
+    let hops = 0;
+    while (cursor && hops < MAX_TOPOLOGY_CHAIN_DEPTH && !visited.has(cursor)) {
+      visited.add(cursor);
+      chain.push(cursor);
+      hops += 1;
+      const parentRow = rowById.get(cursor);
+      if (parentRow) {
+        cursor = parentRow.parentConversationId;
+      } else {
+        break;
+      }
+    }
+
+    const rootId = chain[chain.length - 1] ?? cid;
+    const lowerSelfAgent = row.agentName.trim().toLowerCase();
+    const hasTeamworkInChain = chain.some((id) => {
+      const name = rowById.get(id)?.agentName;
+      return typeof name === 'string' && isTeamworkAgentName(name);
+    });
+    const hasSwarmAncestor = chain.slice(1).some((id) => swarmCoordinatorIds.has(id));
+
+    let mode: CollaborationMode;
+    if (hasTeamworkInChain) {
+      mode = 'teamwork';
+    } else if (!row.parentConversationId) {
+      mode = 'solo';
+    } else if (BUILTIN_SUBAGENT_NAMES.has(lowerSelfAgent)) {
+      mode = 'subagent';
+    } else if (hasSwarmAncestor) {
+      mode = 'swarm';
+    } else {
+      mode = 'subagent';
+    }
+
+    result.set(cid, {
+      conversationId: cid,
+      parentConversationId: row.parentConversationId,
+      rootConversationId: rootId,
+      agentName: row.agentName,
+      nestingDepth: row.nestingDepth,
+      mode,
+    });
+  }
+
+  return result;
+}
 
 export interface ConversationMeta {
   conversationId: string;
@@ -10,6 +102,9 @@ export interface ConversationMeta {
   lastModifiedMs: number | null;
   nestingDepth: number;
   parentConversationId: string;
+  agentName?: string;
+  rootConversationId?: string;
+  collaborationMode?: CollaborationMode;
 }
 
 export interface AgentInspectionResult {
@@ -84,7 +179,23 @@ interface RawSummaryRow {
   killed: number;
   nestingDepth: number;
   parentId: string;
+  agentName: string;
   lastModifiedMs: number | null;
+}
+
+function hasRegularSwarmMarker(brainDirs: string[], conversationId: string): boolean {
+  for (const brainDir of brainDirs) {
+    const markerPath = path.join(brainDir, conversationId, '.system_generated', 'swarm', 'swarm.json');
+    try {
+      const lst = fs.lstatSync(markerPath);
+      if (!lst.isSymbolicLink() && lst.isFile()) {
+        return true;
+      }
+    } catch {
+      // ignore missing marker
+    }
+  }
+  return false;
 }
 
 function queryDatabase(
@@ -92,6 +203,7 @@ function queryDatabase(
   dbPath: string,
   cutoffMs: number,
   source: SessionSource,
+  brainDirs: string[],
 ): { ok: boolean; runningTopLevelCount: number; metaById: Map<string, ConversationMeta> } {
   const empty = { ok: false, runningTopLevelCount: 0, metaById: new Map<string, ConversationMeta>() };
   try {
@@ -106,12 +218,24 @@ function queryDatabase(
   let db: SqliteDatabaseLike | null = null;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true, timeout: 200 });
+    let hasAgentName = false;
+    try {
+      const infoRows = db.prepare('PRAGMA table_info(conversation_summaries)').all();
+      hasAgentName = infoRows.some((col) => col.name === 'agent_name');
+    } catch {
+      hasAgentName = false;
+    }
+
+    const selectCols = hasAgentName
+      ? 'conversation_id, title, status, killed, nesting_depth, parent_conversation_id, agent_name, last_modified_time'
+      : 'conversation_id, title, status, killed, nesting_depth, parent_conversation_id, last_modified_time';
+
     const rawRows = db
       .prepare(
-        `SELECT conversation_id, title, status, killed, nesting_depth, parent_conversation_id, last_modified_time
+        `SELECT ${selectCols}
          FROM conversation_summaries
          ORDER BY last_modified_time DESC
-         LIMIT 500`,
+         LIMIT 2000`,
       )
       .all();
 
@@ -126,6 +250,7 @@ function queryDatabase(
         killed: typeof r.killed === 'number' ? r.killed : 0,
         nestingDepth: typeof r.nesting_depth === 'number' ? r.nesting_depth : 0,
         parentId: typeof r.parent_conversation_id === 'string' ? r.parent_conversation_id.trim() : '',
+        agentName: typeof r.agent_name === 'string' ? r.agent_name.trim() : '',
         lastModifiedMs: parseSqliteTimestampMs(r.last_modified_time),
       });
     }
@@ -161,9 +286,33 @@ function queryDatabase(
       }
     }
 
+    const candidateParents = new Set<string>();
+    for (const r of rows) {
+      if (r.parentId) candidateParents.add(r.parentId);
+    }
+    const swarmCoordinatorIds = new Set<string>();
+    if (brainDirs.length > 0) {
+      for (const pid of candidateParents) {
+        if (hasRegularSwarmMarker(brainDirs, pid)) {
+          swarmCoordinatorIds.add(pid);
+        }
+      }
+    }
+
+    const topo = classifyConversationTopology(
+      rows.map((r) => ({
+        conversationId: r.id,
+        parentConversationId: r.parentId,
+        agentName: r.agentName,
+        nestingDepth: r.nestingDepth,
+      })),
+      swarmCoordinatorIds,
+    );
+
     const metaById = new Map<string, ConversationMeta>();
     for (const r of rows) {
       const isRunning = topLevelIds.has(r.id);
+      const node = topo.get(r.id);
       metaById.set(r.id, {
         conversationId: r.id,
         title: r.title || r.id.slice(0, 8),
@@ -173,6 +322,9 @@ function queryDatabase(
         lastModifiedMs: r.lastModifiedMs,
         nestingDepth: r.nestingDepth,
         parentConversationId: r.parentId,
+        agentName: r.agentName,
+        rootConversationId: node?.rootConversationId ?? r.id,
+        collaborationMode: node?.mode ?? 'solo',
       });
     }
 
@@ -201,6 +353,7 @@ function queryDatabase(
 export async function inspectRunningAgents(options: {
   desktopDbCandidates: string[];
   cliDbPath: string;
+  brainDirs?: string[];
   now?: Date;
   maxStaleMs?: number;
   sqliteLoader?: () => Promise<SqliteModuleLike | null>;
@@ -228,8 +381,10 @@ export async function inspectRunningAgents(options: {
   let cliCount = 0;
   const conversationsById = new Map<string, ConversationMeta>();
 
+  const brainDirs = options.brainDirs ?? [];
+
   for (const desktopDbPath of options.desktopDbCandidates) {
-    const res = queryDatabase(sqliteMod.DatabaseSync, desktopDbPath, cutoffMs, 'desktop');
+    const res = queryDatabase(sqliteMod.DatabaseSync, desktopDbPath, cutoffMs, 'desktop', brainDirs);
     if (res.ok) {
       anyAvailable = true;
       desktopCount += res.runningTopLevelCount;
@@ -243,7 +398,7 @@ export async function inspectRunningAgents(options: {
     }
   }
 
-  const cliRes = queryDatabase(sqliteMod.DatabaseSync, options.cliDbPath, cutoffMs, 'cli');
+  const cliRes = queryDatabase(sqliteMod.DatabaseSync, options.cliDbPath, cutoffMs, 'cli', brainDirs);
   if (cliRes.ok) {
     anyAvailable = true;
     cliCount = cliRes.runningTopLevelCount;

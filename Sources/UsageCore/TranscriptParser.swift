@@ -18,12 +18,17 @@ public enum ISO8601DateParser {
 }
 
 public struct TranscriptParser: Sendable {
+    private struct RawToolCall: Decodable {
+        let name: String?
+    }
+
     private struct RawLine: Decodable {
         let createdAt: String?
         let model: String?
         let inputTokens: Int?
         let cacheReadTokens: Int?
         let outputTokens: Int?
+        let toolCalls: [RawToolCall]?
 
         enum CodingKeys: String, CodingKey {
             case createdAt = "created_at"
@@ -31,32 +36,43 @@ public struct TranscriptParser: Sendable {
             case inputTokens = "input_tokens"
             case cacheReadTokens = "cache_read_tokens"
             case outputTokens = "output_tokens"
+            case toolCalls = "tool_calls"
         }
     }
 
     public init() {}
 
     public func parseLine(_ data: Data, conversationId: String, fallbackModel: String? = nil) -> TranscriptRecord? {
-        parseLine(data, conversationId: conversationId, fallbackModel: fallbackModel, decoder: JSONDecoder())
+        parseLineWithTools(data, conversationId: conversationId, fallbackModel: fallbackModel, decoder: JSONDecoder()).record
     }
 
-    private func parseLine(
+    private func parseLineWithTools(
         _ data: Data,
         conversationId: String,
         fallbackModel: String?,
         decoder: JSONDecoder
-    ) -> TranscriptRecord? {
-        guard !data.isEmpty else { return nil }
+    ) -> (record: TranscriptRecord?, toolEvents: [ToolCallEvent]) {
+        guard !data.isEmpty else { return (nil, []) }
         guard let raw = try? decoder.decode(RawLine.self, from: data) else {
-            return nil
+            return (nil, [])
+        }
+        guard let createdAt = raw.createdAt, let timestamp = ISO8601DateParser.parse(createdAt) else {
+            return (nil, [])
+        }
+
+        var toolEvents: [ToolCallEvent] = []
+        if let rawCalls = raw.toolCalls, !rawCalls.isEmpty {
+            toolEvents.reserveCapacity(rawCalls.count)
+            for tc in rawCalls {
+                if let name = tc.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                    toolEvents.append(ToolCallEvent(timestamp: timestamp, name: name))
+                }
+            }
         }
 
         // Only lines carrying token metrics represent billed/tracked model responses.
         guard raw.inputTokens != nil || raw.outputTokens != nil || raw.cacheReadTokens != nil else {
-            return nil
-        }
-        guard let createdAt = raw.createdAt, let timestamp = ISO8601DateParser.parse(createdAt) else {
-            return nil
+            return (nil, toolEvents)
         }
 
         let explicitModel = raw.model?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -69,7 +85,7 @@ public struct TranscriptParser: Sendable {
             resolvedModel = "unknown"
         }
 
-        return TranscriptRecord(
+        let record = TranscriptRecord(
             timestamp: timestamp,
             model: resolvedModel,
             inputTokens: raw.inputTokens ?? 0,
@@ -77,6 +93,7 @@ public struct TranscriptParser: Sendable {
             outputTokens: raw.outputTokens ?? 0,
             conversationId: conversationId
         )
+        return (record, toolEvents)
     }
 
     public func parseData(_ data: Data, conversationId: String) -> [TranscriptRecord] {
@@ -85,7 +102,16 @@ public struct TranscriptParser: Sendable {
     }
 
     public func parseData(_ data: Data, conversationId: String, lastKnownModel: inout String?) -> [TranscriptRecord] {
+        parseDataWithTools(data, conversationId: conversationId, lastKnownModel: &lastKnownModel).records
+    }
+
+    public func parseDataWithTools(
+        _ data: Data,
+        conversationId: String,
+        lastKnownModel: inout String?
+    ) -> (records: [TranscriptRecord], toolEvents: [ToolCallEvent]) {
         var results: [TranscriptRecord] = []
+        var allTools: [ToolCallEvent] = []
         let decoder = JSONDecoder()
         let newline: UInt8 = 0x0A
         var start = data.startIndex
@@ -93,13 +119,19 @@ public struct TranscriptParser: Sendable {
         while start < data.endIndex {
             let end = data[start...].firstIndex(of: newline) ?? data.endIndex
             let slice = data[start..<end]
-            if !slice.isEmpty, let record = parseLine(Data(slice), conversationId: conversationId, fallbackModel: lastKnownModel, decoder: decoder) {
-                if record.model.lowercased() != "unknown" {
-                    lastKnownModel = record.model
-                } else {
-                    hasLeadingUnknown = true
+            if !slice.isEmpty {
+                let parsed = parseLineWithTools(Data(slice), conversationId: conversationId, fallbackModel: lastKnownModel, decoder: decoder)
+                if !parsed.toolEvents.isEmpty {
+                    allTools.append(contentsOf: parsed.toolEvents)
                 }
-                results.append(record)
+                if let record = parsed.record {
+                    if record.model.lowercased() != "unknown" {
+                        lastKnownModel = record.model
+                    } else {
+                        hasLeadingUnknown = true
+                    }
+                    results.append(record)
+                }
             }
             start = end < data.endIndex ? data.index(after: end) : data.endIndex
         }
@@ -117,7 +149,7 @@ public struct TranscriptParser: Sendable {
                 )
             }
         }
-        return results
+        return (results, allTools)
     }
 }
 
@@ -144,6 +176,7 @@ public final class TranscriptIndex: Sendable {
     }
 
     private struct FileCursor: Sendable {
+        var conversationId: String
         var inode: UInt64
         var byteOffset: UInt64
         var mtimeSec: Int
@@ -155,6 +188,8 @@ public final class TranscriptIndex: Sendable {
         var dbSignature: String?
         var dbFailureCount: Int = 0
         var lastFailedDBSignature: String? = nil
+        var recentToolEvents: [ToolCallEvent] = []
+        var latestToolEvent: ToolCallEvent? = nil
     }
 
     private struct State: Sendable {
@@ -168,6 +203,10 @@ public final class TranscriptIndex: Sendable {
     private let pricing: PricingCatalog
     private let state = Mutex<State>(State())
     private let refreshLock = Mutex<Void>(())
+
+    public var brainDirectories: [URL] {
+        sources.map(\.brainDirectory)
+    }
 
     public init(
         sources: [TranscriptSource],
@@ -339,6 +378,7 @@ public final class TranscriptIndex: Sendable {
                                 var lastModel: String? = nil
                                 let fresh = readSlice(fd: fd, offset: 0, fileSize: fileSize, conversationId: conversationId, lastKnownModel: &lastModel)
                                 cursor = FileCursor(
+                                    conversationId: conversationId,
                                     inode: inode,
                                     byteOffset: fresh.newOffset,
                                     mtimeSec: mtimeSec,
@@ -347,7 +387,9 @@ public final class TranscriptIndex: Sendable {
                                     headFingerprintLength: upgradedLen,
                                     records: fresh.records,
                                     lastKnownModel: lastModel,
-                                    dbSignature: nil
+                                    dbSignature: nil,
+                                    recentToolEvents: Self.pruneToolEvents(fresh.toolEvents),
+                                    latestToolEvent: fresh.toolEvents.last
                                 )
                                 fileChanged = true
                                 transcriptChanged = true
@@ -381,6 +423,11 @@ public final class TranscriptIndex: Sendable {
                                     }
                                 }
                                 cursor.records.append(contentsOf: delta.records)
+                                if !delta.toolEvents.isEmpty {
+                                    cursor.recentToolEvents.append(contentsOf: delta.toolEvents)
+                                    cursor.recentToolEvents = Self.pruneToolEvents(cursor.recentToolEvents)
+                                    cursor.latestToolEvent = delta.toolEvents.last
+                                }
                                 if !delta.records.isEmpty || (hadNoModelBefore && lastModel != nil) {
                                     fileChanged = true
                                     transcriptChanged = true
@@ -416,6 +463,7 @@ public final class TranscriptIndex: Sendable {
                         var lastModel: String? = nil
                         let fresh = readSlice(fd: fd, offset: 0, fileSize: fileSize, conversationId: conversationId, lastKnownModel: &lastModel)
                         let cursor = FileCursor(
+                            conversationId: conversationId,
                             inode: inode,
                             byteOffset: fresh.newOffset,
                             mtimeSec: mtimeSec,
@@ -424,7 +472,9 @@ public final class TranscriptIndex: Sendable {
                             headFingerprintLength: headData.count,
                             records: fresh.records,
                             lastKnownModel: lastModel,
-                            dbSignature: nil
+                            dbSignature: nil,
+                            recentToolEvents: Self.pruneToolEvents(fresh.toolEvents),
+                            latestToolEvent: fresh.toolEvents.last
                         )
                         cursors[path] = cursor
                         if !cursor.records.isEmpty {
@@ -576,20 +626,73 @@ public final class TranscriptIndex: Sendable {
         return candLatest > existLatest
     }
 
+    /// Returns a read-only per-conversation summary of enum tool names (latest tool and 1-hour coarse counts).
+    public func toolActivitySnapshot(now: Date = Date()) -> [String: ConversationToolActivity] {
+        let cursors = state.withLock { $0.cursors }
+        let cutoff = now.addingTimeInterval(-3600)
+        var byConv: [String: FileCursor] = [:]
+        for cursor in cursors.values {
+            let cid = cursor.conversationId
+            if let existing = byConv[cid] {
+                let candTs = cursor.latestToolEvent?.timestamp ?? .distantPast
+                let existTs = existing.latestToolEvent?.timestamp ?? .distantPast
+                if candTs > existTs || (candTs == existTs && cursor.records.count > existing.records.count) {
+                    byConv[cid] = cursor
+                }
+            } else {
+                byConv[cid] = cursor
+            }
+        }
+
+        var result: [String: ConversationToolActivity] = [:]
+        result.reserveCapacity(byConv.count)
+        for (cid, cursor) in byConv {
+            var editCount = 0
+            var commandCount = 0
+            var readCount = 0
+            for ev in cursor.recentToolEvents where ev.timestamp >= cutoff && ev.timestamp <= now {
+                let lower = ev.name.lowercased()
+                if ConversationToolActivity.editToolNames.contains(lower) {
+                    editCount += 1
+                } else if ConversationToolActivity.commandToolNames.contains(lower) {
+                    commandCount += 1
+                } else if ConversationToolActivity.readToolNames.contains(lower) {
+                    readCount += 1
+                }
+            }
+            if cursor.latestToolEvent != nil || editCount > 0 || commandCount > 0 || readCount > 0 {
+                result[cid] = ConversationToolActivity(
+                    latestToolName: cursor.latestToolEvent?.name,
+                    latestToolAt: cursor.latestToolEvent?.timestamp,
+                    recent1hEditCount: editCount,
+                    recent1hCommandCount: commandCount,
+                    recent1hReadCount: readCount
+                )
+            }
+        }
+        return result
+    }
+
+    private static func pruneToolEvents(_ events: [ToolCallEvent]) -> [ToolCallEvent] {
+        guard let latestTs = events.last?.timestamp else { return [] }
+        let keepAfter = latestTs.addingTimeInterval(-7200)
+        return events.filter { $0.timestamp >= keepAfter }
+    }
+
     private func readSlice(
         fd: Int32,
         offset: UInt64,
         fileSize: UInt64,
         conversationId: String,
         lastKnownModel: inout String?
-    ) -> (records: [TranscriptRecord], newOffset: UInt64) {
-        guard fileSize > offset else { return ([], offset) }
+    ) -> (records: [TranscriptRecord], toolEvents: [ToolCallEvent], newOffset: UInt64) {
+        guard fileSize > offset else { return ([], [], offset) }
         guard lseek(fd, off_t(offset), SEEK_SET) == off_t(offset) else {
-            return ([], offset)
+            return ([], [], offset)
         }
         guard let data = VersionedJSONFileStore.readAll(fd: fd, expectedSize: off_t(fileSize - offset)),
               !data.isEmpty else {
-            return ([], offset)
+            return ([], [], offset)
         }
 
         // Only advance offset up to the last complete newline so partial trailing writes are retried next refresh.
@@ -597,17 +700,15 @@ public final class TranscriptIndex: Sendable {
         if let lastNewline = data.lastIndex(of: newline) {
             let completeLength = data.distance(from: data.startIndex, to: lastNewline) + 1
             let completeData = data.prefix(completeLength)
-            let records = parser.parseData(completeData, conversationId: conversationId, lastKnownModel: &lastKnownModel)
-            return (records, offset + UInt64(completeLength))
+            let parsed = parser.parseDataWithTools(completeData, conversationId: conversationId, lastKnownModel: &lastKnownModel)
+            return (parsed.records, parsed.toolEvents, offset + UInt64(completeLength))
         } else {
             // Single line without trailing newline: attempt parse, only advance if valid JSON record.
-            if let record = parser.parseLine(data, conversationId: conversationId, fallbackModel: lastKnownModel) {
-                if record.model.lowercased() != "unknown" {
-                    lastKnownModel = record.model
-                }
-                return ([record], offset + UInt64(data.count))
+            let parsed = parser.parseDataWithTools(data, conversationId: conversationId, lastKnownModel: &lastKnownModel)
+            if !parsed.records.isEmpty || !parsed.toolEvents.isEmpty {
+                return (parsed.records, parsed.toolEvents, offset + UInt64(data.count))
             }
-            return ([], offset)
+            return ([], [], offset)
         }
     }
 }

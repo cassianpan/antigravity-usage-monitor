@@ -8,6 +8,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-12
+
+### Added
+
+- **Dual-end collaboration source attribution & model-drift detection (#19)**
+  - Reads local `conversation_summaries.db` (`conversation_id`, `parent_conversation_id`, `agent_name`, `nesting_depth` with `PRAGMA table_info` schema guard and symlink refusal) alongside `.system_generated/swarm/swarm.json` to classify conversations identically across Swift and Plugin into four buckets: **Solo**, **Swarm**, **Teamwork**, and **Subagent**.
+  - Extracts enum-only `tool_calls[].name` during incremental `transcript.jsonl` parsing (never reads prompts, command arguments, or credentials; `UsageLedger` v1 schema remains unchanged) to compute each active session's latest tool action and trailing 1-hour coarse tool counts (edit / command / read).
+  - Compares root session primary model against child dominant model to flag cross-tier **Model Drift** when subagents diverge from the parent model.
+- **Zero-noise macOS menu bar hover transparency (unchanged main panel layout)**
+  - **Model source attribution**: Hovering a model row or the "Other N models" popover appends source shares and subagent counts only when non-solo usage exists (e.g. `Source: Teamwork 93.7% (24 sub) · Subagent 6.3%`); solo-only models remain untouched.
+  - **Running agent activity hover**: Hovering the running-agents badge displays current model, today's spend/turns, latest context size, latest tool name, trailing 1h edit/command/read counts, silence age, and child model-drift hints.
+- **Antigravity Plugin Dashboard collaboration breakdown & grouped session tree**
+  - Adds a compact 4-color **By Collaboration** strip below Model Breakdown (rendered only when multi-agent usage exists) and mirrors model source attribution in hover tooltips.
+  - Adds a **Grouped / Flat** toggle to the wide Sessions table: grouped mode rolls multi-level subagents into their root session with subtree cost/tokens/recency ranking, `Teamwork / Swarm` & `Drift` badges, expandable child rows, and full child-session selection support (`outputSpeed`, `contextSummary`, `peakRequest`).
+  - Bumps the MCP App resource URI to `dashboard-v10.html` (preserving `dashboard-v9.html` and earlier compatibility).
+
 ## [0.4.0] - 2026-12-11
 
 ### Added

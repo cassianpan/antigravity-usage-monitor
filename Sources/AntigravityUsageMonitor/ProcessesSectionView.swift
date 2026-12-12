@@ -39,7 +39,12 @@ struct ProcessesSectionView: View {
                 if store.runningAgents.totalCount > 0 {
                     runningAgentBadge(count: store.runningAgents.totalCount, l10n: l10n)
                         .panelTip("proc.agents.header", center: tipCenter, alignment: .trailing) {
-                            runningAgentsTip(agents: store.runningAgents.allAgents, l10n: l10n)
+                            runningAgentsTip(
+                                agents: store.runningAgents.allAgents,
+                                activities: store.sessionActivities,
+                                preferences: preferences,
+                                l10n: l10n
+                            )
                         }
                     Text("·")
                         .font(.system(size: 11, weight: .bold))
@@ -62,6 +67,8 @@ struct ProcessesSectionView: View {
                             ProcessRowView(
                                 proc: proc,
                                 rowAgents: agentsForProcess(proc),
+                                activities: store.sessionActivities,
+                                preferences: preferences,
                                 isTerminating: store.terminatingProcessIds.contains(proc.id),
                                 l10n: l10n,
                                 tipCenter: tipCenter,
@@ -96,6 +103,8 @@ struct ProcessesSectionView: View {
 private struct ProcessRowView: View {
     let proc: RunningProcessInfo
     let rowAgents: [RunningAgentInfo]
+    let activities: [String: SessionActivitySnapshot]
+    let preferences: AppPreferences
     let isTerminating: Bool
     let l10n: L10n
     let tipCenter: TipCenter
@@ -116,7 +125,12 @@ private struct ProcessRowView: View {
             if !rowAgents.isEmpty {
                 runningAgentBadge(count: rowAgents.count, l10n: l10n)
                     .panelTip("proc.agents.row.\(proc.id)", center: tipCenter, alignment: .leading) {
-                        runningAgentsTip(agents: rowAgents, l10n: l10n)
+                        runningAgentsTip(
+                            agents: rowAgents,
+                            activities: activities,
+                            preferences: preferences,
+                            l10n: l10n
+                        )
                     }
             }
             if proc.isDetached {
@@ -197,14 +211,22 @@ private struct ProcessRowView: View {
     }
 }
 
-private func runningAgentsTip(agents: [RunningAgentInfo], l10n: L10n) -> Tip? {
+@MainActor
+private func runningAgentsTip(
+    agents: [RunningAgentInfo],
+    activities: [String: SessionActivitySnapshot],
+    preferences: AppPreferences,
+    l10n: L10n
+) -> Tip? {
     guard !agents.isEmpty else { return nil }
     let now = Date()
-    let rows: [Tip.Row] = agents.prefix(8).map { agent in
-        let title = agent.title.count > 30 ? String(agent.title.prefix(29)) + "…" : agent.title
+    let rows: [Tip.Row] = agents.prefix(8).enumerated().map { idx, agent in
+        let title = agent.title.count > 28 ? String(agent.title.prefix(27)) + "…" : agent.title
+        let activity = activities[agent.id]
+        let refTime = activity?.lastResponseAt ?? agent.lastModifiedAt
+        let ageSeconds: TimeInterval? = refTime.map { max(0, now.timeIntervalSince($0)) }
         let ageText: String = {
-            guard let modified = agent.lastModifiedAt else { return "" }
-            let age = max(0, now.timeIntervalSince(modified))
+            guard let age = ageSeconds else { return "" }
             if age < 60 { return l10n.zh ? "刚刚" : "now" }
             return UsageFormatter.relativeAge(age, zh: l10n.zh)
         }()
@@ -215,7 +237,76 @@ private func runningAgentsTip(agents: [RunningAgentInfo], l10n: L10n) -> Tip? {
         } else {
             rightValue = ageText.isEmpty ? (l10n.zh ? "运行中" : "Running") : ageText
         }
-        return Tip.Row(title, rightValue, color: Palette.secondary, dot: Color(hex: 0x7AB8FF))
+
+        let isLongSilent = (ageSeconds ?? 0) >= 20 * 60
+        let dotColor: Color = isLongSilent ? Palette.warning : Color(hex: 0x7AB8FF)
+        let rightColor: Color = isLongSilent ? Palette.warning : Palette.secondary
+
+        var subLines: [String] = []
+        if let act = activity {
+            var line1: [String] = []
+            if let modelName = act.latestModelDisplayName, !modelName.isEmpty {
+                line1.append(modelName)
+            }
+            if act.todayRequestCount > 0 {
+                let turns = l10n.zh ? "\(act.todayRequestCount) 轮" : "\(act.todayRequestCount) turns"
+                if act.todayCostUSD > 0 {
+                    line1.append("\(preferences.formatMoney(act.todayCostUSD)) · \(turns)")
+                } else {
+                    line1.append(turns)
+                }
+            }
+            if act.latestContextTokens > 0 {
+                let ctx = UsageFormatter.compactTokens(act.latestContextTokens)
+                line1.append(l10n.zh ? "上下文 \(ctx)" : "Ctx \(ctx)")
+            }
+            if !line1.isEmpty {
+                subLines.append(line1.joined(separator: " · "))
+            }
+
+            var line2: [String] = []
+            if let tool = act.latestToolName, !tool.isEmpty {
+                line2.append(tool)
+            }
+            if act.hasRecentToolCounts {
+                var counts: [String] = []
+                if act.recent1hEditCount > 0 {
+                    counts.append(l10n.zh ? "编辑 \(act.recent1hEditCount)" : "edit \(act.recent1hEditCount)")
+                }
+                if act.recent1hCommandCount > 0 {
+                    counts.append(l10n.zh ? "命令 \(act.recent1hCommandCount)" : "cmd \(act.recent1hCommandCount)")
+                }
+                if act.recent1hReadCount > 0 {
+                    counts.append(l10n.zh ? "读 \(act.recent1hReadCount)" : "read \(act.recent1hReadCount)")
+                }
+                if !counts.isEmpty {
+                    line2.append(counts.joined(separator: " · "))
+                }
+            }
+            if !line2.isEmpty {
+                subLines.append(line2.joined(separator: " · "))
+            }
+
+            if let child = act.childSummary, child.hasModelDrift {
+                let modeName = child.mode.displayName(zh: l10n.zh)
+                let driftText = l10n.zh
+                    ? "↳ \(modeName) ×\(child.childCount)（模型不一致：\(child.childPrimaryModelDisplayName)）"
+                    : "↳ \(modeName) ×\(child.childCount) (drift: \(child.childPrimaryModelDisplayName))"
+                subLines.append(driftText)
+            }
+        }
+
+        let subtitle = subLines.isEmpty ? nil : subLines.joined(separator: "\n")
+        let hasDrift = activity?.childSummary?.hasModelDrift == true
+        return Tip.Row(
+            title,
+            rightValue,
+            color: rightColor,
+            dot: dotColor,
+            separated: idx > 0 && subtitle != nil,
+            subtitle: subtitle,
+            subtitleColor: hasDrift ? Palette.warning : Palette.tertiary
+        )
     }
     let extra = agents.count - 8
     let note = extra > 0

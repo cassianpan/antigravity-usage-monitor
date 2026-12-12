@@ -1,9 +1,13 @@
 import type {
+  CollaborationMode,
+  CollaborationModeSummary,
   DailyTrendPoint,
   ModelBreakdownItem,
+  ModelSourceShare,
   OutputSpeedSample,
   PeriodKey,
   PeriodSummary,
+  SessionChildItem,
   SessionOutputSpeed,
   SessionSource,
   SessionUsageItem,
@@ -44,6 +48,7 @@ export interface AggregationInput {
 export interface AggregationResult {
   periods: Record<PeriodKey, PeriodSummary>;
   modelsByPeriod: Record<PeriodKey, ModelBreakdownItem[]>;
+  collaborationByPeriod: Record<PeriodKey, CollaborationModeSummary[]>;
   dailyTrend: DailyTrendPoint[];
   sessions: SessionUsageItem[];
   activeSession: SessionUsageItem | null;
@@ -217,7 +222,17 @@ function summarizeRecords(
   return summary;
 }
 
-function summarizeByModel(records: TranscriptRecord[]): ModelBreakdownItem[] {
+function summarizeByModel(
+  records: TranscriptRecord[],
+  conversationsById: Map<string, ConversationMeta> = new Map(),
+): ModelBreakdownItem[] {
+  interface ModeBucket {
+    tokens: number;
+    count: number;
+    costUSD: number;
+    conversationIds: Set<string>;
+  }
+
   interface Acc {
     uncached: number;
     cacheRead: number;
@@ -227,6 +242,7 @@ function summarizeByModel(records: TranscriptRecord[]): ModelBreakdownItem[] {
     costUSD: number;
     savingsUSD: number;
     anyPriced: boolean;
+    byMode: Map<CollaborationMode, ModeBucket>;
   }
 
   const grouped = new Map<string, Acc>();
@@ -242,6 +258,7 @@ function summarizeByModel(records: TranscriptRecord[]): ModelBreakdownItem[] {
         costUSD: 0,
         savingsUSD: 0,
         anyPriced: false,
+        byMode: new Map(),
       };
       grouped.set(rec.model, acc);
     }
@@ -253,17 +270,49 @@ function summarizeByModel(records: TranscriptRecord[]): ModelBreakdownItem[] {
     }
     acc.count += 1;
 
+    const mode: CollaborationMode = conversationsById.get(rec.conversationId)?.collaborationMode ?? 'solo';
+    let modeBucket = acc.byMode.get(mode);
+    if (!modeBucket) {
+      modeBucket = { tokens: 0, count: 0, costUSD: 0, conversationIds: new Set() };
+      acc.byMode.set(mode, modeBucket);
+    }
+    modeBucket.tokens += rec.inputTokens + rec.cacheReadTokens + rec.outputTokens;
+    modeBucket.count += 1;
+    modeBucket.conversationIds.add(rec.conversationId);
+
     const price = priceFor(rec.model, rec.timestampMs);
     if (price) {
+      const recCost = costUSD(price, rec.inputTokens, rec.cacheReadTokens, rec.outputTokens);
       acc.anyPriced = true;
-      acc.costUSD += costUSD(price, rec.inputTokens, rec.cacheReadTokens, rec.outputTokens);
+      acc.costUSD += recCost;
       acc.savingsUSD += cacheSavingsUSD(price, rec.cacheReadTokens, rec.inputTokens);
+      modeBucket.costUSD += recCost;
     }
   }
 
   const rows = Array.from(grouped.entries()).map(([modelId, acc]) => {
     const totalInput = acc.uncached + acc.cacheRead;
     const totalTokens = totalInput + acc.output;
+    const useModeCost = acc.anyPriced && acc.costUSD > 1e-9;
+    const modeWeightDenom = useModeCost ? acc.costUSD : Math.max(1, totalTokens);
+    const sourceBreakdown: ModelSourceShare[] = Array.from(acc.byMode.entries())
+      .map(([mode, b]) => {
+        const w = useModeCost ? b.costUSD : b.tokens;
+        return {
+          mode,
+          share: Math.min(1, Math.max(0, w / modeWeightDenom)),
+          costUSD: acc.anyPriced ? b.costUSD : 0,
+          totalTokens: b.tokens,
+          requestCount: b.count,
+          conversationCount: b.conversationIds.size,
+        };
+      })
+      .sort((a, b) => {
+        if (Math.abs(a.share - b.share) > 1e-6) return b.share - a.share;
+        if (a.totalTokens !== b.totalTokens) return b.totalTokens - a.totalTokens;
+        return a.mode < b.mode ? -1 : a.mode > b.mode ? 1 : 0;
+      });
+
     const item: Omit<ModelBreakdownItem, 'share'> = {
       modelId,
       displayName: displayName(modelId),
@@ -276,6 +325,8 @@ function summarizeByModel(records: TranscriptRecord[]): ModelBreakdownItem[] {
       cacheHitRate: totalInput > 0 ? acc.cacheRead / totalInput : 0,
       requestCount: acc.count,
       isUnpriced: !acc.anyPriced,
+      sourceBreakdown,
+      hasNonSoloSources: sourceBreakdown.some((s) => s.mode !== 'solo'),
     };
     if (acc.thinking > 0) {
       item.thinkingTokens = acc.thinking;
@@ -304,6 +355,53 @@ function summarizeByModel(records: TranscriptRecord[]): ModelBreakdownItem[] {
         ? r.totalTokens / totalTok
         : 0,
   }));
+}
+
+function summarizeByCollaboration(
+  records: TranscriptRecord[],
+  conversationsById: Map<string, ConversationMeta> = new Map(),
+): CollaborationModeSummary[] {
+  interface Bucket {
+    costUSD: number;
+    totalTokens: number;
+    requestCount: number;
+    conversationIds: Set<string>;
+  }
+  const byMode = new Map<CollaborationMode, Bucket>();
+  for (const rec of records) {
+    const mode: CollaborationMode = conversationsById.get(rec.conversationId)?.collaborationMode ?? 'solo';
+    let b = byMode.get(mode);
+    if (!b) {
+      b = { costUSD: 0, totalTokens: 0, requestCount: 0, conversationIds: new Set() };
+      byMode.set(mode, b);
+    }
+    b.totalTokens += rec.inputTokens + rec.cacheReadTokens + rec.outputTokens;
+    b.requestCount += 1;
+    b.conversationIds.add(rec.conversationId);
+    const price = priceFor(rec.model, rec.timestampMs);
+    if (price) {
+      b.costUSD += costUSD(price, rec.inputTokens, rec.cacheReadTokens, rec.outputTokens);
+    }
+  }
+
+  const totalCost = Array.from(byMode.values()).reduce((s, b) => s + b.costUSD, 0);
+  const totalTok = Array.from(byMode.values()).reduce((s, b) => s + b.totalTokens, 0);
+  const useCost = totalCost > 1e-9;
+
+  return Array.from(byMode.entries())
+    .map(([mode, b]) => ({
+      mode,
+      costUSD: b.costUSD,
+      share: useCost ? b.costUSD / totalCost : totalTok > 0 ? b.totalTokens / totalTok : 0,
+      totalTokens: b.totalTokens,
+      requestCount: b.requestCount,
+      conversationCount: b.conversationIds.size,
+    }))
+    .sort((a, b) => {
+      if (Math.abs(a.share - b.share) > 1e-6) return b.share - a.share;
+      if (a.totalTokens !== b.totalTokens) return b.totalTokens - a.totalTokens;
+      return a.mode < b.mode ? -1 : a.mode > b.mode ? 1 : 0;
+    });
 }
 
 function buildDailyTrend(records: TranscriptRecord[], now: Date, days = 14): DailyTrendPoint[] {
@@ -659,6 +757,8 @@ function buildSessions(
     const totalTokens = totalInput + acc.output;
 
     const source = sourcesByConversationId.get(conversationId) ?? meta?.source;
+    const collaborationMode: CollaborationMode = meta?.collaborationMode ?? 'solo';
+    const rootConversationId = meta?.rootConversationId ?? conversationId;
     const item: SessionUsageItem = {
       conversationId,
       shortId,
@@ -680,6 +780,10 @@ function buildSessions(
       lastUpdatedAt: new Date(acc.lastUpdatedMs).toISOString(),
       isRunning: meta?.isRunning ?? false,
       subagentCount: meta?.subagentCount ?? 0,
+      collaborationMode,
+      ...(meta?.agentName ? { agentName: meta.agentName } : {}),
+      ...(meta?.parentConversationId ? { parentConversationId: meta.parentConversationId } : {}),
+      rootConversationId,
     };
     if (acc.thinking > 0) {
       item.thinkingTokens = acc.thinking;
@@ -688,11 +792,130 @@ function buildSessions(
     return item;
   });
 
+  // Attach child sessions to their top-level root session and compute subtree totals + model drift.
+  const sessionById = new Map<string, SessionUsageItem>();
+  for (const s of allSessions) {
+    sessionById.set(s.conversationId, s);
+  }
+  const childrenByRoot = new Map<string, SessionUsageItem[]>();
+  const attachedChildIds = new Set<string>();
+  for (const s of allSessions) {
+    const rootId = s.rootConversationId ?? s.conversationId;
+    if (rootId !== s.conversationId && sessionById.has(rootId)) {
+      let list = childrenByRoot.get(rootId);
+      if (!list) {
+        list = [];
+        childrenByRoot.set(rootId, list);
+      }
+      list.push(s);
+      attachedChildIds.add(s.conversationId);
+    }
+  }
+
+  for (const [rootId, children] of childrenByRoot.entries()) {
+    const root = sessionById.get(rootId);
+    if (!root || children.length === 0) continue;
+    children.sort((a, b) => {
+      if (Math.abs(a.estimatedCostUSD - b.estimatedCostUSD) > 1e-6) {
+        return b.estimatedCostUSD - a.estimatedCostUSD;
+      }
+      return b.totalTokens - a.totalTokens;
+    });
+
+    const childItems: SessionChildItem[] = children.map((c) => ({
+      conversationId: c.conversationId,
+      shortId: c.shortId,
+      title: c.title,
+      agentName: c.agentName ?? '',
+      mode: c.collaborationMode ?? 'subagent',
+      primaryModel: c.primaryModel,
+      displayModel: c.displayModel,
+      estimatedCostUSD: c.estimatedCostUSD,
+      uncachedInputCostUSD: c.uncachedInputCostUSD,
+      outputCostUSD: c.outputCostUSD,
+      cacheReadCostUSD: c.cacheReadCostUSD,
+      cacheSavingsUSD: c.cacheSavingsUSD,
+      uncachedInputTokens: c.uncachedInputTokens,
+      cacheReadTokens: c.cacheReadTokens,
+      outputTokens: c.outputTokens,
+      ...(typeof c.thinkingTokens === 'number' ? { thinkingTokens: c.thinkingTokens } : {}),
+      ...(typeof c.thinkingShare === 'number' ? { thinkingShare: c.thinkingShare } : {}),
+      cacheHitRate: c.cacheHitRate,
+      totalTokens: c.totalTokens,
+      turnCount: c.turnCount,
+      lastUpdatedAt: c.lastUpdatedAt,
+      isRunning: c.isRunning,
+    }));
+
+    const modeTokens = new Map<CollaborationMode, number>();
+    const modelTokens = new Map<string, number>();
+    let subtreeCost = root.estimatedCostUSD;
+    let subtreeTokens = root.totalTokens;
+    let subtreeTurns = root.turnCount;
+    let subtreeLastUpdatedAt = root.lastUpdatedAt;
+
+    for (const c of children) {
+      subtreeCost += c.estimatedCostUSD;
+      subtreeTokens += c.totalTokens;
+      subtreeTurns += c.turnCount;
+      if (c.lastUpdatedAt > subtreeLastUpdatedAt) {
+        subtreeLastUpdatedAt = c.lastUpdatedAt;
+      }
+      const cm: CollaborationMode = c.collaborationMode ?? 'subagent';
+      modeTokens.set(cm, (modeTokens.get(cm) ?? 0) + Math.max(1, c.totalTokens));
+      modelTokens.set(c.primaryModel, (modelTokens.get(c.primaryModel) ?? 0) + Math.max(1, c.totalTokens));
+    }
+
+    let dominantChildMode: CollaborationMode = 'subagent';
+    let bestModeTok = -1;
+    for (const [m, t] of modeTokens.entries()) {
+      if (t > bestModeTok) {
+        bestModeTok = t;
+        dominantChildMode = m;
+      }
+    }
+
+    let childPrimaryModel = children[0].primaryModel;
+    let bestModelTok = -1;
+    for (const [m, t] of modelTokens.entries()) {
+      if (t > bestModelTok) {
+        bestModelTok = t;
+        childPrimaryModel = m;
+      }
+    }
+
+    const parentKey = normalizePricingKey(root.primaryModel);
+    const childKey = normalizePricingKey(childPrimaryModel);
+    const hasModelDrift = Boolean(parentKey && childKey && parentKey !== childKey);
+
+    root.childSessions = childItems;
+    root.subtreeEstimatedCostUSD = subtreeCost;
+    root.subtreeTotalTokens = subtreeTokens;
+    root.subtreeTurnCount = subtreeTurns;
+    root.subtreeLastUpdatedAt = subtreeLastUpdatedAt;
+    root.dominantChildMode = dominantChildMode;
+    root.childPrimaryModel = childPrimaryModel;
+    root.childPrimaryDisplayModel = displayName(childPrimaryModel);
+    root.hasModelDrift = hasModelDrift;
+  }
+
   allSessions.sort((a, b) => {
     const cmp = b.lastUpdatedAt.localeCompare(a.lastUpdatedAt);
     if (cmp !== 0) return cmp;
     return b.estimatedCostUSD - a.estimatedCostUSD;
   });
+
+  const rootOrOrphanSessions = allSessions
+    .filter((s) => !attachedChildIds.has(s.conversationId))
+    .sort((a, b) => {
+      const aTime = a.subtreeLastUpdatedAt ?? a.lastUpdatedAt;
+      const bTime = b.subtreeLastUpdatedAt ?? b.lastUpdatedAt;
+      const cmp = bTime.localeCompare(aTime);
+      if (cmp !== 0) return cmp;
+      const aCost = a.subtreeEstimatedCostUSD ?? a.estimatedCostUSD;
+      const bCost = b.subtreeEstimatedCostUSD ?? b.estimatedCostUSD;
+      return bCost - aCost;
+    });
 
   let activeSession: SessionUsageItem | null = null;
   if (focusConversationId) {
@@ -713,19 +936,21 @@ function buildSessions(
       allSessions.find((s) => s.conversationId === snapshotConversationId) ?? null;
   }
   if (!activeSession) {
-    const topLevelSessions = allSessions.filter((s) => {
+    const topLevelSessions = rootOrOrphanSessions.filter((s) => {
       const meta = conversationsById.get(s.conversationId);
       return (meta?.nestingDepth ?? 0) === 0;
     });
     activeSession =
       topLevelSessions.find((s) => s.isRunning) ??
       topLevelSessions[0] ??
+      rootOrOrphanSessions.find((s) => s.isRunning) ??
+      rootOrOrphanSessions[0] ??
       allSessions.find((s) => s.isRunning) ??
       allSessions[0] ??
       null;
   }
 
-  const limited = allSessions.slice(0, Math.max(1, sessionLimit));
+  const limited = rootOrOrphanSessions.slice(0, Math.max(1, sessionLimit));
   if (activeSession && !limited.some((s) => s.conversationId === activeSession!.conversationId)) {
     limited.unshift(activeSession);
   }
@@ -743,6 +968,22 @@ function buildSessions(
       }
       if (details.peakRequest) {
         session.peakRequest = details.peakRequest;
+      }
+    }
+    for (const child of session.childSessions ?? []) {
+      const childRecords = byConv.get(child.conversationId)?.records;
+      if (childRecords && childRecords.length > 0) {
+        const childSpeed = estimateSessionOutputSpeed(childRecords, nowMs);
+        if (childSpeed) {
+          child.outputSpeed = childSpeed;
+        }
+        const childDetails = buildSessionRequestItems(childRecords);
+        if (childDetails.contextSummary) {
+          child.contextSummary = childDetails.contextSummary;
+        }
+        if (childDetails.peakRequest) {
+          child.peakRequest = childDetails.peakRequest;
+        }
       }
     }
   }
@@ -993,19 +1234,28 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
     }),
   };
 
+  const convMap = input.conversationsById ?? new Map();
   const modelsByPeriod: Record<PeriodKey, ModelBreakdownItem[]> = {
-    '5h': summarizeByModel(records5h),
-    today: summarizeByModel(recordsToday),
-    week: summarizeByModel(recordsWeek),
-    month: summarizeByModel(recordsMonth),
-    all: summarizeByModel(input.records),
+    '5h': summarizeByModel(records5h, convMap),
+    today: summarizeByModel(recordsToday, convMap),
+    week: summarizeByModel(recordsWeek, convMap),
+    month: summarizeByModel(recordsMonth, convMap),
+    all: summarizeByModel(input.records, convMap),
+  };
+
+  const collaborationByPeriod: Record<PeriodKey, CollaborationModeSummary[]> = {
+    '5h': summarizeByCollaboration(records5h, convMap),
+    today: summarizeByCollaboration(recordsToday, convMap),
+    week: summarizeByCollaboration(recordsWeek, convMap),
+    month: summarizeByCollaboration(recordsMonth, convMap),
+    all: summarizeByCollaboration(input.records, convMap),
   };
 
   const dailyTrend = buildDailyTrend(input.records, now, 14);
   const { sessions, activeSession } = buildSessions(
     input.records,
     nowMs,
-    input.conversationsById ?? new Map(),
+    convMap,
     input.sourcesByConversationId ?? new Map(),
     input.snapshotConversationId ?? null,
     input.snapshotConversationTitle ?? null,
@@ -1016,6 +1266,7 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
   return {
     periods,
     modelsByPeriod,
+    collaborationByPeriod,
     dailyTrend,
     sessions,
     activeSession,

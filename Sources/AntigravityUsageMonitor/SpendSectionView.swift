@@ -480,14 +480,54 @@ struct SpendSectionView: View {
                                     if let saved = model.cacheSavingsUSD, saved > 0 {
                                         tipRows.append(Tip.Row(l10n.zh ? "缓存节省" : "Cache saved", preferences.formatMoney(saved), color: Palette.safeGreen))
                                     }
+                                    if model.hasNonSoloSources {
+                                        for (srcIdx, src) in model.sourceBreakdown.prefix(3).enumerated() {
+                                            let pct = UsageFormatter.percentageOneDecimal(src.share)
+                                            let countText = l10n.zh ? "\(src.conversationCount) 会话" : "\(src.conversationCount) sess"
+                                            let label = srcIdx == 0
+                                                ? (l10n.zh ? "来源 · \(src.mode.displayName(zh: true))" : "Source · \(src.mode.displayName(zh: false))")
+                                                : src.mode.displayName(zh: l10n.zh)
+                                            tipRows.append(Tip.Row(
+                                                label,
+                                                "\(pct) · \(countText)",
+                                                color: src.mode == .teamwork ? Palette.warning : Palette.secondary,
+                                                separated: srcIdx == 0
+                                            ))
+                                        }
+                                    }
                                     return Tip(title: model.displayName, rows: tipRows)
                                 } else {
                                     let title = l10n.zh ? "其他 \(row.members.count) 个模型" : "\(row.members.count) other models"
-                                    let tipRows = row.members.map { m in
+                                    let tipRows = row.members.map { m -> Tip.Row in
                                         let detail = l10n.zh
                                             ? "\(m.requestCount) 次 · \(UsageFormatter.compactTokens(m.totalTokens))"
                                             : "\(m.requestCount) req · \(UsageFormatter.compactTokens(m.totalTokens))"
-                                        return Tip.Row(m.displayName, detail)
+                                        let sourceSubtitle: String?
+                                        let sourceColor: Color?
+                                        if m.hasNonSoloSources {
+                                            let parts = m.sourceBreakdown.prefix(2).map { src -> String in
+                                                let pct = UsageFormatter.percentageOneDecimal(src.share)
+                                                let name = src.mode.displayName(zh: l10n.zh)
+                                                if src.mode != .solo {
+                                                    return l10n.zh
+                                                        ? "\(name) \(pct)（\(src.conversationCount) 子会话）"
+                                                        : "\(name) \(pct) (\(src.conversationCount) sub)"
+                                                }
+                                                return "\(name) \(pct)"
+                                            }
+                                            let prefix = l10n.zh ? "来源：" : "Source: "
+                                            sourceSubtitle = prefix + parts.joined(separator: " · ")
+                                            sourceColor = m.sourceBreakdown.first?.mode == .teamwork ? Palette.warning : Palette.tertiary
+                                        } else {
+                                            sourceSubtitle = nil
+                                            sourceColor = nil
+                                        }
+                                        return Tip.Row(
+                                            m.displayName,
+                                            detail,
+                                            subtitle: sourceSubtitle,
+                                            subtitleColor: sourceColor
+                                        )
                                     }
                                     return Tip(title: title, rows: tipRows)
                                 }

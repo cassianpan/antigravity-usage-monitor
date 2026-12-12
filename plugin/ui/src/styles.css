@@ -3248,3 +3248,152 @@ button {
   color: var(--aum-tip-muted);
   line-height: 1.42;
 }
+
+.aum-tip-row-wrap.is-separated {
+  margin-top: 3px;
+  padding-top: 4px;
+  border-top: 1px solid var(--aum-tip-sep);
+}
+
+.aum-tip-sub {
+  font-size: 9.5px;
+  color: var(--aum-tip-muted);
+  padding-left: 8px;
+  margin-top: 1.5px;
+  line-height: 1.3;
+}
+
+.aum-tip-sub.tone-warn {
+  color: var(--aum-warning);
+}
+
+/* Collaboration mode strip */
+.collab-strip {
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px solid var(--aum-hairline-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.collab-strip-title {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--color-text-secondary);
+}
+
+.collab-bar {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--aum-subtle-bg);
+  overflow: hidden;
+  display: flex;
+}
+
+.collab-seg {
+  height: 100%;
+  display: block;
+}
+
+.collab-solo { background: var(--aum-accent); }
+.collab-swarm { background: var(--aum-safe-green); }
+.collab-teamwork { background: var(--aum-warning); }
+.collab-subagent { background: var(--aum-lavender); }
+
+.collab-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: 10px;
+  color: var(--color-text-secondary);
+}
+
+.collab-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.collab-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  display: inline-block;
+  flex: none;
+}
+
+.collab-legend-val {
+  color: var(--color-text-primary);
+}
+
+/* Session tree grouping & drift badges */
+.tree-toggle-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  padding: 0 3px 0 0;
+  font-size: 11px;
+  line-height: 1;
+  flex: none;
+}
+
+.tree-toggle-btn:hover {
+  color: var(--color-text-primary);
+}
+
+.collab-badge {
+  font-size: 9.5px;
+  font-weight: 550;
+  padding: 1px 5px;
+  border-radius: 999px;
+  line-height: 1.3;
+  flex: none;
+  color: var(--color-text-primary);
+  background: var(--aum-subtle-bg);
+}
+
+.collab-badge.collab-teamwork {
+  color: var(--color-text-warning);
+  background: var(--color-background-warning);
+}
+
+.collab-badge.collab-swarm {
+  color: var(--color-text-success);
+  background: var(--color-background-success);
+}
+
+.collab-badge.collab-subagent {
+  color: var(--aum-lavender);
+  background: color-mix(in srgb, var(--aum-lavender) 14%, transparent);
+}
+
+.drift-badge {
+  font-size: 9.5px;
+  font-weight: 550;
+  padding: 1px 5px;
+  border-radius: 999px;
+  line-height: 1.3;
+  flex: none;
+  color: var(--color-text-warning);
+  background: var(--color-background-warning);
+}
+
+.child-agent-tag {
+  font-size: 9.5px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--aum-subtle-bg);
+  color: var(--color-text-secondary);
+  flex: none;
+}
+
+.session-child-row {
+  background: color-mix(in srgb, var(--aum-subtle-bg) 55%, transparent);
+}
+
+.cell-sess-child {
+  padding-left: 16px;
+}

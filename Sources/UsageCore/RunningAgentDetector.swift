@@ -130,6 +130,114 @@ public struct RunningAgentDetector: Sendable {
         return RunningAgentSummary(desktopAgents: desktop, cliAgents: cli)
     }
 
+    /// Loads read-only parent/child collaboration topology from desktop & CLI `conversation_summaries.db`
+    /// combined with `.system_generated/swarm/swarm.json` regular-file markers under `brainDirectories`.
+    /// Reads only IDs, nesting depth, and `agent_name` — never prompts, previews, or message content.
+    public func loadTopology(brainDirectories: [URL]) -> [String: ConversationTopologyNode] {
+        var rowsById: [String: RawTopologyRow] = [:]
+        for dbURL in [desktopDatabaseURL, cliDatabaseURL] {
+            for row in queryTopologyRows(at: dbURL) {
+                if rowsById[row.conversationId] == nil {
+                    rowsById[row.conversationId] = row
+                }
+            }
+        }
+        guard !rowsById.isEmpty else { return [:] }
+
+        var swarmCoordinatorIds = Set<String>()
+        var candidateParentIds = Set<String>()
+        for row in rowsById.values {
+            if !row.parentConversationId.isEmpty {
+                candidateParentIds.insert(row.parentConversationId)
+            }
+        }
+
+        for cid in candidateParentIds {
+            for brainDir in brainDirectories {
+                let markerPath = brainDir
+                    .appendingPathComponent(cid, isDirectory: true)
+                    .appendingPathComponent(".system_generated/swarm/swarm.json", isDirectory: false)
+                    .path
+                var st = stat()
+                if lstat(markerPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG {
+                    swarmCoordinatorIds.insert(cid)
+                    break
+                }
+            }
+        }
+
+        return ConversationTopologyClassifier.classify(
+            rows: Array(rowsById.values),
+            swarmCoordinatorIds: swarmCoordinatorIds
+        )
+    }
+
+    private func queryTopologyRows(at url: URL) -> [RawTopologyRow] {
+        var st = stat()
+        guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            return []
+        }
+
+        var db: OpaquePointer?
+        let openFlags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
+        let openRC = sqlite3_open_v2(url.path, &db, openFlags, nil)
+        guard openRC == SQLITE_OK, let db else {
+            if let db { sqlite3_close(db) }
+            return []
+        }
+        defer { sqlite3_close(db) }
+
+        sqlite3_busy_timeout(db, 200)
+
+        // Verify required metadata columns exist before querying (gracefully degrades on older DB schemas).
+        var columns = Set<String>()
+        var infoStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "PRAGMA table_info(conversation_summaries)", -1, &infoStmt, nil) == SQLITE_OK,
+           let infoStmt {
+            defer { sqlite3_finalize(infoStmt) }
+            while sqlite3_step(infoStmt) == SQLITE_ROW {
+                let colName = Self.columnText(infoStmt, index: 1)
+                if !colName.isEmpty {
+                    columns.insert(colName)
+                }
+            }
+        }
+        guard columns.contains("conversation_id"),
+              columns.contains("parent_conversation_id"),
+              columns.contains("agent_name"),
+              columns.contains("nesting_depth") else {
+            return []
+        }
+
+        let sql = """
+        SELECT conversation_id, parent_conversation_id, agent_name, nesting_depth
+        FROM conversation_summaries
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return []
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        var rows: [RawTopologyRow] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let cid = Self.columnText(stmt, index: 0)
+            guard !cid.isEmpty else { continue }
+            let parentId = Self.columnText(stmt, index: 1)
+            let agentName = Self.columnText(stmt, index: 2)
+            let depth = Int(sqlite3_column_int(stmt, 3))
+            rows.append(
+                RawTopologyRow(
+                    conversationId: cid,
+                    parentConversationId: parentId,
+                    agentName: agentName,
+                    nestingDepth: depth
+                )
+            )
+        }
+        return rows
+    }
+
     private func detectSource(
         at url: URL,
         source: RunningAgentSource,

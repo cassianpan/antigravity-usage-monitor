@@ -1283,6 +1283,23 @@ function mount(): void {
         render();
         break;
       }
+      case 'toggle-session-grouping': {
+        state.sessionGroupingMode = state.sessionGroupingMode === 'grouped' ? 'flat' : 'grouped';
+        render();
+        break;
+      }
+      case 'toggle-session-tree': {
+        const sid = actionEl.dataset.sessionId;
+        if (sid) {
+          if (state.expandedSessionTrees.has(sid)) {
+            state.expandedSessionTrees.delete(sid);
+          } else {
+            state.expandedSessionTrees.add(sid);
+          }
+          render();
+        }
+        break;
+      }
       case 'sort-sessions': {
         const col = actionEl.dataset.sortBy;
         if (isSessionSortKey(col)) {
@@ -1420,6 +1437,8 @@ function mount(): void {
           sortDir: state.sessionSortDir,
           selectedSessionId: state.selectedSessionId,
           copiedSessionId: state.copiedSessionId,
+          groupingMode: state.sessionGroupingMode,
+          expandedTrees: state.expandedSessionTrees,
         },
       );
       const tbody = root.querySelector<HTMLElement>('[data-sessions-table-body]');

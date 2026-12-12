@@ -15,7 +15,8 @@ public struct UsageAggregator: Sendable {
         now: Date = Date(),
         officialFiveHourResetTime: Date? = nil,
         officialWeeklyResetTime: Date? = nil,
-        billingDay: Int? = nil
+        billingDay: Int? = nil,
+        topology: [String: ConversationTopologyNode] = [:]
     ) -> LocalUsageReport {
         let startOfToday = calendar.startOfDay(for: now)
         let fiveHoursAgo: Date
@@ -74,9 +75,9 @@ public struct UsageAggregator: Sendable {
         let monthSummary = summarize(monthRecords)
         let allTimeSummary = summarize(records)
         let earliestDate = records.map(\.timestamp).min()
-        let todayByModel = summarizeByModel(todayRecords)
-        let byModel = summarizeByModel(weekRecords)
-        let monthByModel = summarizeByModel(monthRecords)
+        let todayByModel = summarizeByModel(todayRecords, topology: topology)
+        let byModel = summarizeByModel(weekRecords, topology: topology)
+        let monthByModel = summarizeByModel(monthRecords, topology: topology)
         let dailyTrend = buildDailyTrend(records: records, now: now, days: 14)
         let outputSpeed = estimateOutputSpeed(records: records, now: now)
 
@@ -522,7 +523,18 @@ public struct UsageAggregator: Sendable {
         )
     }
 
-    private func summarizeByModel(_ records: [TranscriptRecord]) -> [ModelUsageSummary] {
+    private func summarizeByModel(
+        _ records: [TranscriptRecord],
+        topology: [String: ConversationTopologyNode] = [:]
+    ) -> [ModelUsageSummary] {
+        struct ModeBucket {
+            var tokens = 0
+            var count = 0
+            var costUSD = 0.0
+            var anyPriced = false
+            var conversationIds = Set<String>()
+        }
+
         struct Accumulator {
             var uncached = 0
             var cacheRead = 0
@@ -532,6 +544,7 @@ public struct UsageAggregator: Sendable {
             var costUSD = 0.0
             var savingsUSD = 0.0
             var anyPriced = false
+            var byMode: [CollaborationMode: ModeBucket] = [:]
         }
 
         var grouped: [String: Accumulator] = [:]
@@ -544,22 +557,60 @@ public struct UsageAggregator: Sendable {
                 acc.thinking += k
             }
             acc.count += 1
+
+            let mode = topology[record.conversationId]?.mode ?? .solo
+            var modeBucket = acc.byMode[mode] ?? ModeBucket()
+            modeBucket.tokens += record.totalTokens
+            modeBucket.count += 1
+            modeBucket.conversationIds.insert(record.conversationId)
+
             if let price = pricing.price(for: record.model, at: record.timestamp) {
-                acc.anyPriced = true
-                acc.costUSD += price.costUSD(
+                let recCost = price.costUSD(
                     uncachedInput: record.inputTokens,
                     cacheRead: record.cacheReadTokens,
                     output: record.outputTokens
                 )
+                acc.anyPriced = true
+                acc.costUSD += recCost
                 acc.savingsUSD += price.cacheSavingsUSD(
                     cacheRead: record.cacheReadTokens,
                     uncachedInput: record.inputTokens
                 )
+                modeBucket.anyPriced = true
+                modeBucket.costUSD += recCost
             }
+            acc.byMode[mode] = modeBucket
             grouped[record.model] = acc
         }
 
         return grouped.map { model, acc in
+            let totalWeight: Double = acc.anyPriced && acc.costUSD > 0
+                ? acc.costUSD
+                : Double(max(1, acc.uncached + acc.cacheRead + acc.output))
+            let sources: [ModelSourceShare] = acc.byMode.map { mode, b in
+                let weight: Double = acc.anyPriced && acc.costUSD > 0
+                    ? b.costUSD
+                    : Double(b.tokens)
+                let share = min(1.0, max(0.0, weight / max(1e-9, totalWeight)))
+                return ModelSourceShare(
+                    mode: mode,
+                    share: share,
+                    estimatedCostUSD: b.anyPriced ? b.costUSD : nil,
+                    totalTokens: b.tokens,
+                    requestCount: b.count,
+                    conversationCount: b.conversationIds.count
+                )
+            }
+            .sorted { lhs, rhs in
+                if abs(lhs.share - rhs.share) > 1e-6 {
+                    return lhs.share > rhs.share
+                }
+                if lhs.totalTokens != rhs.totalTokens {
+                    return lhs.totalTokens > rhs.totalTokens
+                }
+                return lhs.mode.rawValue < rhs.mode.rawValue
+            }
+
             return ModelUsageSummary(
                 model: model,
                 displayName: PricingCatalog.displayName(for: model),
@@ -569,7 +620,8 @@ public struct UsageAggregator: Sendable {
                 thinkingTokens: acc.thinking,
                 requestCount: acc.count,
                 estimatedCostUSD: acc.anyPriced ? acc.costUSD : nil,
-                cacheSavingsUSD: acc.anyPriced ? acc.savingsUSD : nil
+                cacheSavingsUSD: acc.anyPriced ? acc.savingsUSD : nil,
+                sourceBreakdown: sources
             )
         }
         .sorted { lhs, rhs in
@@ -583,6 +635,119 @@ public struct UsageAggregator: Sendable {
             }
             return lhs.model < rhs.model
         }
+    }
+
+    /// Builds per-conversation objective activity summaries (today spend/turns, latest model/context,
+    /// recent 1h tool counts, and child model-drift detection) for running-agent hover tips.
+    public func buildSessionActivities(
+        records: [TranscriptRecord],
+        topology: [String: ConversationTopologyNode],
+        toolActivityByConversation: [String: ConversationToolActivity],
+        now: Date = Date()
+    ) -> [String: SessionActivitySnapshot] {
+        let startOfToday = calendar.startOfDay(for: now)
+
+        struct ConvAcc {
+            var latestModel: String?
+            var lastResponseAt: Date?
+            var latestContextTokens = 0
+            var todayRequestCount = 0
+            var todayCostUSD = 0.0
+            var modelTokens: [String: Int] = [:]
+        }
+
+        var byConv: [String: ConvAcc] = [:]
+        for record in records {
+            var acc = byConv[record.conversationId] ?? ConvAcc()
+            if acc.lastResponseAt == nil || record.timestamp >= acc.lastResponseAt! {
+                acc.lastResponseAt = record.timestamp
+                if record.model.lowercased() != "unknown" {
+                    acc.latestModel = record.model
+                }
+                acc.latestContextTokens = record.totalInputTokens
+            }
+            if record.timestamp >= startOfToday && record.timestamp <= now {
+                acc.todayRequestCount += 1
+                if let price = pricing.price(for: record.model, at: record.timestamp) {
+                    acc.todayCostUSD += price.costUSD(
+                        uncachedInput: record.inputTokens,
+                        cacheRead: record.cacheReadTokens,
+                        output: record.outputTokens
+                    )
+                }
+            }
+            acc.modelTokens[record.model, default: 0] += max(1, record.totalTokens)
+            byConv[record.conversationId] = acc
+        }
+
+        // Group children under each root conversation for model-drift detection.
+        struct ChildGroupAcc {
+            var childIds = Set<String>()
+            var modeTokens: [CollaborationMode: Int] = [:]
+            var modelTokens: [String: Int] = [:]
+        }
+
+        var childrenByRoot: [String: ChildGroupAcc] = [:]
+        for (cid, node) in topology where node.rootConversationId != cid {
+            guard let childAcc = byConv[cid] else { continue }
+            var grp = childrenByRoot[node.rootConversationId] ?? ChildGroupAcc()
+            grp.childIds.insert(cid)
+            let totalTok = childAcc.modelTokens.values.reduce(0, +)
+            grp.modeTokens[node.mode, default: 0] += max(1, totalTok)
+            for (m, t) in childAcc.modelTokens {
+                grp.modelTokens[m, default: 0] += t
+            }
+            childrenByRoot[node.rootConversationId] = grp
+        }
+
+        let allIds = Set(byConv.keys).union(toolActivityByConversation.keys).union(childrenByRoot.keys)
+        var result: [String: SessionActivitySnapshot] = [:]
+        result.reserveCapacity(allIds.count)
+
+        for cid in allIds {
+            let acc = byConv[cid]
+            let tools = toolActivityByConversation[cid]
+            let latestModel = acc?.latestModel
+            let parentPrimaryModel: String? = latestModel ?? acc?.modelTokens.max(by: { $0.value < $1.value })?.key
+
+            var childSummary: ChildModelDriftSummary? = nil
+            if let grp = childrenByRoot[cid], !grp.childIds.isEmpty,
+               let topChildModel = grp.modelTokens.max(by: { $0.value < $1.value })?.key {
+                let topMode = grp.modeTokens.max(by: { lhs, rhs in
+                    if lhs.value != rhs.value { return lhs.value < rhs.value }
+                    return lhs.key.rawValue > rhs.key.rawValue
+                })?.key ?? .subagent
+                let drift: Bool
+                if let pm = parentPrimaryModel, !pm.isEmpty, pm.lowercased() != "unknown" {
+                    drift = PricingCatalog.normalizePricingKey(pm) != PricingCatalog.normalizePricingKey(topChildModel)
+                } else {
+                    drift = false
+                }
+                childSummary = ChildModelDriftSummary(
+                    mode: topMode,
+                    childCount: grp.childIds.count,
+                    childPrimaryModel: topChildModel,
+                    childPrimaryModelDisplayName: PricingCatalog.displayName(for: topChildModel),
+                    hasModelDrift: drift
+                )
+            }
+
+            result[cid] = SessionActivitySnapshot(
+                conversationId: cid,
+                latestModel: latestModel,
+                latestModelDisplayName: latestModel.map { PricingCatalog.displayName(for: $0) },
+                lastResponseAt: acc?.lastResponseAt ?? tools?.latestToolAt,
+                latestToolName: tools?.latestToolName,
+                latestContextTokens: acc?.latestContextTokens ?? 0,
+                todayRequestCount: acc?.todayRequestCount ?? 0,
+                todayCostUSD: acc?.todayCostUSD ?? 0,
+                recent1hEditCount: tools?.recent1hEditCount ?? 0,
+                recent1hCommandCount: tools?.recent1hCommandCount ?? 0,
+                recent1hReadCount: tools?.recent1hReadCount ?? 0,
+                childSummary: childSummary
+            )
+        }
+        return result
     }
 
     private static func median(_ sorted: [Double]) -> Double {

@@ -2073,6 +2073,145 @@ struct UsageCoreSelfTest {
             check(wRunRate?.isRunRate == true && abs((wRunRate?.costUSD ?? 0) - 1200.0) < 0.01, "Uncalibrated week must fall back to exact-elapsed run-rate")
         }
 
+        runCase("Collaboration topology, model source attribution, drift detection, and tool activity") {
+            // 1. Pure classifier: Teamwork 3-level tree, Swarm workers, builtin subagents, cycle guard.
+            let rawNodes: [RawTopologyRow] = [
+                RawTopologyRow(conversationId: "root-tw", parentConversationId: "", agentName: "", nestingDepth: 0),
+                RawTopologyRow(conversationId: "tw-entry", parentConversationId: "root-tw", agentName: "teamwork", nestingDepth: 1),
+                RawTopologyRow(conversationId: "tw-orch", parentConversationId: "tw-entry", agentName: "teamwork_orchestrator", nestingDepth: 2),
+                RawTopologyRow(conversationId: "tw-impl", parentConversationId: "tw-orch", agentName: "teamwork_implementer", nestingDepth: 3),
+                RawTopologyRow(conversationId: "root-sw", parentConversationId: "", agentName: "", nestingDepth: 0),
+                RawTopologyRow(conversationId: "sw-worker", parentConversationId: "root-sw", agentName: "editor-canvas", nestingDepth: 1),
+                RawTopologyRow(conversationId: "sw-browser", parentConversationId: "root-sw", agentName: "browser", nestingDepth: 1),
+                RawTopologyRow(conversationId: "plain-sub", parentConversationId: "root-solo", agentName: "custom-helper", nestingDepth: 1),
+                RawTopologyRow(conversationId: "root-solo", parentConversationId: "", agentName: "", nestingDepth: 0),
+                // Cycle guard negative case
+                RawTopologyRow(conversationId: "cyc-a", parentConversationId: "cyc-b", agentName: "loop", nestingDepth: 1),
+                RawTopologyRow(conversationId: "cyc-b", parentConversationId: "cyc-a", agentName: "loop", nestingDepth: 1),
+            ]
+            let topo = ConversationTopologyClassifier.classify(
+                rows: rawNodes,
+                swarmCoordinatorIds: ["root-sw"]
+            )
+            check(topo["root-tw"]?.mode == .solo && topo["root-tw"]?.rootConversationId == "root-tw", "Top-level root must classify as solo")
+            check(topo["tw-entry"]?.mode == .teamwork && topo["tw-entry"]?.rootConversationId == "root-tw", "Teamwork entry must classify as teamwork and point to root-tw")
+            check(topo["tw-impl"]?.mode == .teamwork && topo["tw-impl"]?.rootConversationId == "root-tw", "3-level teamwork child must inherit teamwork and roll up to root-tw")
+            check(topo["sw-worker"]?.mode == .swarm && topo["sw-worker"]?.rootConversationId == "root-sw", "Worker under swarm.json coordinator must classify as swarm")
+            check(topo["sw-browser"]?.mode == .subagent && topo["sw-browser"]?.rootConversationId == "root-sw", "Builtin browser child even under swarm coordinator must classify as subagent")
+            check(topo["plain-sub"]?.mode == .subagent && topo["plain-sub"]?.rootConversationId == "root-solo", "Child without swarm.json coordinator must classify as subagent")
+            check(topo["cyc-a"] != nil && topo["cyc-b"] != nil, "Cyclic parent pointers must terminate cleanly without infinite loop")
+
+            // 2. SQLite schema fallback & real SQLite topology load
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory.appendingPathComponent("aum-test-collab-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tmp) }
+
+            let missingDetector = RunningAgentDetector(
+                desktopDatabaseURL: tmp.appendingPathComponent("missing-desktop.db"),
+                cliDatabaseURL: tmp.appendingPathComponent("missing-cli.db")
+            )
+            check(missingDetector.loadTopology(brainDirectories: [tmp]).isEmpty, "Missing DB must safely return empty topology")
+
+            // Create SQLite DB with conversation_summaries + swarm.json marker on root-sw
+            let dbURL = tmp.appendingPathComponent("conversation_summaries.db")
+            var db: OpaquePointer?
+            check(sqlite3_open(dbURL.path, &db) == SQLITE_OK, "Open test topology DB")
+            let schemaSQL = """
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                nesting_depth INTEGER NOT NULL DEFAULT 0,
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                agent_name TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT '',
+                killed INTEGER NOT NULL DEFAULT 0,
+                last_modified_time TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO conversation_summaries VALUES ('root-sw','Swarm Root',0,'','','CASCADE_RUN_STATUS_IDLE',0,'2026-12-12 08:00:00Z');
+            INSERT INTO conversation_summaries VALUES ('sw-worker','Worker 1',1,'root-sw','editor-canvas','CASCADE_RUN_STATUS_IDLE',0,'2026-12-12 08:05:00Z');
+            INSERT INTO conversation_summaries VALUES ('root-tw','TW Root',0,'','','CASCADE_RUN_STATUS_IDLE',0,'2026-12-12 08:00:00Z');
+            INSERT INTO conversation_summaries VALUES ('tw-entry','TW',1,'root-tw','teamwork','CASCADE_RUN_STATUS_IDLE',0,'2026-12-12 08:01:00Z');
+            INSERT INTO conversation_summaries VALUES ('tw-impl','Impl',2,'tw-entry','teamwork_implementer','CASCADE_RUN_STATUS_IDLE',0,'2026-12-12 08:02:00Z');
+            """
+            check(sqlite3_exec(db, schemaSQL, nil, nil, nil) == SQLITE_OK, "Seed test topology DB")
+            sqlite3_close(db)
+
+            let brainDir = tmp.appendingPathComponent("brain", isDirectory: true)
+            let swarmMarkerDir = brainDir.appendingPathComponent("root-sw/.system_generated/swarm", isDirectory: true)
+            try fm.createDirectory(at: swarmMarkerDir, withIntermediateDirectories: true)
+            try "{\"version\":1}".write(to: swarmMarkerDir.appendingPathComponent("swarm.json"), atomically: true, encoding: .utf8)
+
+            let dbDetector = RunningAgentDetector(
+                desktopDatabaseURL: dbURL,
+                cliDatabaseURL: tmp.appendingPathComponent("missing-cli.db")
+            )
+            let loadedTopo = dbDetector.loadTopology(brainDirectories: [brainDir])
+            check(loadedTopo["sw-worker"]?.mode == .swarm && loadedTopo["tw-impl"]?.mode == .teamwork,
+                  "SQLite loadTopology must resolve swarm.json marker and multi-level teamwork")
+
+            // 3. TranscriptParser & TranscriptIndex tool name extraction (enum-only, 1h window)
+            let logsDir = brainDir.appendingPathComponent("root-tw/.system_generated/logs", isDirectory: true)
+            try fm.createDirectory(at: logsDir, withIntermediateDirectories: true)
+            let now = ISO8601DateParser.parse("2026-12-12T10:00:00Z")!
+            let jsonl = """
+            {"created_at":"2026-12-12T08:00:00Z","model":"gemini-4-carbon-high","input_tokens":1000,"cache_read_tokens":9000,"output_tokens":200,"tool_calls":[{"name":"edit_file","args":{"secret":"never-read"}}]}
+            {"created_at":"2026-12-12T09:30:00Z","model":"gemini-4-carbon-high","input_tokens":1000,"cache_read_tokens":19000,"output_tokens":300,"tool_calls":[{"name":"read_file"},{"name":"edit_file"},{"name":"run_command"}]}
+            {"created_at":"2026-12-12T09:50:00Z","model":"gemini-4-carbon-high","input_tokens":2000,"cache_read_tokens":28000,"output_tokens":400,"tool_calls":[{"name":"manage_task"}]}
+            """
+            try (jsonl + "\n").write(to: logsDir.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+
+            let idx = TranscriptIndex(sources: [TranscriptSource(brainDirectory: brainDir)])
+            let (scannedRecords, _) = idx.refresh()
+            check(scannedRecords.count == 3, "TranscriptIndex must scan all 3 turns")
+            let toolSnap = idx.toolActivitySnapshot(now: now)
+            let rootTool = toolSnap["root-tw"]
+            check(rootTool?.latestToolName == "manage_task", "Latest tool name must be manage_task")
+            check(rootTool?.recent1hEditCount == 1 && rootTool?.recent1hCommandCount == 1 && rootTool?.recent1hReadCount == 1,
+                  "1h tool counts must exclude 2h-old edit_file and count only recent edit/command/read")
+
+            // 4. UsageAggregator model source attribution & session activity with drift detection
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+            let agg = UsageAggregator(pricing: .default, calendar: calendar)
+            let records: [TranscriptRecord] = [
+                // root-tw uses Carbon High; its teamwork children use Hydrogen High (drift!)
+                TranscriptRecord(timestamp: now.addingTimeInterval(-600), model: "gemini-4-carbon-high", inputTokens: 100_000, cacheReadTokens: 900_000, outputTokens: 10_000, conversationId: "root-tw"),
+                TranscriptRecord(timestamp: now.addingTimeInterval(-500), model: "gemini-4-hydrogen-tiered-high", inputTokens: 900_000, cacheReadTokens: 9_000_000, outputTokens: 100_000, conversationId: "tw-impl"),
+                TranscriptRecord(timestamp: now.addingTimeInterval(-400), model: "gemini-4-hydrogen-tiered-high", inputTokens: 100_000, cacheReadTokens: 0, outputTokens: 0, conversationId: "sw-browser"),
+                // root-sw and its swarm worker both use Neon XHigh (no drift)
+                TranscriptRecord(timestamp: now.addingTimeInterval(-300), model: "gemini-4-neon-xhigh", inputTokens: 200_000, cacheReadTokens: 0, outputTokens: 0, conversationId: "root-sw"),
+                TranscriptRecord(timestamp: now.addingTimeInterval(-200), model: "gemini-4-neon-xhigh", inputTokens: 400_000, cacheReadTokens: 0, outputTokens: 0, conversationId: "sw-worker"),
+            ]
+            let report = agg.aggregate(records: records, conversationCount: 5, now: now, topology: topo)
+            let hyd = report.todayByModel.first { $0.model == "gemini-4-hydrogen-tiered-high" }
+            check(hyd?.hasNonSoloSources == true, "Hydrogen model must flag non-solo sources")
+            check(hyd?.sourceBreakdown.first?.mode == .teamwork && (hyd?.sourceBreakdown.first?.share ?? 0) > 0.90,
+                  "Hydrogen top source must be teamwork (>90%)")
+            check(hyd?.sourceBreakdown.count == 2 && hyd?.sourceBreakdown.last?.mode == .subagent,
+                  "Hydrogen second source must be subagent")
+
+            let carbon = report.todayByModel.first { $0.model == "gemini-4-carbon-high" }
+            check(carbon?.hasNonSoloSources == false && carbon?.sourceBreakdown.first?.mode == .solo,
+                  "Pure solo model must have hasNonSoloSources == false")
+
+            let activities = agg.buildSessionActivities(
+                records: records,
+                topology: topo,
+                toolActivityByConversation: toolSnap,
+                now: now
+            )
+            let twAct = activities["root-tw"]
+            check(twAct?.latestToolName == "manage_task" && twAct?.latestContextTokens == 1_000_000,
+                  "Session activity must include latestToolName and latestContextTokens")
+            check(twAct?.childSummary?.mode == .teamwork && twAct?.childSummary?.hasModelDrift == true,
+                  "Carbon root with Hydrogen teamwork child must flag hasModelDrift == true")
+
+            let swAct = activities["root-sw"]
+            check(swAct?.childSummary?.mode == .swarm && swAct?.childSummary?.hasModelDrift == false,
+                  "Neon root with Neon swarm worker must have hasModelDrift == false")
+        }
+
         print("Summary: \(runner.passed) assertions passed, \(runner.failed) failed.")
         if runner.failed > 0 {
             exit(1)

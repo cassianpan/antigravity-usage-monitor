@@ -131,6 +131,283 @@ public struct UsageWindowSummary: Sendable, Equatable {
     }
 }
 
+public enum CollaborationMode: String, Sendable, Equatable, Codable, Hashable, CaseIterable {
+    case solo
+    case swarm
+    case teamwork
+    case subagent
+
+    public func displayName(zh: Bool) -> String {
+        switch self {
+        case .solo: return zh ? "单会话" : "Solo"
+        case .swarm: return zh ? "蜂群" : "Swarm"
+        case .teamwork: return "Teamwork"
+        case .subagent: return zh ? "子代理" : "Subagent"
+        }
+    }
+}
+
+public struct RawTopologyRow: Sendable, Equatable {
+    public let conversationId: String
+    public let parentConversationId: String
+    public let agentName: String
+    public let nestingDepth: Int
+
+    public init(
+        conversationId: String,
+        parentConversationId: String,
+        agentName: String,
+        nestingDepth: Int
+    ) {
+        self.conversationId = conversationId
+        self.parentConversationId = parentConversationId
+        self.agentName = agentName
+        self.nestingDepth = nestingDepth
+    }
+}
+
+public struct ConversationTopologyNode: Sendable, Equatable {
+    public let conversationId: String
+    public let parentConversationId: String?
+    public let rootConversationId: String
+    public let agentName: String
+    public let nestingDepth: Int
+    public let mode: CollaborationMode
+
+    public init(
+        conversationId: String,
+        parentConversationId: String?,
+        rootConversationId: String,
+        agentName: String,
+        nestingDepth: Int,
+        mode: CollaborationMode
+    ) {
+        self.conversationId = conversationId
+        self.parentConversationId = parentConversationId
+        self.rootConversationId = rootConversationId
+        self.agentName = agentName
+        self.nestingDepth = nestingDepth
+        self.mode = mode
+    }
+}
+
+public enum ConversationTopologyClassifier {
+    private static let builtinSubagentNames: Set<String> = [
+        "browser", "research", "self", "image-generator",
+    ]
+    private static let maxChainDepth = 16
+
+    public static func isTeamworkAgentName(_ raw: String) -> Bool {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "teamwork" || lower.hasPrefix("teamwork_")
+    }
+
+    public static func classify(
+        rows: [RawTopologyRow],
+        swarmCoordinatorIds: Set<String>
+    ) -> [String: ConversationTopologyNode] {
+        var rowById: [String: RawTopologyRow] = [:]
+        rowById.reserveCapacity(rows.count)
+        for row in rows where !row.conversationId.isEmpty {
+            rowById[row.conversationId] = row
+        }
+
+        var result: [String: ConversationTopologyNode] = [:]
+        result.reserveCapacity(rowById.count)
+
+        for (cid, row) in rowById {
+            var chain: [String] = [cid]
+            var visited: Set<String> = [cid]
+            var cursor = row.parentConversationId
+            var hops = 0
+            while !cursor.isEmpty, hops < maxChainDepth, !visited.contains(cursor) {
+                visited.insert(cursor)
+                chain.append(cursor)
+                hops += 1
+                if let parentRow = rowById[cursor] {
+                    cursor = parentRow.parentConversationId
+                } else {
+                    break
+                }
+            }
+
+            let rootId = chain.last ?? cid
+            let parentId: String? = row.parentConversationId.isEmpty ? nil : row.parentConversationId
+            let lowerSelfAgent = row.agentName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+            let hasTeamworkInChain = chain.contains { id in
+                guard let name = rowById[id]?.agentName else { return false }
+                return isTeamworkAgentName(name)
+            }
+            let hasSwarmAncestor = chain.dropFirst().contains { swarmCoordinatorIds.contains($0) }
+
+            let mode: CollaborationMode
+            if hasTeamworkInChain {
+                mode = .teamwork
+            } else if parentId == nil {
+                mode = .solo
+            } else if builtinSubagentNames.contains(lowerSelfAgent) {
+                mode = .subagent
+            } else if hasSwarmAncestor {
+                mode = .swarm
+            } else {
+                mode = .subagent
+            }
+
+            result[cid] = ConversationTopologyNode(
+                conversationId: cid,
+                parentConversationId: parentId,
+                rootConversationId: rootId,
+                agentName: row.agentName,
+                nestingDepth: row.nestingDepth,
+                mode: mode
+            )
+        }
+        return result
+    }
+}
+
+public struct ModelSourceShare: Sendable, Equatable, Identifiable {
+    public var id: String { mode.rawValue }
+    public let mode: CollaborationMode
+    public let share: Double
+    public let estimatedCostUSD: Double?
+    public let totalTokens: Int
+    public let requestCount: Int
+    public let conversationCount: Int
+
+    public init(
+        mode: CollaborationMode,
+        share: Double,
+        estimatedCostUSD: Double?,
+        totalTokens: Int,
+        requestCount: Int,
+        conversationCount: Int
+    ) {
+        self.mode = mode
+        self.share = share
+        self.estimatedCostUSD = estimatedCostUSD
+        self.totalTokens = totalTokens
+        self.requestCount = requestCount
+        self.conversationCount = conversationCount
+    }
+}
+
+public struct ToolCallEvent: Sendable, Equatable {
+    public let timestamp: Date
+    public let name: String
+
+    public init(timestamp: Date, name: String) {
+        self.timestamp = timestamp
+        self.name = name
+    }
+}
+
+public struct ConversationToolActivity: Sendable, Equatable {
+    public let latestToolName: String?
+    public let latestToolAt: Date?
+    public let recent1hEditCount: Int
+    public let recent1hCommandCount: Int
+    public let recent1hReadCount: Int
+
+    public init(
+        latestToolName: String? = nil,
+        latestToolAt: Date? = nil,
+        recent1hEditCount: Int = 0,
+        recent1hCommandCount: Int = 0,
+        recent1hReadCount: Int = 0
+    ) {
+        self.latestToolName = latestToolName
+        self.latestToolAt = latestToolAt
+        self.recent1hEditCount = max(0, recent1hEditCount)
+        self.recent1hCommandCount = max(0, recent1hCommandCount)
+        self.recent1hReadCount = max(0, recent1hReadCount)
+    }
+
+    public static let editToolNames: Set<String> = [
+        "edit_file", "write_file", "replace_file_content", "multi_replace_file_content",
+    ]
+    public static let commandToolNames: Set<String> = [
+        "run_command", "command_status", "send_command_input",
+    ]
+    public static let readToolNames: Set<String> = [
+        "read_file", "view_file", "view_file_outline", "view_code_item", "find_by_name", "grep_search", "list_dir",
+    ]
+
+    public var totalRecent1hCount: Int {
+        recent1hEditCount + recent1hCommandCount + recent1hReadCount
+    }
+}
+
+public struct ChildModelDriftSummary: Sendable, Equatable {
+    public let mode: CollaborationMode
+    public let childCount: Int
+    public let childPrimaryModel: String
+    public let childPrimaryModelDisplayName: String
+    public let hasModelDrift: Bool
+
+    public init(
+        mode: CollaborationMode,
+        childCount: Int,
+        childPrimaryModel: String,
+        childPrimaryModelDisplayName: String,
+        hasModelDrift: Bool
+    ) {
+        self.mode = mode
+        self.childCount = childCount
+        self.childPrimaryModel = childPrimaryModel
+        self.childPrimaryModelDisplayName = childPrimaryModelDisplayName
+        self.hasModelDrift = hasModelDrift
+    }
+}
+
+public struct SessionActivitySnapshot: Sendable, Equatable {
+    public let conversationId: String
+    public let latestModel: String?
+    public let latestModelDisplayName: String?
+    public let lastResponseAt: Date?
+    public let latestToolName: String?
+    public let latestContextTokens: Int
+    public let todayRequestCount: Int
+    public let todayCostUSD: Double
+    public let recent1hEditCount: Int
+    public let recent1hCommandCount: Int
+    public let recent1hReadCount: Int
+    public let childSummary: ChildModelDriftSummary?
+
+    public init(
+        conversationId: String,
+        latestModel: String? = nil,
+        latestModelDisplayName: String? = nil,
+        lastResponseAt: Date? = nil,
+        latestToolName: String? = nil,
+        latestContextTokens: Int = 0,
+        todayRequestCount: Int = 0,
+        todayCostUSD: Double = 0,
+        recent1hEditCount: Int = 0,
+        recent1hCommandCount: Int = 0,
+        recent1hReadCount: Int = 0,
+        childSummary: ChildModelDriftSummary? = nil
+    ) {
+        self.conversationId = conversationId
+        self.latestModel = latestModel
+        self.latestModelDisplayName = latestModelDisplayName
+        self.lastResponseAt = lastResponseAt
+        self.latestToolName = latestToolName
+        self.latestContextTokens = max(0, latestContextTokens)
+        self.todayRequestCount = max(0, todayRequestCount)
+        self.todayCostUSD = todayCostUSD
+        self.recent1hEditCount = max(0, recent1hEditCount)
+        self.recent1hCommandCount = max(0, recent1hCommandCount)
+        self.recent1hReadCount = max(0, recent1hReadCount)
+        self.childSummary = childSummary
+    }
+
+    public var hasRecentToolCounts: Bool {
+        (recent1hEditCount + recent1hCommandCount + recent1hReadCount) > 0
+    }
+}
+
 public struct ModelUsageSummary: Sendable, Equatable, Identifiable {
     public var id: String { model }
     public let model: String
@@ -142,6 +419,7 @@ public struct ModelUsageSummary: Sendable, Equatable, Identifiable {
     public let requestCount: Int
     public let estimatedCostUSD: Double?
     public let cacheSavingsUSD: Double?
+    public let sourceBreakdown: [ModelSourceShare]
 
     public init(
         model: String,
@@ -152,7 +430,8 @@ public struct ModelUsageSummary: Sendable, Equatable, Identifiable {
         thinkingTokens: Int = 0,
         requestCount: Int,
         estimatedCostUSD: Double?,
-        cacheSavingsUSD: Double?
+        cacheSavingsUSD: Double?,
+        sourceBreakdown: [ModelSourceShare] = []
     ) {
         self.model = model
         self.displayName = displayName
@@ -163,6 +442,11 @@ public struct ModelUsageSummary: Sendable, Equatable, Identifiable {
         self.requestCount = requestCount
         self.estimatedCostUSD = estimatedCostUSD
         self.cacheSavingsUSD = cacheSavingsUSD
+        self.sourceBreakdown = sourceBreakdown
+    }
+
+    public var hasNonSoloSources: Bool {
+        sourceBreakdown.contains { $0.mode != .solo }
     }
 
     public var totalInputTokens: Int {

@@ -40,6 +40,7 @@ private struct RefreshPayload: Sendable {
     let weeklyCapacityEstimate: QuotaCapacityEstimate?
     let runningProcesses: [RunningProcessInfo]
     let runningAgents: RunningAgentSummary
+    let sessionActivities: [String: SessionActivitySnapshot]
     let agentDBSignature: String
 }
 
@@ -74,6 +75,7 @@ final class UsageMonitorStore {
     var pluginFeedbackIsError: Bool = false
     var runningProcesses: [RunningProcessInfo] = []
     var runningAgents: RunningAgentSummary = .empty
+    var sessionActivities: [String: SessionActivitySnapshot] = [:]
     var terminatingProcessIds: Set<Int32> = []
     var bridgeFeedback: String?
     var isRefreshing: Bool = false
@@ -413,13 +415,22 @@ final class UsageMonitorStore {
                 let snapshot = evaluator.loadSnapshot(from: installer.snapshotURL)
                 let official = evaluator.evaluate(snapshot: snapshot, now: now)
                 let scan = index.refresh()
+                let topology = agentDetector.loadTopology(brainDirectories: index.brainDirectories)
                 let local = agg.aggregate(
                     records: scan.records,
                     conversationCount: scan.conversationCount,
                     now: now,
                     officialFiveHourResetTime: official.primaryFiveHour?.resetTime,
                     officialWeeklyResetTime: official.primaryWeekly?.resetTime,
-                    billingDay: billingDay
+                    billingDay: billingDay,
+                    topology: topology
+                )
+                let toolActivity = index.toolActivitySnapshot(now: now)
+                let activities = agg.buildSessionActivities(
+                    records: scan.records,
+                    topology: topology,
+                    toolActivityByConversation: toolActivity,
+                    now: now
                 )
                 let weeklyEstimate: QuotaCapacityEstimate? = {
                     guard let weekly = official.primaryWeekly, !weekly.isResetElapsed else {
@@ -476,6 +487,7 @@ final class UsageMonitorStore {
                     weeklyCapacityEstimate: weeklyEstimate,
                     runningProcesses: procs,
                     runningAgents: agents,
+                    sessionActivities: activities,
                     agentDBSignature: preAgentDBSig
                 )
             }.value
@@ -498,6 +510,7 @@ final class UsageMonitorStore {
                     self.officialReport = payload.officialReport
                     self.localReport = payload.localReport
                     self.weeklyCapacityEstimate = payload.weeklyCapacityEstimate
+                    self.sessionActivities = payload.sessionActivities
                 }
 
                 if self.hasLoadedInitialReport && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {

@@ -22,7 +22,7 @@ import { inspectRunningAgents } from './runningAgents.ts';
 import { buildSessionRequestItems } from './sessionDetails.ts';
 import { TranscriptIndex } from './transcript.ts';
 
-export const PLUGIN_VERSION = '0.4.0';
+export const PLUGIN_VERSION = '0.5.0';
 
 function readLegacyCalibrationPriorCostUSD(
   calibrationPath: string | null,
@@ -146,6 +146,7 @@ export class UsageMonitorEngine {
     const agentInfo = await inspectRunningAgents({
       desktopDbCandidates: this.paths.desktopDbCandidates,
       cliDbPath: this.paths.cliDbPath,
+      brainDirs: this.paths.transcriptSources.map((s) => s.brainDir),
       now,
     });
 
@@ -186,6 +187,7 @@ export class UsageMonitorEngine {
       officialQuota: quotaCtx.payload,
       periods: agg.periods,
       modelsByPeriod: agg.modelsByPeriod,
+      collaborationByPeriod: agg.collaborationByPeriod,
       dailyTrend: agg.dailyTrend,
       activeSession: agg.activeSession,
       sessions: agg.sessions,
@@ -209,6 +211,7 @@ export class UsageMonitorEngine {
     const agentInfo = await inspectRunningAgents({
       desktopDbCandidates: this.paths.desktopDbCandidates,
       cliDbPath: this.paths.cliDbPath,
+      brainDirs: this.paths.transcriptSources.map((s) => s.brainDir),
       now,
     });
 

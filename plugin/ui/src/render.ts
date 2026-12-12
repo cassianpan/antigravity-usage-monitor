@@ -14,6 +14,8 @@ import {
 } from './format';
 import type {
   AuxRequestListMode,
+  CollaborationMode,
+  CollaborationModeSummaryPayload,
   CollapsibleSectionId,
   Currency,
   DailyTrendPointPayload,
@@ -26,6 +28,7 @@ import type {
   QuotaBucketPayload,
   RequestFilterMode,
   RequestSortKey,
+  SessionChildPayload,
   SessionContextSummaryPayload,
   SessionOutputSpeedPayload,
   SessionRequestItemPayload,
@@ -156,6 +159,8 @@ export function createInitialUIState(viewportWidth = 400): UIState {
     sessionQuery: '',
     narrowSessionQuery: '',
     onlyRunningSessions: false,
+    sessionGroupingMode: 'grouped',
+    expandedSessionTrees: new Set<string>(),
     sessionSortBy: 'updated',
     sessionSortDir: 'desc',
     selectedSessionId: null,
@@ -308,6 +313,40 @@ export function findUniqueSessionByIdNeedle(
   return prefixMatches.length === 1 ? prefixMatches[0]! : null;
 }
 
+function childToFlatSession(parent: SessionUsagePayload, child: SessionChildPayload): SessionUsagePayload {
+  return {
+    conversationId: child.conversationId,
+    shortId: child.shortId,
+    title: child.title,
+    source: parent.source,
+    primaryModel: child.primaryModel,
+    displayModel: child.displayModel,
+    estimatedCostUSD: child.estimatedCostUSD,
+    uncachedInputCostUSD: child.uncachedInputCostUSD,
+    outputCostUSD: child.outputCostUSD,
+    cacheReadCostUSD: child.cacheReadCostUSD,
+    cacheSavingsUSD: child.cacheSavingsUSD ?? 0,
+    uncachedInputTokens: child.uncachedInputTokens ?? 0,
+    cacheReadTokens: child.cacheReadTokens ?? 0,
+    outputTokens: child.outputTokens ?? 0,
+    ...(typeof child.thinkingTokens === 'number' ? { thinkingTokens: child.thinkingTokens } : {}),
+    ...(typeof child.thinkingShare === 'number' ? { thinkingShare: child.thinkingShare } : {}),
+    totalTokens: child.totalTokens,
+    cacheHitRate: child.cacheHitRate ?? 0,
+    turnCount: child.turnCount,
+    lastUpdatedAt: child.lastUpdatedAt,
+    isRunning: child.isRunning,
+    subagentCount: 0,
+    ...(child.outputSpeed !== undefined ? { outputSpeed: child.outputSpeed } : {}),
+    ...(child.contextSummary !== undefined ? { contextSummary: child.contextSummary } : {}),
+    ...(child.peakRequest !== undefined ? { peakRequest: child.peakRequest } : {}),
+    collaborationMode: child.mode,
+    agentName: child.agentName,
+    parentConversationId: parent.conversationId,
+    rootConversationId: parent.conversationId,
+  };
+}
+
 export function resolveFocusedSession(
   payload: DashboardPayload,
   selectedSessionId: string | null,
@@ -327,6 +366,16 @@ export function resolveFocusedSession(
         isManualLock: found.conversationId !== defaultSessionId,
         defaultSessionId,
       };
+    }
+    for (const parent of all) {
+      const child = (parent.childSessions ?? []).find((c) => c.conversationId === selectedSessionId);
+      if (child) {
+        return {
+          session: childToFlatSession(parent, child),
+          isManualLock: child.conversationId !== defaultSessionId,
+          defaultSessionId,
+        };
+      }
     }
   }
   return {
@@ -382,23 +431,37 @@ export function sortSessions(
   sessions: SessionUsagePayload[],
   sortBy: SessionSortKey = 'updated',
   sortDir: SortDirection = 'desc',
+  useSubtreeTotals = false,
 ): SessionUsagePayload[] {
   const dir = sortDir === 'desc' ? 1 : -1;
+  const costOf = (s: SessionUsagePayload): number =>
+    useSubtreeTotals && typeof s.subtreeEstimatedCostUSD === 'number'
+      ? safeFinite(s.subtreeEstimatedCostUSD)
+      : safeFinite(s.estimatedCostUSD);
+  const tokensOf = (s: SessionUsagePayload): number =>
+    useSubtreeTotals && typeof s.subtreeTotalTokens === 'number'
+      ? safeFinite(s.subtreeTotalTokens)
+      : safeFinite(s.totalTokens);
+  const updatedOf = (s: SessionUsagePayload): number =>
+    parseUpdatedMs(
+      useSubtreeTotals && s.subtreeLastUpdatedAt ? s.subtreeLastUpdatedAt : s.lastUpdatedAt,
+    );
+
   return sessions.slice().sort((a, b) => {
     let diff = 0;
     if (sortBy === 'cost') {
-      diff = safeFinite(b.estimatedCostUSD) - safeFinite(a.estimatedCostUSD);
+      diff = costOf(b) - costOf(a);
     } else if (sortBy === 'tokens') {
-      diff = safeFinite(b.totalTokens) - safeFinite(a.totalTokens);
+      diff = tokensOf(b) - tokensOf(a);
     } else if (sortBy === 'cache') {
       diff = safeFinite(b.cacheHitRate) - safeFinite(a.cacheHitRate);
     } else {
-      diff = parseUpdatedMs(b.lastUpdatedAt) - parseUpdatedMs(a.lastUpdatedAt);
+      diff = updatedOf(b) - updatedOf(a);
     }
     if (Math.abs(diff) > 1e-9) {
       return diff * dir;
     }
-    return (safeFinite(b.estimatedCostUSD) - safeFinite(a.estimatedCostUSD)) * dir;
+    return (costOf(b) - costOf(a)) * dir;
   });
 }
 
@@ -762,6 +825,59 @@ function renderMiniBars(
   )}">${barsHtml}</div>`;
 }
 
+function collaborationModeLabel(mode: CollaborationMode, zh: boolean): string {
+  switch (mode) {
+    case 'solo':
+      return zh ? '单会话' : 'Solo';
+    case 'swarm':
+      return zh ? '蜂群' : 'Swarm';
+    case 'teamwork':
+      return 'Teamwork';
+    case 'subagent':
+      return zh ? '子代理' : 'Subagent';
+  }
+}
+
+function renderCollaborationBreakdown(
+  items: CollaborationModeSummaryPayload[] | undefined,
+  currency: Currency,
+  cnyRate: number,
+  zh: boolean,
+): string {
+  if (!items || items.length === 0) return '';
+  if (!items.some((i) => i.mode !== 'solo')) return '';
+
+  const segsHtml = items
+    .map((item) => {
+      const pct = Math.max(0, Math.min(100, clamp01(item.share) * 100));
+      if (pct <= 0.1) return '';
+      const tip = `${collaborationModeLabel(item.mode, zh)} ${formatPercent(clamp01(item.share), 1)}`;
+      return `<span class="collab-seg collab-${item.mode}" style="width:${pct.toFixed(2)}%" title="${escapeHtml(tip)}"></span>`;
+    })
+    .join('');
+
+  const legendHtml = items
+    .map((item) => {
+      const label = collaborationModeLabel(item.mode, zh);
+      const pct = formatPercent(clamp01(item.share), 1);
+      const money = item.costUSD > 0 ? formatMoney(item.costUSD, currency, cnyRate) : formatCompactTokens(item.totalTokens);
+      return `<span class="collab-legend-item">
+        <span class="collab-dot collab-${item.mode}"></span>
+        <span>${escapeHtml(label)}</span>
+        <span class="mono collab-legend-val">${escapeHtml(pct)} · ${escapeHtml(money)}</span>
+      </span>`;
+    })
+    .join('');
+
+  return `<div class="collab-strip">
+    <div class="collab-strip-head">
+      <span class="collab-strip-title">${escapeHtml(zh ? '协作来源' : 'By Collaboration')}</span>
+    </div>
+    <div class="collab-bar">${segsHtml}</div>
+    <div class="collab-legend">${legendHtml}</div>
+  </div>`;
+}
+
 /** Pure 3-column text Model Breakdown (matches SpendSectionView.swift: Top 2 + Other when > 3) */
 function renderModelBreakdownList(
   models: ModelBreakdownPayload[],
@@ -929,6 +1045,7 @@ function renderSpendSection(
           ${moreModelsBtn}
         </div>
         ${!modelsCollapsed ? renderModelBreakdownList(models, currency, cnyRate, lang, state.showAllModels) : ''}
+        ${!modelsCollapsed ? renderCollaborationBreakdown(payload.collaborationByPeriod?.[activeKey], currency, cnyRate, zh) : ''}
       </div>`
     : '';
 
@@ -2306,6 +2423,8 @@ export interface SessionsTableBodyOptions {
   sortDir?: SortDirection;
   selectedSessionId?: string | null;
   copiedSessionId?: string | null;
+  groupingMode?: 'grouped' | 'flat';
+  expandedTrees?: Set<string>;
 }
 
 export function renderSessionsTableBody(
@@ -2321,13 +2440,63 @@ export function renderSessionsTableBody(
   const sortBy = options.sortBy ?? 'updated';
   const sortDir = options.sortDir ?? 'desc';
   const copiedSessionId = options.copiedSessionId ?? null;
+  const groupingMode = options.groupingMode ?? 'grouped';
+  const expandedTrees = options.expandedTrees ?? new Set<string>();
 
-  const allCount = orderedSessions(payload).length;
-  const filtered = sortSessions(
-    filterSessions(payload, query, onlyRunning),
-    sortBy,
-    sortDir,
-  );
+  const baseOrdered = orderedSessions(payload);
+  let pool: SessionUsagePayload[];
+  if (groupingMode === 'flat') {
+    const flatList: SessionUsagePayload[] = [];
+    const seen = new Set<string>();
+    for (const s of baseOrdered) {
+      if (!seen.has(s.conversationId)) {
+        seen.add(s.conversationId);
+        flatList.push(s);
+      }
+      for (const ch of s.childSessions ?? []) {
+        if (!seen.has(ch.conversationId)) {
+          seen.add(ch.conversationId);
+          flatList.push(childToFlatSession(s, ch));
+        }
+      }
+    }
+    pool = flatList;
+  } else {
+    pool = baseOrdered;
+  }
+
+  const allCount = pool.length;
+  const needle = extractSessionNeedle(query).toLowerCase();
+  const rawQ = query.trim().toLowerCase();
+  const filteredRaw = pool.filter((s) => {
+    if (onlyRunning && !s.isRunning) return false;
+    if (!needle && !rawQ) return true;
+    const sourceKeywords =
+      s.source === 'cli' ? 'cli agy' : s.source === 'desktop' ? 'desktop 桌面' : '';
+    const childHaystack =
+      groupingMode === 'grouped'
+        ? (s.childSessions ?? [])
+            .map((c) => `${c.title} ${c.agentName} ${c.displayModel} ${c.shortId} ${c.mode}`)
+            .join(' ')
+        : '';
+    const haystack = [
+      s.title,
+      s.displayModel,
+      s.primaryModel,
+      s.shortId,
+      s.conversationId,
+      s.agentName ?? '',
+      s.collaborationMode ?? '',
+      s.dominantChildMode ?? '',
+      sourceKeywords,
+      childHaystack,
+    ]
+      .join(' ')
+      .toLowerCase();
+    return (needle.length > 0 && haystack.includes(needle)) || (rawQ.length > 0 && haystack.includes(rawQ));
+  });
+
+  const filtered = sortSessions(filteredRaw, sortBy, sortDir, groupingMode === 'grouped');
   const { session: focused, defaultSessionId } = resolveFocusedSession(
     payload,
     options.selectedSessionId ?? null,
@@ -2358,25 +2527,77 @@ export function renderSessionsTableBody(
       const isSelected = focusedId !== null && s.conversationId === focusedId;
       const isDefault = defaultSessionId !== null && s.conversationId === defaultSessionId;
       const title = s.title?.trim() || s.shortId || s.conversationId;
+      const children = groupingMode === 'grouped' ? (s.childSessions ?? []) : [];
+      const hasChildren = children.length > 0;
+      const isTreeExpanded = hasChildren && expandedTrees.has(s.conversationId);
+      const displayCost =
+        hasChildren && typeof s.subtreeEstimatedCostUSD === 'number'
+          ? s.subtreeEstimatedCostUSD
+          : s.estimatedCostUSD;
+      const displayTokens =
+        hasChildren && typeof s.subtreeTotalTokens === 'number'
+          ? s.subtreeTotalTokens
+          : s.totalTokens;
+      const displayUpdatedAt =
+        hasChildren && s.subtreeLastUpdatedAt ? s.subtreeLastUpdatedAt : s.lastUpdatedAt;
       const turns = Math.max(0, Math.round(safeFinite(s.turnCount)));
       const subagents = Math.max(0, Math.round(safeFinite(s.subagentCount)));
-      const subSuffix = zh
-        ? `· ${turns} 轮${subagents > 0 ? ` · ${subagents} 个子任务` : ''}`
-        : `· ${turns} turns${subagents > 0 ? ` · ${subagents} sub` : ''}`;
+      const subSuffix = hasChildren
+        ? zh
+          ? `· 主 ${turns} 轮 + ${children.length} 子会话`
+          : `· ${turns} turns + ${children.length} sub`
+        : zh
+          ? `· ${turns} 轮${subagents > 0 ? ` · ${subagents} 个子任务` : ''}`
+          : `· ${turns} turns${subagents > 0 ? ` · ${subagents} sub` : ''}`;
       const modelLabel = s.displayModel || s.primaryModel;
-      return `<tr class="${isSelected ? 'selected' : ''}" data-action="select-session" data-session-id="${escapeHtml(
+
+      const treeToggleHtml = hasChildren
+        ? `<button type="button" class="tree-toggle-btn" data-action="toggle-session-tree" data-session-id="${escapeHtml(
+            s.conversationId,
+          )}" aria-expanded="${isTreeExpanded}" title="${escapeHtml(
+            isTreeExpanded ? (zh ? '收起子会话' : 'Collapse subagents') : (zh ? '展开子会话' : 'Expand subagents'),
+          )}">${isTreeExpanded ? '▾' : '▸'}</button>`
+        : '';
+
+      const modeBadgeMode = hasChildren
+        ? (s.dominantChildMode ?? 'subagent')
+        : s.collaborationMode && s.collaborationMode !== 'solo'
+          ? s.collaborationMode
+          : null;
+      const modeBadgeHtml = modeBadgeMode
+        ? `<span class="collab-badge collab-${modeBadgeMode}">${escapeHtml(
+            hasChildren
+              ? `${collaborationModeLabel(modeBadgeMode, zh)} · ${children.length}`
+              : collaborationModeLabel(modeBadgeMode, zh),
+          )}</span>`
+        : '';
+
+      const driftBadgeHtml =
+        hasChildren && s.hasModelDrift && s.childPrimaryDisplayModel
+          ? `<span class="drift-badge" title="${escapeHtml(
+              zh
+                ? `主会话 ${modelLabel} → 子会话主导模型 ${s.childPrimaryDisplayModel}`
+                : `Root ${modelLabel} → Child ${s.childPrimaryDisplayModel}`,
+            )}">${escapeHtml(zh ? '模型不一致' : 'Drift')}</span>`
+          : '';
+
+      const rootRow = `<tr class="${isSelected ? 'selected' : ''}" data-action="select-session" data-session-id="${escapeHtml(
         s.conversationId,
       )}">
         <td class="col-sess">
           <div class="cell-sess">
             <div class="cell-sess-top">
+              ${treeToggleHtml}
               ${s.isRunning ? '<span class="live-dot" style="width:5px;height:5px"></span>' : ''}
               <span class="cell-sess-title truncate" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
               ${isDefault ? `<span class="current-text-mark">${escapeHtml(zh ? '当前' : 'Active')}</span>` : ''}
+              ${modeBadgeHtml}
+              ${driftBadgeHtml}
             </div>
             <span class="cell-sess-sub mono">
               ${renderSessionSourceTag(s.source, zh)}
               ${renderCopySessionIdButton(s, copiedSessionId, zh)}
+              ${s.agentName ? `<span class="child-agent-tag">${escapeHtml(s.agentName)}</span>` : ''}
               <span class="cell-sess-suffix truncate">${escapeHtml(subSuffix)}</span>
             </span>
             <span class="cell-sess-model truncate" title="${escapeHtml(s.primaryModel)}">${escapeHtml(modelLabel)}</span>
@@ -2385,13 +2606,49 @@ export function renderSessionsTableBody(
         <td class="col-model"><div class="cell-model truncate" title="${escapeHtml(s.primaryModel)}">${escapeHtml(
           modelLabel,
         )}</div></td>
-        <td class="num mono col-tokens">${escapeHtml(formatCompactTokens(s.totalTokens))}</td>
+        <td class="num mono col-tokens">${escapeHtml(formatCompactTokens(displayTokens))}</td>
         <td class="num mono muted col-cache">${escapeHtml(formatPercent(s.cacheHitRate, 0))}</td>
         <td class="num mono cell-cost col-cost">${escapeHtml(
-          formatMoney(s.estimatedCostUSD, currency, cnyRate),
+          formatMoney(displayCost, currency, cnyRate),
         )}</td>
-        <td class="num cell-time col-updated">${escapeHtml(formatRelativeTime(s.lastUpdatedAt, lang))}</td>
+        <td class="num cell-time col-updated">${escapeHtml(formatRelativeTime(displayUpdatedAt, lang))}</td>
       </tr>`;
+
+      if (!isTreeExpanded) return rootRow;
+
+      const childRows = children
+        .map((ch) => {
+          const chSelected = focusedId !== null && ch.conversationId === focusedId;
+          const chTitle = ch.title?.trim() || ch.shortId;
+          const chTurns = Math.max(0, Math.round(safeFinite(ch.turnCount)));
+          const chModel = ch.displayModel || ch.primaryModel;
+          const chCacheText =
+            typeof ch.cacheHitRate === 'number' ? formatPercent(ch.cacheHitRate, 0) : '—';
+          return `<tr class="session-child-row${chSelected ? ' selected' : ''}" data-action="select-session" data-session-id="${escapeHtml(
+            ch.conversationId,
+          )}">
+            <td class="col-sess">
+              <div class="cell-sess cell-sess-child">
+                <div class="cell-sess-top">
+                  ${ch.agentName ? `<span class="child-agent-tag mono">${escapeHtml(ch.agentName)}</span>` : ''}
+                  <span class="cell-sess-title truncate" title="${escapeHtml(chTitle)}">${escapeHtml(chTitle)}</span>
+                </div>
+                <span class="cell-sess-sub mono">
+                  <span>${escapeHtml(ch.shortId)}</span>
+                  <span class="cell-sess-suffix">· ${escapeHtml(zh ? `${chTurns} 轮` : `${chTurns} turns`)}</span>
+                </span>
+              </div>
+            </td>
+            <td class="col-model"><div class="cell-model truncate" title="${escapeHtml(ch.primaryModel)}">${escapeHtml(chModel)}</div></td>
+            <td class="num mono col-tokens">${escapeHtml(formatCompactTokens(ch.totalTokens))}</td>
+            <td class="num mono muted col-cache">${escapeHtml(chCacheText)}</td>
+            <td class="num mono cell-cost col-cost">${escapeHtml(formatMoney(ch.estimatedCostUSD, currency, cnyRate))}</td>
+            <td class="num cell-time col-updated">${escapeHtml(formatRelativeTime(ch.lastUpdatedAt, lang))}</td>
+          </tr>`;
+        })
+        .join('');
+
+      return rootRow + childRows;
     })
     .join('');
 
@@ -2428,8 +2685,12 @@ function renderWideSessionsSection(
       sortDir: state.sessionSortDir,
       selectedSessionId: state.selectedSessionId,
       copiedSessionId: state.copiedSessionId,
+      groupingMode: state.sessionGroupingMode,
+      expandedTrees: state.expandedSessionTrees,
     },
   );
+  const isGrouped = state.sessionGroupingMode === 'grouped';
+  const hasAnyChildren = orderedSessions(payload).some((s) => (s.childSessions?.length ?? 0) > 0);
 
   return `<div class="table-zone${collapsed ? ' is-collapsed' : ''}" data-section="sessions-table">
     <div class="table-bar">
@@ -2455,6 +2716,13 @@ function renderWideSessionsSection(
             aria-label="${escapeHtml(zh ? '搜索或粘贴会话 ID' : 'Search or paste session ID')}"
           />
         </div>
+        ${
+          hasAnyChildren
+            ? `<button type="button" class="running-toggle${isGrouped ? ' active' : ''}" data-action="toggle-session-grouping" aria-pressed="${isGrouped}">
+          <span>${escapeHtml(isGrouped ? (zh ? '按根归并' : 'Grouped') : (zh ? '平铺全部' : 'Flat'))}</span>
+        </button>`
+            : ''
+        }
         <button type="button" class="running-toggle${state.onlyRunningSessions ? ' active' : ''}" data-action="toggle-only-running" aria-pressed="${state.onlyRunningSessions}">
           <span class="tiny-dot"></span>
           <span>${escapeHtml(zh ? '仅看运行中' : 'Running only')}</span>
@@ -3208,6 +3476,8 @@ export interface HoverTipRow {
   dot?: 'input' | 'output' | 'cache';
   tone?: 'safe' | 'warn' | 'crit';
   separated?: boolean;
+  subtitle?: string;
+  subtitleTone?: 'warn' | 'muted';
 }
 
 export interface HoverTipSpec {
@@ -3262,12 +3532,32 @@ export function resolveHoverTip(
       }
       return {
         title: zh ? `其他 ${remainder.length} 个模型` : `${remainder.length} other models`,
-        rows: remainder.map((m) => ({
-          label: m.displayName || m.modelId,
-          value: zh
-            ? `${Math.max(0, Math.round(safeFinite(m.requestCount)))} 次 · ${formatCompactTokens(m.totalTokens)}`
-            : `${Math.max(0, Math.round(safeFinite(m.requestCount)))} req · ${formatCompactTokens(m.totalTokens)}`,
-        })),
+        rows: remainder.map((m) => {
+          let subtitle: string | undefined;
+          let subtitleTone: 'warn' | 'muted' | undefined;
+          if (m.hasNonSoloSources && m.sourceBreakdown && m.sourceBreakdown.length > 0) {
+            const parts = m.sourceBreakdown.slice(0, 2).map((src) => {
+              const pct = formatPercent(clamp01(src.share), 1);
+              const name = collaborationModeLabel(src.mode, zh);
+              if (src.mode !== 'solo') {
+                return zh
+                  ? `${name} ${pct}（${src.conversationCount} 子会话）`
+                  : `${name} ${pct} (${src.conversationCount} sub)`;
+              }
+              return `${name} ${pct}`;
+            });
+            subtitle = `${zh ? '来源：' : 'Source: '}${parts.join(' · ')}`;
+            subtitleTone = m.sourceBreakdown[0]?.mode === 'teamwork' ? 'warn' : 'muted';
+          }
+          return {
+            label: m.displayName || m.modelId,
+            value: zh
+              ? `${Math.max(0, Math.round(safeFinite(m.requestCount)))} 次 · ${formatCompactTokens(m.totalTokens)}`
+              : `${Math.max(0, Math.round(safeFinite(m.requestCount)))} req · ${formatCompactTokens(m.totalTokens)}`,
+            subtitle,
+            subtitleTone,
+          };
+        }),
         note: zh ? '点击展开全部模型明细' : 'Click to expand all models',
       };
     }
@@ -3332,6 +3622,19 @@ export function resolveHoverTip(
         label: zh ? '缓存节省' : 'Cache saved',
         value: formatMoney(m.cacheSavingsUSD, currency, cnyRate),
         tone: 'safe',
+      });
+    }
+    if (m.hasNonSoloSources && m.sourceBreakdown && m.sourceBreakdown.length > 0) {
+      m.sourceBreakdown.slice(0, 3).forEach((src, srcIdx) => {
+        const modeName = collaborationModeLabel(src.mode, zh);
+        rows.push({
+          label: srcIdx === 0 ? (zh ? `来源 · ${modeName}` : `Source · ${modeName}`) : modeName,
+          value: zh
+            ? `${formatPercent(clamp01(src.share), 1)} · ${src.conversationCount} 会话`
+            : `${formatPercent(clamp01(src.share), 1)} · ${src.conversationCount} sess`,
+          tone: src.mode === 'teamwork' ? 'warn' : undefined,
+          separated: srcIdx === 0,
+        });
       });
     }
     return {
@@ -3454,9 +3757,15 @@ export function renderTipBubble(tip: HoverTipSpec): string {
               ? `<span class="aum-tip-dot dot-${row.dot}"></span>`
               : '';
             const toneCls = row.tone ? ` tone-${row.tone}` : '';
-            return `<div class="aum-tip-row${sepCls}">
-              <span class="aum-tip-label">${dotHtml}<span>${escapeHtml(row.label)}</span></span>
-              <span class="aum-tip-val mono${toneCls}">${escapeHtml(row.value)}</span>
+            const subHtml = row.subtitle
+              ? `<div class="aum-tip-sub${row.subtitleTone === 'warn' ? ' tone-warn' : ''}">${escapeHtml(row.subtitle)}</div>`
+              : '';
+            return `<div class="aum-tip-row-wrap${sepCls}">
+              <div class="aum-tip-row">
+                <span class="aum-tip-label">${dotHtml}<span>${escapeHtml(row.label)}</span></span>
+                <span class="aum-tip-val mono${toneCls}">${escapeHtml(row.value)}</span>
+              </div>
+              ${subHtml}
             </div>`;
           })
           .join('')}</div>`

@@ -14,13 +14,25 @@ struct Tip: Equatable {
         var color: Color?
         var dot: Color?
         var separated = false
+        var subtitle: String?
+        var subtitleColor: Color?
 
-        init(_ label: String, _ value: String, color: Color? = nil, dot: Color? = nil, separated: Bool = false) {
+        init(
+            _ label: String,
+            _ value: String,
+            color: Color? = nil,
+            dot: Color? = nil,
+            separated: Bool = false,
+            subtitle: String? = nil,
+            subtitleColor: Color? = nil
+        ) {
             self.label = label
             self.value = value
             self.color = color
             self.dot = dot
             self.separated = separated
+            self.subtitle = subtitle
+            self.subtitleColor = subtitleColor
         }
     }
 
@@ -273,25 +285,35 @@ private struct TipBubble: View {
     }
 
     private func rowView(_ row: Tip.Row) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 0) {
-            HStack(spacing: 5) {
-                if let dot = row.dot {
-                    Circle()
-                        .fill(dot)
-                        .frame(width: 5, height: 5)
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 0) {
+                HStack(spacing: 5) {
+                    if let dot = row.dot {
+                        Circle()
+                            .fill(dot)
+                            .frame(width: 5, height: 5)
+                    }
+                    Text(row.label)
                 }
-                Text(row.label)
+                .foregroundStyle(Palette.secondary)
+                .lineLimit(1)
+                .fixedSize()
+                Spacer(minLength: 14)
+                Text(row.value)
+                    .foregroundStyle(row.color ?? Palette.text)
+                    .multilineTextAlignment(.trailing)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .foregroundStyle(Palette.secondary)
-            .lineLimit(1)
-            .fixedSize()
-            Spacer(minLength: 14)
-            Text(row.value)
-                .foregroundStyle(row.color ?? Palette.text)
-                .multilineTextAlignment(.trailing)
-                .fixedSize(horizontal: false, vertical: true)
+            .font(.system(size: 11))
+
+            if let subtitle = row.subtitle, !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(row.subtitleColor ?? Palette.tertiary)
+                    .padding(.leading, row.dot != nil ? 10 : 6)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
-        .font(.system(size: 11))
     }
 }
 

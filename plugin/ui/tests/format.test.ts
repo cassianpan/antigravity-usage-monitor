@@ -33,6 +33,7 @@ import {
   renderDashboard,
   renderErrorState,
   renderLoading,
+  resolveFocusedSession,
   renderOutputSpeedSection,
   renderSessionsTableBody,
   renderTipBubble,
@@ -2082,4 +2083,188 @@ test('request details cache key invalidates on telemetry enrichment, surfaces st
   assert.doesNotMatch(detailMatch[1]!, /#4\b/);
   assert.match(detailMatch[1]!, /#(5|6)\b/);
   assert.match(detailMatch[1]!, /上下文/);
+});
+
+test('collaboration strip, model hover attribution, and grouped/flat session tree rendering', () => {
+  const base = makePayload();
+  const rootSess = {
+    ...base.sessions[0]!,
+    conversationId: 'root-m30',
+    shortId: 'root-m30',
+    title: 'M30 多设备同步',
+    primaryModel: 'gemini-4-carbon-high',
+    displayModel: 'Gemini 4 Carbon High',
+    estimatedCostUSD: 59.85,
+    totalTokens: 168_370_000,
+    subtreeEstimatedCostUSD: 105.75,
+    subtreeTotalTokens: 399_380_000,
+    dominantChildMode: 'teamwork' as const,
+    childPrimaryModel: 'gemini-4-hydrogen-tiered-high',
+    childPrimaryDisplayModel: 'Gemini 4 Hydrogen Tiered High',
+    hasModelDrift: true,
+    childSessions: [
+      {
+        conversationId: 'child-tw-1',
+        shortId: 'child-tw',
+        title: 'Workstation A',
+        agentName: 'teamwork_implementer',
+        mode: 'teamwork' as const,
+        primaryModel: 'gemini-4-hydrogen-tiered-high',
+        displayModel: 'Gemini 4 Hydrogen Tiered High',
+        estimatedCostUSD: 45.9,
+        totalTokens: 231_010_000,
+        turnCount: 104,
+        lastUpdatedAt: base.sessions[0]!.lastUpdatedAt as string,
+        isRunning: false,
+        contextSummary: makeContextFixture(),
+        peakRequest: makePeakRequestFixture({ estimatedCostUSD: 4.5 }),
+      },
+    ],
+  };
+
+  const modelsWithSource = [
+    ...base.modelsByPeriod.month,
+    {
+      modelId: 'gemini-4-hydrogen-tiered-high',
+      displayName: 'Gemini 4 Hydrogen Tiered High',
+      costUSD: 47.39,
+      share: 0.172,
+      totalTokens: 234_620_000,
+      cacheHitRate: 0.946,
+      requestCount: 1164,
+      isUnpriced: false,
+      hasNonSoloSources: true,
+      sourceBreakdown: [
+        { mode: 'teamwork' as const, share: 0.985, costUSD: 45.9, totalTokens: 231_010_000, requestCount: 1111, conversationCount: 24 },
+        { mode: 'subagent' as const, share: 0.015, costUSD: 1.48, totalTokens: 3_620_000, requestCount: 53, conversationCount: 2 },
+      ],
+    },
+  ];
+  // Ensure >3 models so model:other triggers
+  while (modelsWithSource.length < 4) {
+    modelsWithSource.splice(1, 0, {
+      modelId: `extra-model-${modelsWithSource.length}`,
+      displayName: `Extra Model ${modelsWithSource.length}`,
+      costUSD: 10,
+      share: 0.05,
+      totalTokens: 1_000_000,
+      cacheHitRate: 0.5,
+      requestCount: 10,
+      isUnpriced: false,
+      hasNonSoloSources: false,
+      sourceBreakdown: [
+        { mode: 'solo' as const, share: 1, costUSD: 10, totalTokens: 1_000_000, requestCount: 10, conversationCount: 1 },
+      ],
+    });
+  }
+
+  const payload = makePayload({
+    activeSession: rootSess,
+    sessions: [rootSess],
+    modelsByPeriod: {
+      ...base.modelsByPeriod,
+      month: modelsWithSource,
+    },
+    collaborationByPeriod: {
+      '5h': [],
+      today: [],
+      week: [],
+      all: [],
+      month: [
+        { mode: 'solo', costUSD: 166.92, share: 0.606, totalTokens: 400_000_000, requestCount: 1200, conversationCount: 5 },
+        { mode: 'teamwork', costUSD: 45.9, share: 0.394, totalTokens: 231_010_000, requestCount: 1111, conversationCount: 24 },
+      ],
+    },
+  });
+
+  const stateCollapsed = {
+    ...createInitialUIState(1180),
+    isLoading: false,
+    period: 'month' as const,
+  };
+  const htmlGrouped = renderDashboard(payload, stateCollapsed);
+  assert.match(htmlGrouped, /class="collab-strip"/);
+  assert.match(htmlGrouped, /Teamwork · 1/);
+  assert.match(htmlGrouped, /class="drift-badge"[^>]*Gemini 4 Hydrogen Tiered High[^>]*>模型不一致</);
+  assert.doesNotMatch(htmlGrouped, /class="session-child-row"/);
+
+  // Expanding tree reveals child session row with agent_name
+  const stateExpanded = {
+    ...stateCollapsed,
+    expandedSessionTrees: new Set(['root-m30']),
+  };
+  const htmlExpanded = renderDashboard(payload, stateExpanded);
+  assert.match(htmlExpanded, /class="session-child-row"/);
+  assert.match(htmlExpanded, /teamwork_implementer/);
+
+  // Flat mode flattens root + child without collapse arrow
+  const flatRes = renderSessionsTableBody(payload, '', { groupingMode: 'flat' });
+  assert.equal(flatRes.countText, '2');
+  assert.match(flatRes.tbodyHtml, /Workstation A/);
+  assert.doesNotMatch(flatRes.tbodyHtml, /data-action="toggle-session-tree"/);
+
+  // Model hover tip shows source attribution only for non-solo models
+  const otherTip = resolveHoverTip(payload, stateCollapsed, 'model:other');
+  assert.ok(otherTip);
+  const hydRow = otherTip.rows.find((r) => r.label.includes('Hydrogen'));
+  assert.ok(hydRow?.subtitle?.includes('Teamwork 98.5%（24 子会话）'));
+  assert.equal(hydRow?.subtitleTone, 'warn');
+
+  // Selecting an attached child resolves cleanly instead of falling back to default session
+  const resolvedChild = resolveFocusedSession(payload, 'child-tw-1');
+  assert.equal(resolvedChild.session?.conversationId, 'child-tw-1');
+  assert.equal(resolvedChild.isManualLock, true);
+  assert.ok(resolvedChild.session?.contextSummary);
+  assert.equal(resolvedChild.session?.peakRequest?.estimatedCostUSD, 4.5);
+
+  // Grouped sorting follows displayed subtree cost/tokens while Flat sorting uses per-row values
+  const cheapRootWithBigChild = {
+    ...rootSess,
+    conversationId: 'cheap-root',
+    shortId: 'cheap-rt',
+    title: 'Cheap Root Big Tree',
+    estimatedCostUSD: 1,
+    totalTokens: 1_000,
+    subtreeEstimatedCostUSD: 101,
+    subtreeTotalTokens: 200_000,
+    childSessions: [
+      {
+        ...rootSess.childSessions[0]!,
+        conversationId: 'big-child',
+        shortId: 'big-chld',
+        estimatedCostUSD: 100,
+        totalTokens: 199_000,
+      },
+    ],
+  };
+  const standaloneMid = {
+    ...base.sessions[0]!,
+    conversationId: 'mid-solo',
+    shortId: 'mid-solo',
+    title: 'Mid Solo',
+    estimatedCostUSD: 10,
+    totalTokens: 50_000,
+  };
+  const sortPayload = makePayload({
+    activeSession: standaloneMid,
+    sessions: [standaloneMid, cheapRootWithBigChild],
+  });
+  const groupedSorted = renderSessionsTableBody(sortPayload, '', {
+    groupingMode: 'grouped',
+    sortBy: 'cost',
+    sortDir: 'desc',
+  });
+  assert.ok(
+    groupedSorted.tbodyHtml.indexOf('Cheap Root Big Tree') < groupedSorted.tbodyHtml.indexOf('Mid Solo'),
+    'Grouped mode must sort by displayed subtree cost ($101 > $10)',
+  );
+  const flatSorted = renderSessionsTableBody(sortPayload, '', {
+    groupingMode: 'flat',
+    sortBy: 'cost',
+    sortDir: 'desc',
+  });
+  assert.ok(
+    flatSorted.tbodyHtml.indexOf('Mid Solo') < flatSorted.tbodyHtml.indexOf('Cheap Root Big Tree'),
+    'Flat mode must sort root by its own cost ($10 > $1)',
+  );
 });
