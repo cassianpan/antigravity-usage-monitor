@@ -1,9 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { SessionSource, TranscriptRecord, TurnTelemetryEvidence } from '../shared/types.ts';
+import type {
+  SessionSource,
+  TranscriptRecord,
+  TurnSwitchSignal,
+  TurnTelemetryEvidence,
+} from '../shared/types.ts';
 import {
   ConversationTelemetryReader,
   enrichRecordsWithGenRows,
+  turnEvidenceKey,
 } from './conversationTelemetry.ts';
 import { fnv1a64, isDirectorySymlinkFree, openRegularFileReadOnly, preadBytes } from './fsSafe.ts';
 import type { UsageLedger } from './ledger.ts';
@@ -17,6 +23,152 @@ interface RawTranscriptLine {
   input_tokens?: unknown;
   cache_read_tokens?: unknown;
   output_tokens?: unknown;
+  type?: unknown;
+  source?: unknown;
+  tool_calls?: unknown;
+}
+
+type PlanModeDirective = 'enter' | 'exit';
+
+interface ParsedTranscriptLineResult {
+  record: TranscriptRecord | null;
+  isUserInput: boolean;
+  hasEnterPlanMode: boolean;
+  hasExitPlanMode: boolean;
+  planDirectives: PlanModeDirective[];
+  isAccountingOnly: boolean;
+}
+
+interface TranscriptCursorState {
+  lastKnownModel: string | null;
+  pendingUserInput: boolean;
+  pendingEnterPlanMode: boolean;
+  pendingExitPlanMode: boolean;
+}
+
+function isUserInputRawLine(raw: RawTranscriptLine): boolean {
+  const rawType = typeof raw.type === 'string' ? raw.type.trim().toUpperCase() : '';
+  const rawSource = typeof raw.source === 'string' ? raw.source.trim().toUpperCase() : '';
+  return rawType === 'USER_INPUT' || rawSource === 'USER_EXPLICIT';
+}
+
+function isNonModelAccountingRawLine(raw: RawTranscriptLine): boolean {
+  const rawType = typeof raw.type === 'string' ? raw.type.trim().toUpperCase() : '';
+  const rawSource = typeof raw.source === 'string' ? raw.source.trim().toUpperCase() : '';
+  return (
+    rawType === 'CHECKPOINT' ||
+    rawType === 'SYSTEM_MESSAGE' ||
+    rawType === 'ERROR_MESSAGE' ||
+    rawSource === 'SYSTEM'
+  );
+}
+
+function extractPlanModeToolFlags(rawToolCalls: unknown): {
+  hasEnterPlanMode: boolean;
+  hasExitPlanMode: boolean;
+  planDirectives: PlanModeDirective[];
+} {
+  let hasEnterPlanMode = false;
+  let hasExitPlanMode = false;
+  const planDirectives: PlanModeDirective[] = [];
+  if (!Array.isArray(rawToolCalls)) {
+    return { hasEnterPlanMode, hasExitPlanMode, planDirectives };
+  }
+  for (const entry of rawToolCalls) {
+    let toolName = '';
+    if (typeof entry === 'string') {
+      toolName = entry.trim().toLowerCase();
+    } else if (entry && typeof entry === 'object') {
+      const obj = entry as { name?: unknown; function?: { name?: unknown } };
+      if (typeof obj.name === 'string') {
+        toolName = obj.name.trim().toLowerCase();
+      } else if (obj.function && typeof obj.function.name === 'string') {
+        toolName = obj.function.name.trim().toLowerCase();
+      }
+    }
+    if (toolName === 'enter_plan_mode') {
+      hasEnterPlanMode = true;
+      planDirectives.push('enter');
+    } else if (toolName === 'exit_plan_mode') {
+      hasExitPlanMode = true;
+      planDirectives.push('exit');
+    }
+  }
+  return { hasEnterPlanMode, hasExitPlanMode, planDirectives };
+}
+
+function applyPlanDirectivesToCursorState(
+  directives: readonly PlanModeDirective[],
+  cursorState: TranscriptCursorState,
+): void {
+  for (const directive of directives) {
+    if (directive === 'enter') {
+      cursorState.pendingEnterPlanMode = true;
+    } else {
+      cursorState.pendingExitPlanMode = true;
+      cursorState.pendingEnterPlanMode = false;
+    }
+  }
+}
+
+function mergeTurnSwitchSignal(
+  existing: TurnSwitchSignal | undefined,
+  next: TurnSwitchSignal,
+): TurnSwitchSignal {
+  if (!existing) return next;
+  return {
+    precededByUserInput: existing.precededByUserInput || next.precededByUserInput,
+    hasEnterPlanMode: existing.hasEnterPlanMode || next.hasEnterPlanMode,
+    hasExitPlanMode: existing.hasExitPlanMode || next.hasExitPlanMode,
+    precededByEnterPlanMode:
+      Boolean(existing.precededByEnterPlanMode) || Boolean(next.precededByEnterPlanMode),
+    precededByExitPlanMode:
+      Boolean(existing.precededByExitPlanMode) || Boolean(next.precededByExitPlanMode),
+  };
+}
+
+function applyLineSignalsToCursorState(
+  parsed: ParsedTranscriptLineResult,
+  cursorState: TranscriptCursorState,
+  switchSignalsByKey: Map<string, TurnSwitchSignal>,
+): void {
+  if (parsed.isUserInput) {
+    cursorState.pendingUserInput = true;
+  }
+  const record = parsed.record;
+  if (!record) {
+    applyPlanDirectivesToCursorState(parsed.planDirectives, cursorState);
+    return;
+  }
+  const precededByUserInput = cursorState.pendingUserInput;
+  const precededByEnterPlanMode = cursorState.pendingEnterPlanMode;
+  const precededByExitPlanMode = cursorState.pendingExitPlanMode;
+  if (
+    precededByUserInput ||
+    parsed.hasEnterPlanMode ||
+    parsed.hasExitPlanMode ||
+    precededByEnterPlanMode ||
+    precededByExitPlanMode
+  ) {
+    const key = turnEvidenceKey(record);
+    switchSignalsByKey.set(
+      key,
+      mergeTurnSwitchSignal(switchSignalsByKey.get(key), {
+        precededByUserInput,
+        hasEnterPlanMode: parsed.hasEnterPlanMode,
+        hasExitPlanMode: parsed.hasExitPlanMode,
+        precededByEnterPlanMode,
+        precededByExitPlanMode,
+      }),
+    );
+  }
+  if (parsed.isAccountingOnly) {
+    applyPlanDirectivesToCursorState(parsed.planDirectives, cursorState);
+  } else {
+    cursorState.pendingUserInput = false;
+    cursorState.pendingEnterPlanMode = false;
+    cursorState.pendingExitPlanMode = false;
+  }
 }
 
 function parseFiniteNonNegInt(val: unknown): number | null {
@@ -43,37 +195,77 @@ export function parseISO8601Ms(raw: string): number | null {
 }
 
 /**
- * Strictly extracts only numeric token counts, timestamp, and model identifier.
- * Never reads or retains prompts, messages, tool outputs, or file paths.
+ * Strictly extracts only numeric token counts, timestamp, model identifier,
+ * and boolean/tool-name routing boundary flags.
+ * Never reads or retains prompts, messages, tool arguments, tool outputs, or file paths.
  */
-export function parseTranscriptLine(
+function parseTranscriptLineDetailed(
   lineText: string,
   conversationId: string,
   fallbackModel?: string | null,
-): TranscriptRecord | null {
+): ParsedTranscriptLineResult {
+  const empty: ParsedTranscriptLineResult = {
+    record: null,
+    isUserInput: false,
+    hasEnterPlanMode: false,
+    hasExitPlanMode: false,
+    planDirectives: [],
+    isAccountingOnly: false,
+  };
   const trimmed = lineText.trim();
-  if (!trimmed) return null;
+  if (!trimmed) return empty;
 
   let raw: RawTranscriptLine;
   try {
     const parsed: unknown = JSON.parse(trimmed);
-    if (!parsed || typeof parsed !== 'object') return null;
+    if (!parsed || typeof parsed !== 'object') return empty;
     raw = parsed as RawTranscriptLine;
   } catch {
-    return null;
+    return empty;
   }
+
+  const isUserInput = isUserInputRawLine(raw);
+  const isAccountingOnly = isNonModelAccountingRawLine(raw);
+  const { hasEnterPlanMode, hasExitPlanMode, planDirectives } = extractPlanModeToolFlags(
+    raw.tool_calls,
+  );
 
   const inputTokens = parseFiniteNonNegInt(raw.input_tokens);
   const cacheReadTokens = parseFiniteNonNegInt(raw.cache_read_tokens);
   const outputTokens = parseFiniteNonNegInt(raw.output_tokens);
 
   if (inputTokens === null && outputTokens === null && cacheReadTokens === null) {
-    return null;
+    return {
+      record: null,
+      isUserInput,
+      hasEnterPlanMode,
+      hasExitPlanMode,
+      planDirectives,
+      isAccountingOnly,
+    };
   }
 
-  if (typeof raw.created_at !== 'string') return null;
+  if (typeof raw.created_at !== 'string') {
+    return {
+      record: null,
+      isUserInput,
+      hasEnterPlanMode,
+      hasExitPlanMode,
+      planDirectives,
+      isAccountingOnly,
+    };
+  }
   const timestampMs = parseISO8601Ms(raw.created_at);
-  if (timestampMs === null) return null;
+  if (timestampMs === null) {
+    return {
+      record: null,
+      isUserInput,
+      hasEnterPlanMode,
+      hasExitPlanMode,
+      planDirectives,
+      isAccountingOnly,
+    };
+  }
 
   const explicitModel = typeof raw.model === 'string' ? raw.model.trim() : '';
   let resolvedModel: string;
@@ -86,13 +278,32 @@ export function parseTranscriptLine(
   }
 
   return {
-    timestampMs,
-    model: resolvedModel,
-    inputTokens: inputTokens ?? 0,
-    cacheReadTokens: cacheReadTokens ?? 0,
-    outputTokens: outputTokens ?? 0,
-    conversationId,
+    record: {
+      timestampMs,
+      model: resolvedModel,
+      inputTokens: inputTokens ?? 0,
+      cacheReadTokens: cacheReadTokens ?? 0,
+      outputTokens: outputTokens ?? 0,
+      conversationId,
+    },
+    isUserInput,
+    hasEnterPlanMode,
+    hasExitPlanMode,
+    planDirectives,
+    isAccountingOnly,
   };
+}
+
+/**
+ * Strictly extracts only numeric token counts, timestamp, and model identifier.
+ * Never reads or retains prompts, messages, tool outputs, or file paths.
+ */
+export function parseTranscriptLine(
+  lineText: string,
+  conversationId: string,
+  fallbackModel?: string | null,
+): TranscriptRecord | null {
+  return parseTranscriptLineDetailed(lineText, conversationId, fallbackModel).record;
 }
 
 export function parseTranscriptBuffer(
@@ -100,26 +311,55 @@ export function parseTranscriptBuffer(
   conversationId: string,
   modelHolder?: { lastKnownModel: string | null },
 ): TranscriptRecord[] {
+  const state: TranscriptCursorState = {
+    lastKnownModel: modelHolder?.lastKnownModel ?? null,
+    pendingUserInput: false,
+    pendingEnterPlanMode: false,
+    pendingExitPlanMode: false,
+  };
+  const detailed = parseTranscriptBufferDetailed(buf, conversationId, state);
+  if (modelHolder) {
+    modelHolder.lastKnownModel = state.lastKnownModel;
+  }
+  return detailed.records;
+}
+
+function parseTranscriptBufferDetailed(
+  buf: Buffer,
+  conversationId: string,
+  cursorState?: TranscriptCursorState,
+): {
+  records: TranscriptRecord[];
+  switchSignalsByKey: Map<string, TurnSwitchSignal>;
+} {
   const results: TranscriptRecord[] = [];
-  let lastKnownModel = modelHolder?.lastKnownModel ?? null;
+  const switchSignalsByKey = new Map<string, TurnSwitchSignal>();
+  const workingState: TranscriptCursorState = cursorState ?? {
+    lastKnownModel: null,
+    pendingUserInput: false,
+    pendingEnterPlanMode: false,
+    pendingExitPlanMode: false,
+  };
   let hasLeadingUnknown = false;
 
   const text = buf.toString('utf8');
   const lines = text.split('\n');
   for (const line of lines) {
     if (!line) continue;
-    const record = parseTranscriptLine(line, conversationId, lastKnownModel);
+    const parsed = parseTranscriptLineDetailed(line, conversationId, workingState.lastKnownModel);
+    applyLineSignalsToCursorState(parsed, workingState, switchSignalsByKey);
+    const record = parsed.record;
     if (!record) continue;
     if (record.model.toLowerCase() !== 'unknown') {
-      lastKnownModel = record.model;
+      workingState.lastKnownModel = record.model;
     } else {
       hasLeadingUnknown = true;
     }
     results.push(record);
   }
 
-  if (hasLeadingUnknown && lastKnownModel) {
-    const resolved = lastKnownModel;
+  if (hasLeadingUnknown && workingState.lastKnownModel) {
+    const resolved = workingState.lastKnownModel;
     for (let i = 0; i < results.length; i += 1) {
       if (results[i].model.toLowerCase() === 'unknown') {
         results[i] = { ...results[i], model: resolved };
@@ -127,10 +367,7 @@ export function parseTranscriptBuffer(
     }
   }
 
-  if (modelHolder) {
-    modelHolder.lastKnownModel = lastKnownModel;
-  }
-  return results;
+  return { records: results, switchSignalsByKey };
 }
 
 interface FileCursor {
@@ -143,6 +380,10 @@ interface FileCursor {
   records: TranscriptRecord[];
   nominalModels: string[];
   lastKnownModel: string | null;
+  pendingUserInput: boolean;
+  pendingEnterPlanMode: boolean;
+  pendingExitPlanMode: boolean;
+  switchSignalsByKey: Map<string, TurnSwitchSignal>;
   dbSignature: string | null;
   dbFailureCount: number;
   lastFailedDbSignature: string | null;
@@ -184,6 +425,7 @@ export interface TranscriptScanResult {
   conversationCount: number;
   sourcesByConversationId?: Map<string, SessionSource>;
   evidenceByConversationId?: Map<string, Map<string, TurnTelemetryEvidence>>;
+  switchSignalsByConversationId?: Map<string, Map<string, TurnSwitchSignal>>;
   evidenceRevision?: number;
   sourceIdsByConversationId?: Map<string, string>;
   sourceLabelsByConversationId?: Map<string, string>;
@@ -413,7 +655,12 @@ export class TranscriptIndex {
 
               if (wasRewritten) {
                 const hadEvidence = cursor.evidenceByKey.size > 0;
-                const holder = { lastKnownModel: null as string | null };
+                const holder: TranscriptCursorState = {
+                  lastKnownModel: null,
+                  pendingUserInput: false,
+                  pendingEnterPlanMode: false,
+                  pendingExitPlanMode: false,
+                };
                 const fresh = this.readSlice(fd, 0, fileSize, conversationId, holder);
                 cursor = {
                   conversationId,
@@ -425,6 +672,10 @@ export class TranscriptIndex {
                   records: fresh.records,
                   nominalModels: fresh.records.map((r) => r.model),
                   lastKnownModel: holder.lastKnownModel,
+                  pendingUserInput: holder.pendingUserInput,
+                  pendingEnterPlanMode: holder.pendingEnterPlanMode,
+                  pendingExitPlanMode: holder.pendingExitPlanMode,
+                  switchSignalsByKey: fresh.switchSignalsByKey,
                   dbSignature: null,
                   dbFailureCount: 0,
                   lastFailedDbSignature: null,
@@ -438,7 +689,12 @@ export class TranscriptIndex {
                 transcriptChanged = true;
               } else if (fileSize > cursor.byteOffset) {
                 const hadNoModelBefore = cursor.lastKnownModel === null;
-                const holder = { lastKnownModel: cursor.lastKnownModel };
+                const holder: TranscriptCursorState = {
+                  lastKnownModel: cursor.lastKnownModel,
+                  pendingUserInput: cursor.pendingUserInput,
+                  pendingEnterPlanMode: cursor.pendingEnterPlanMode,
+                  pendingExitPlanMode: cursor.pendingExitPlanMode,
+                };
                 const delta = this.readSlice(
                   fd,
                   cursor.byteOffset,
@@ -451,6 +707,9 @@ export class TranscriptIndex {
                 cursor.headFingerprint = upgradedHash;
                 cursor.headFingerprintLength = upgradedLen;
                 cursor.lastKnownModel = holder.lastKnownModel;
+                cursor.pendingUserInput = holder.pendingUserInput;
+                cursor.pendingEnterPlanMode = holder.pendingEnterPlanMode;
+                cursor.pendingExitPlanMode = holder.pendingExitPlanMode;
 
                 if (hadNoModelBefore && holder.lastKnownModel) {
                   const resolved = holder.lastKnownModel;
@@ -464,6 +723,12 @@ export class TranscriptIndex {
                 if (delta.records.length > 0) {
                   cursor.records.push(...delta.records);
                   cursor.nominalModels.push(...delta.records.map((r) => r.model));
+                }
+                for (const [key, signal] of delta.switchSignalsByKey.entries()) {
+                  cursor.switchSignalsByKey.set(
+                    key,
+                    mergeTurnSwitchSignal(cursor.switchSignalsByKey.get(key), signal),
+                  );
                 }
                 if (delta.records.length > 0 || (hadNoModelBefore && holder.lastKnownModel !== null)) {
                   fileChanged = true;
@@ -485,7 +750,12 @@ export class TranscriptIndex {
             }
           } else {
             const headData = preadBytes(fd, 0, HEAD_FINGERPRINT_CAP) ?? Buffer.alloc(0);
-            const holder = { lastKnownModel: null as string | null };
+            const holder: TranscriptCursorState = {
+              lastKnownModel: null,
+              pendingUserInput: false,
+              pendingEnterPlanMode: false,
+              pendingExitPlanMode: false,
+            };
             const fresh = this.readSlice(fd, 0, fileSize, conversationId, holder);
             cursor = {
               conversationId,
@@ -497,6 +767,10 @@ export class TranscriptIndex {
               records: fresh.records,
               nominalModels: fresh.records.map((r) => r.model),
               lastKnownModel: holder.lastKnownModel,
+              pendingUserInput: holder.pendingUserInput,
+              pendingEnterPlanMode: holder.pendingEnterPlanMode,
+              pendingExitPlanMode: holder.pendingExitPlanMode,
+              switchSignalsByKey: fresh.switchSignalsByKey,
               dbSignature: null,
               dbFailureCount: 0,
               lastFailedDbSignature: null,
@@ -530,6 +804,7 @@ export class TranscriptIndex {
           ...merged,
           sourcesByConversationId: new Map(),
           evidenceByConversationId: new Map(),
+          switchSignalsByConversationId: new Map(),
           evidenceRevision: this.evidenceRevision,
           sourceIdsByConversationId: new Map(),
           sourceLabelsByConversationId: new Map(),
@@ -540,6 +815,7 @@ export class TranscriptIndex {
         conversationCount: 0,
         sourcesByConversationId: new Map(),
         evidenceByConversationId: new Map(),
+        switchSignalsByConversationId: new Map(),
         evidenceRevision: this.evidenceRevision,
         sourceIdsByConversationId: new Map(),
         sourceLabelsByConversationId: new Map(),
@@ -564,6 +840,7 @@ export class TranscriptIndex {
         sourceLabel?: string;
         anyChanged: boolean;
         evidenceByKey: Map<string, TurnTelemetryEvidence>;
+        switchSignalsByKey: Map<string, TurnSwitchSignal>;
       }
     >();
     const winnerOrder: string[] = [];
@@ -583,6 +860,7 @@ export class TranscriptIndex {
             ...(item.sourceLabel ? { sourceLabel: item.sourceLabel } : {}),
             anyChanged: combinedChanged,
             evidenceByKey: cursor.evidenceByKey,
+            switchSignalsByKey: cursor.switchSignalsByKey,
           });
         } else {
           existing.anyChanged = combinedChanged;
@@ -595,6 +873,7 @@ export class TranscriptIndex {
           ...(item.sourceLabel ? { sourceLabel: item.sourceLabel } : {}),
           anyChanged: isChanged,
           evidenceByKey: cursor.evidenceByKey,
+          switchSignalsByKey: cursor.switchSignalsByKey,
         });
         winnerOrder.push(item.conversationId);
       }
@@ -605,6 +884,7 @@ export class TranscriptIndex {
     const conversationIds = new Set<string>();
     const sourcesByConversationId = new Map<string, SessionSource>();
     const evidenceByConversationId = new Map<string, Map<string, TurnTelemetryEvidence>>();
+    const switchSignalsByConversationId = new Map<string, Map<string, TurnSwitchSignal>>();
     const sourceIdsByConversationId = new Map<string, string>();
     const sourceLabelsByConversationId = new Map<string, string>();
 
@@ -615,6 +895,9 @@ export class TranscriptIndex {
       sourcesByConversationId.set(cid, winner.source);
       if (winner.evidenceByKey.size > 0) {
         evidenceByConversationId.set(cid, new Map(winner.evidenceByKey));
+      }
+      if (winner.switchSignalsByKey.size > 0) {
+        switchSignalsByConversationId.set(cid, new Map(winner.switchSignalsByKey));
       }
       sourceIdsByConversationId.set(cid, winner.sourceId);
       if (winner.sourceLabel) {
@@ -637,6 +920,7 @@ export class TranscriptIndex {
         ...merged,
         sourcesByConversationId,
         evidenceByConversationId,
+        switchSignalsByConversationId,
         evidenceRevision: this.evidenceRevision,
         sourceIdsByConversationId,
         sourceLabelsByConversationId,
@@ -648,6 +932,7 @@ export class TranscriptIndex {
       conversationCount: conversationIds.size,
       sourcesByConversationId,
       evidenceByConversationId,
+      switchSignalsByConversationId,
       evidenceRevision: this.evidenceRevision,
       sourceIdsByConversationId,
       sourceLabelsByConversationId,
@@ -681,39 +966,81 @@ export class TranscriptIndex {
     return { byConversationId, revision: this.evidenceRevision };
   }
 
+  public turnSwitchSignalsSnapshot(): Map<string, Map<string, TurnSwitchSignal>> {
+    const winnerByConv = new Map<
+      string,
+      { records: TranscriptRecord[]; switchSignalsByKey: Map<string, TurnSwitchSignal> }
+    >();
+    for (const cursor of this.cursors.values()) {
+      if (cursor.records.length === 0) continue;
+      const existing = winnerByConv.get(cursor.conversationId);
+      if (!existing || shouldPreferRecords(cursor.records, existing.records)) {
+        winnerByConv.set(cursor.conversationId, {
+          records: cursor.records,
+          switchSignalsByKey: cursor.switchSignalsByKey,
+        });
+      }
+    }
+    const byConversationId = new Map<string, Map<string, TurnSwitchSignal>>();
+    for (const [cid, entry] of winnerByConv.entries()) {
+      if (entry.switchSignalsByKey.size > 0) {
+        byConversationId.set(cid, new Map(entry.switchSignalsByKey));
+      }
+    }
+    return byConversationId;
+  }
+
   private readSlice(
     fd: number,
     offset: number,
     fileSize: number,
     conversationId: string,
-    modelHolder: { lastKnownModel: string | null },
-  ): { records: TranscriptRecord[]; newOffset: number } {
-    if (fileSize <= offset) return { records: [], newOffset: offset };
+    cursorState: TranscriptCursorState,
+  ): {
+    records: TranscriptRecord[];
+    switchSignalsByKey: Map<string, TurnSwitchSignal>;
+    newOffset: number;
+  } {
+    if (fileSize <= offset) {
+      return { records: [], switchSignalsByKey: new Map(), newOffset: offset };
+    }
     const toRead = fileSize - offset;
     const data = preadBytes(fd, offset, toRead);
-    if (!data || data.length === 0) return { records: [], newOffset: offset };
+    if (!data || data.length === 0) {
+      return { records: [], switchSignalsByKey: new Map(), newOffset: offset };
+    }
 
     const lastNewline = data.lastIndexOf(0x0a);
     if (lastNewline >= 0) {
       const completeLength = lastNewline + 1;
       const completeData = data.subarray(0, completeLength);
-      const records = parseTranscriptBuffer(completeData, conversationId, modelHolder);
-      return { records, newOffset: offset + completeLength };
+      const parsed = parseTranscriptBufferDetailed(completeData, conversationId, cursorState);
+      return {
+        records: parsed.records,
+        switchSignalsByKey: parsed.switchSignalsByKey,
+        newOffset: offset + completeLength,
+      };
     }
 
     // Single line without trailing newline: only advance if valid JSON record.
-    const single = parseTranscriptLine(
+    const single = parseTranscriptLineDetailed(
       data.toString('utf8'),
       conversationId,
-      modelHolder.lastKnownModel,
+      cursorState.lastKnownModel,
     );
-    if (single) {
-      if (single.model.toLowerCase() !== 'unknown') {
-        modelHolder.lastKnownModel = single.model;
+    if (single.record) {
+      if (single.record.model.toLowerCase() !== 'unknown') {
+        cursorState.lastKnownModel = single.record.model;
       }
-      return { records: [single], newOffset: offset + data.length };
+      const switchSignalsByKey = new Map<string, TurnSwitchSignal>();
+      applyLineSignalsToCursorState(single, cursorState, switchSignalsByKey);
+      return {
+        records: [single.record],
+        switchSignalsByKey,
+        newOffset: offset + data.length,
+      };
     }
-    return { records: [], newOffset: offset };
+    return { records: [], switchSignalsByKey: new Map(), newOffset: offset };
   }
 
   private enrichCursorFromDb(

@@ -3,6 +3,7 @@ import type {
   RoutingEvent,
   SessionRoutingHealth,
   TranscriptRecord,
+  TurnSwitchSignal,
   TurnTelemetryEvidence,
 } from '../shared/types.ts';
 
@@ -1343,11 +1344,12 @@ export function analyzeSessionRouting(params: {
   conversationId: string;
   records: readonly TranscriptRecord[];
   evidenceByKey?: ReadonlyMap<string, TurnTelemetryEvidence>;
+  switchSignalsByKey?: ReadonlyMap<string, TurnSwitchSignal>;
   baselineIndex?: ModelBaselineIndex;
   knownEnums: ReadonlyMap<number, string>;
   evidenceRevision?: number;
 }): SessionRoutingAnalysis {
-  const { conversationId, records, evidenceByKey, baselineIndex, knownEnums } = params;
+  const { conversationId, records, evidenceByKey, switchSignalsByKey, baselineIndex, knownEnums } = params;
   const revToken = `${params.evidenceRevision ?? 0}|${baselineIndex?.revision ?? '0'}`;
 
   if (records.length === 0) {
@@ -1369,6 +1371,19 @@ export function analyzeSessionRouting(params: {
   const evidences: Array<TurnTelemetryEvidence | undefined> = ordered.map((rec) =>
     evidenceByKey?.get(makeTurnKey(rec)),
   );
+  const switchSignals: Array<TurnSwitchSignal | undefined> = ordered.map((rec) =>
+    switchSignalsByKey?.get(makeTurnKey(rec)),
+  );
+  const inPlanModeBefore: boolean[] = new Array(ordered.length).fill(false);
+  let planModeActive = false;
+  for (let i = 0; i < ordered.length; i += 1) {
+    // Apply precededByExitPlanMode before precededByEnterPlanMode so tool-only exit -> enter sequences end active.
+    if (switchSignals[i]?.precededByExitPlanMode) planModeActive = false;
+    if (switchSignals[i]?.precededByEnterPlanMode) planModeActive = true;
+    inPlanModeBefore[i] = planModeActive;
+    if (switchSignals[i]?.hasEnterPlanMode) planModeActive = true;
+    if (switchSignals[i]?.hasExitPlanMode) planModeActive = false;
+  }
   const identities: ModelIdentity[] = ordered.map((rec, i) =>
     resolveEffectiveIdentity(rec, evidences[i], knownEnums),
   );
@@ -1530,12 +1545,38 @@ export function analyzeSessionRouting(params: {
       prev.identity.effort === next.identity.effort &&
       compareModelTier(prev.identity, cur.identity) === 1
     ) {
-      dipWithinWindow = true;
-      for (let k = cur.startIdx; k <= next.startIdx; k += 1) {
-        const gapMs = ordered[k]!.timestampMs - ordered[k - 1]!.timestampMs;
-        if (gapMs < 0 || gapMs > MAX_CHAIN_GAP_MS) {
-          dipWithinWindow = false;
-          break;
+      const curStartSig = switchSignals[cur.startIdx];
+      const nextStartSig = switchSignals[next.startIdx];
+
+      const entryByUser = curStartSig?.precededByUserInput === true;
+      const exitByUser = nextStartSig?.precededByUserInput === true;
+      let exitByPlanMode = nextStartSig?.precededByExitPlanMode === true;
+      if (!exitByPlanMode) {
+        for (let idx = cur.startIdx; idx <= cur.endIdx; idx += 1) {
+          const sig = switchSignals[idx];
+          if (
+            sig?.hasExitPlanMode === true ||
+            (idx > cur.startIdx &&
+              sig?.precededByExitPlanMode === true &&
+              inPlanModeBefore[idx] !== true)
+          ) {
+            exitByPlanMode = true;
+            break;
+          }
+        }
+      }
+      const entryByPlanMode =
+        inPlanModeBefore[cur.startIdx] === true || curStartSig?.hasEnterPlanMode === true;
+
+      const intentionalBoundary = (entryByUser || entryByPlanMode) && (exitByUser || exitByPlanMode);
+      if (!intentionalBoundary) {
+        dipWithinWindow = true;
+        for (let k = cur.startIdx; k <= next.startIdx; k += 1) {
+          const gapMs = ordered[k]!.timestampMs - ordered[k - 1]!.timestampMs;
+          if (gapMs < 0 || gapMs > MAX_CHAIN_GAP_MS) {
+            dipWithinWindow = false;
+            break;
+          }
         }
       }
     }

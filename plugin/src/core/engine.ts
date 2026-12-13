@@ -349,6 +349,7 @@ export class UsageMonitorEngine {
       sessionLimit: options.sessionLimit ?? 30,
       focusConversationId: options.conversationId ?? null,
       evidenceByConversationId: scanResult.evidenceByConversationId,
+      switchSignalsByConversationId: scanResult.switchSignalsByConversationId,
       evidenceRevision: scanResult.evidenceRevision,
       calibrationExcludedConversationIds,
     });
@@ -478,6 +479,7 @@ export class UsageMonitorEngine {
       conversationId: resolvedId,
       records: convRecords,
       evidenceByKey: scanResult.evidenceByConversationId?.get(resolvedId),
+      switchSignalsByKey: scanResult.switchSignalsByConversationId?.get(resolvedId),
       baselineIndex,
       knownEnums: KNOWN_MODEL_ENUMS,
       evidenceRevision: scanResult.evidenceRevision,

@@ -27,6 +27,14 @@ export type ThinkingAccountingState = 'positive' | 'explicit_zero' | 'unknown';
 
 export type TelemetryMatchConfidence = 'exact_unique' | 'ambiguous' | 'unmatched';
 
+export interface TurnSwitchSignal {
+  precededByUserInput: boolean;
+  hasEnterPlanMode: boolean;
+  hasExitPlanMode: boolean;
+  precededByEnterPlanMode?: boolean;
+  precededByExitPlanMode?: boolean;
+}
+
 export interface TurnTelemetryEvidence {
   dbRowIdx?: number;
   matchConfidence: TelemetryMatchConfidence;

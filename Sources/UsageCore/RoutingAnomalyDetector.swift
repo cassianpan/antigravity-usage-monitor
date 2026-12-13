@@ -36,6 +36,36 @@ public struct TurnEvidenceKey: Hashable, Sendable {
     }
 }
 
+public struct TurnSwitchSignal: Sendable, Equatable {
+    public let precededByUserInput: Bool
+    public let hasEnterPlanMode: Bool
+    public let hasExitPlanMode: Bool
+    public let precededByEnterPlanMode: Bool
+    public let precededByExitPlanMode: Bool
+
+    public var isEmpty: Bool {
+        !precededByUserInput
+            && !hasEnterPlanMode
+            && !hasExitPlanMode
+            && !precededByEnterPlanMode
+            && !precededByExitPlanMode
+    }
+
+    public init(
+        precededByUserInput: Bool = false,
+        hasEnterPlanMode: Bool = false,
+        hasExitPlanMode: Bool = false,
+        precededByEnterPlanMode: Bool = false,
+        precededByExitPlanMode: Bool = false
+    ) {
+        self.precededByUserInput = precededByUserInput
+        self.hasEnterPlanMode = hasEnterPlanMode
+        self.hasExitPlanMode = hasExitPlanMode
+        self.precededByEnterPlanMode = precededByEnterPlanMode
+        self.precededByExitPlanMode = precededByExitPlanMode
+    }
+}
+
 public struct TurnTelemetryEvidence: Sendable, Equatable {
     public let dbRowIdx: Int?
     public let matchConfidence: TelemetryMatchConfidence
@@ -1104,6 +1134,7 @@ public enum RoutingAnomalyDetector {
         conversationId: String,
         records: [TranscriptRecord],
         evidenceByKey: [TurnEvidenceKey: TurnTelemetryEvidence]? = nil,
+        switchSignalsByKey: [TurnEvidenceKey: TurnSwitchSignal]? = nil,
         baselineIndex: ModelBaselineIndex? = nil,
         knownEnums: [Int: String] = ConversationTelemetryReader.knownModelEnums,
         evidenceRevision: Int = 0
@@ -1129,6 +1160,19 @@ public enum RoutingAnomalyDetector {
         let compactions = detectCompactionTurnSet(ordered)
         let evidences: [TurnTelemetryEvidence?] = ordered.map { rec in
             evidenceByKey?[TurnEvidenceKey(record: rec)]
+        }
+        let switchSignals: [TurnSwitchSignal?] = ordered.map { rec in
+            switchSignalsByKey?[TurnEvidenceKey(record: rec)]
+        }
+        var inPlanModeBefore = [Bool](repeating: false, count: ordered.count)
+        var planModeActive = false
+        for i in 0..<ordered.count {
+            // Apply precededByExitPlanMode before precededByEnterPlanMode so tool-only exit -> enter sequences end active.
+            if switchSignals[i]?.precededByExitPlanMode == true { planModeActive = false }
+            if switchSignals[i]?.precededByEnterPlanMode == true { planModeActive = true }
+            inPlanModeBefore[i] = planModeActive
+            if switchSignals[i]?.hasEnterPlanMode == true { planModeActive = true }
+            if switchSignals[i]?.hasExitPlanMode == true { planModeActive = false }
         }
         let identities: [ModelIdentity] = ordered.enumerated().map { idx, rec in
             resolveEffectiveIdentity(record: rec, evidence: evidences[idx], knownEnums: knownEnums)
@@ -1276,12 +1320,29 @@ public enum RoutingAnomalyDetector {
                    prev.identity.family == runs[m + 1].identity.family,
                    prev.identity.effort == runs[m + 1].identity.effort,
                    compareModelTier(from: prev.identity, to: cur.identity) == 1 {
-                    dipWithinWindow = true
-                    for k in cur.startIdx...runs[m + 1].startIdx {
-                        let gapMs = orderedTs[k] - orderedTs[k - 1]
-                        if gapMs < 0 || gapMs > maxChainGapMs {
-                            dipWithinWindow = false
-                            break
+                    let curStartSig = switchSignals[cur.startIdx]
+                    let nextStartSig = switchSignals[runs[m + 1].startIdx]
+
+                    let entryByUser = curStartSig?.precededByUserInput == true
+                    let exitByUser = nextStartSig?.precededByUserInput == true
+                    let exitByPlanMode = (nextStartSig?.precededByExitPlanMode == true)
+                        || (cur.startIdx...cur.endIdx).contains { idx in
+                            let sig = switchSignals[idx]
+                            return sig?.hasExitPlanMode == true
+                                || (idx > cur.startIdx && sig?.precededByExitPlanMode == true && !inPlanModeBefore[idx])
+                        }
+                    let entryByPlanMode = inPlanModeBefore[cur.startIdx]
+                        || (curStartSig?.hasEnterPlanMode == true)
+
+                    let intentionalBoundary = (entryByUser || entryByPlanMode) && (exitByUser || exitByPlanMode)
+                    if !intentionalBoundary {
+                        dipWithinWindow = true
+                        for k in cur.startIdx...runs[m + 1].startIdx {
+                            let gapMs = orderedTs[k] - orderedTs[k - 1]
+                            if gapMs < 0 || gapMs > maxChainGapMs {
+                                dipWithinWindow = false
+                                break
+                            }
                         }
                     }
                 }

@@ -464,6 +464,7 @@ final class UsageMonitorStore {
                     return nil
                 }
                 let evidenceSnap = index.telemetryEvidenceSnapshot()
+                let switchSignalsByConv = index.turnSwitchSignalsSnapshot()
                 let topology = agentDetector.loadTopology(
                     brainDirectories: index.brainDirectories,
                     additionalDatabaseURLs: externalDBURLs
@@ -499,6 +500,7 @@ final class UsageMonitorStore {
                     billingDay: billingDay,
                     topology: topology,
                     evidenceByConversationId: evidenceSnap.byConversationId,
+                    switchSignalsByConversationId: switchSignalsByConv,
                     evidenceRevision: evidenceSnap.revision,
                     conversationTitles: conversationTitles
                 )

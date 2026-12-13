@@ -2449,6 +2449,11 @@ struct UsageCoreSelfTest {
                     let streamingMs: Int?
                     let thinkingState: String?
                     let matchConfidence: String?
+                    let precededByUserInput: Bool?
+                    let hasEnterPlanMode: Bool?
+                    let hasExitPlanMode: Bool?
+                    let precededByEnterPlanMode: Bool?
+                    let precededByExitPlanMode: Bool?
                 }
                 struct SessionCase: Decodable {
                     let name: String
@@ -2516,6 +2521,7 @@ struct UsageCoreSelfTest {
 
                 var sessionRecs: [TranscriptRecord] = []
                 var sessionEv: [TurnEvidenceKey: TurnTelemetryEvidence] = [:]
+                var sessionSignals: [TurnEvidenceKey: TurnSwitchSignal] = [:]
                 for t in c.turns {
                     let rec = TranscriptRecord(
                         timestamp: baseDate.addingTimeInterval(t.offsetSec),
@@ -2530,11 +2536,26 @@ struct UsageCoreSelfTest {
                     )
                     sessionRecs.append(rec)
                     allRecords.append(rec)
-                    sessionEv[TurnEvidenceKey(record: rec)] = TurnTelemetryEvidence(
+                    let evKey = TurnEvidenceKey(record: rec)
+                    sessionEv[evKey] = TurnTelemetryEvidence(
                         matchConfidence: TelemetryMatchConfidence(rawValue: t.matchConfidence ?? "exact_unique") ?? .exactUnique,
                         nominalModel: rec.model,
                         thinkingState: ThinkingAccountingState(rawValue: t.thinkingState ?? "unknown") ?? .unknown
                     )
+                    let preceded = t.precededByUserInput ?? false
+                    let enterPlan = t.hasEnterPlanMode ?? false
+                    let exitPlan = t.hasExitPlanMode ?? false
+                    let precededEnter = t.precededByEnterPlanMode ?? false
+                    let precededExit = t.precededByExitPlanMode ?? false
+                    if preceded || enterPlan || exitPlan || precededEnter || precededExit {
+                        sessionSignals[evKey] = TurnSwitchSignal(
+                            precededByUserInput: preceded,
+                            hasEnterPlanMode: enterPlan,
+                            hasExitPlanMode: exitPlan,
+                            precededByEnterPlanMode: precededEnter,
+                            precededByExitPlanMode: precededExit
+                        )
+                    }
                 }
                 allEv["target-conv"] = sessionEv
 
@@ -2548,6 +2569,7 @@ struct UsageCoreSelfTest {
                     conversationId: "target-conv",
                     records: sessionRecs,
                     evidenceByKey: sessionEv,
+                    switchSignalsByKey: sessionSignals.isEmpty ? nil : sessionSignals,
                     baselineIndex: baselineIndex,
                     evidenceRevision: 1
                 )
@@ -2825,6 +2847,314 @@ struct UsageCoreSelfTest {
                 now: now.addingTimeInterval(5)
             )
             check(r6.toSend.isEmpty, "Re-enabling routing alerts advances watermark and suppresses prior anomalies")
+        }
+
+        runner.runCase("Routing Anomaly T4: intentional USER_INPUT and Plan Mode switch suppression, incremental cursor, and UsageAggregator") {
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory
+                .appendingPathComponent("selftest-routing-guard-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tmp) }
+
+            let cid = "plan-and-manual-switch"
+            let logsDir = tmp.appendingPathComponent("\(cid)/.system_generated/logs", isDirectory: true)
+            try fm.createDirectory(at: logsDir, withIntermediateDirectories: true)
+            let transcriptURL = logsDir.appendingPathComponent("transcript.jsonl")
+
+            // Poll 1: initial turn + trailing USER_INPUT line with newline so pendingUserInput must survive across polls.
+            let poll1 = """
+            {"created_at":"2026-12-13T10:00:00.000Z","model":"gemini-4-neon-high","input_tokens":3000,"cache_read_tokens":30000,"output_tokens":300}
+            {"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-13T10:00:15.000Z"}
+
+            """
+            try poll1.write(to: transcriptURL, atomically: true, encoding: .utf8)
+
+            let index = TranscriptIndex(brainDirectory: tmp)
+            let now1 = ISO8601DateParser.parse("2026-12-13T10:00:16.000Z")!
+            let scan1 = index.refreshDetailed(now: now1)!
+            check(scan1.records.count == 1, "Poll 1 parses initial record cleanly before pending USER_INPUT turn")
+
+            // Poll 2: append user-switched turns + Plan Mode enter/exit turns + SYSTEM_MESSAGE approval turn.
+            let poll2Append = """
+            {"created_at":"2026-12-13T10:00:20.000Z","model":"gemini-4-carbon-high","input_tokens":35000,"cache_read_tokens":0,"output_tokens":280}
+            {"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-13T10:00:35.000Z"}
+            {"created_at":"2026-12-13T10:00:40.000Z","model":"gemini-4-neon-high","input_tokens":38000,"cache_read_tokens":0,"output_tokens":310}
+            {"created_at":"2026-12-13T10:01:00.000Z","model":"gemini-4-neon-high","input_tokens":2000,"cache_read_tokens":37000,"output_tokens":260,"tool_calls":[{"name":"enter_plan_mode"}]}
+            {"created_at":"2026-12-13T10:01:20.000Z","model":"gemini-4-carbon-high","input_tokens":40000,"cache_read_tokens":0,"output_tokens":240}
+            {"created_at":"2026-12-13T10:01:40.000Z","model":"gemini-4-carbon-high","input_tokens":2100,"cache_read_tokens":39000,"output_tokens":220,"tool_calls":[{"function":{"name":"exit_plan_mode"}}]}
+            {"type":"SYSTEM_MESSAGE","source":"SYSTEM","created_at":"2026-12-13T10:01:55.000Z"}
+            {"created_at":"2026-12-13T10:02:00.000Z","model":"gemini-4-neon-high","input_tokens":41000,"cache_read_tokens":0,"output_tokens":320}
+
+            """
+            let fh = try FileHandle(forWritingTo: transcriptURL)
+            try fh.seekToEnd()
+            try fh.write(contentsOf: Data(poll2Append.utf8))
+            try fh.close()
+
+            let now2 = ISO8601DateParser.parse("2026-12-13T10:02:10.000Z")!
+            let scan2 = index.refreshDetailed(now: now2)!
+            let signals = index.turnSwitchSignalsSnapshot()
+            let evidenceSnapshot = index.telemetryEvidenceSnapshot()
+            check(scan2.records.count == 7, "Poll 2 incrementally parses all 7 transcript turns")
+            check(signals[cid]?.count == 4, "TurnSwitchSignals captures poll-spanning USER_INPUT, same-poll USER_INPUT, enter_plan_mode, and exit_plan_mode")
+
+            let agg = UsageAggregator()
+            let suppressedReport = agg.aggregate(
+                records: scan2.records,
+                conversationCount: scan2.conversationCount,
+                now: now2,
+                evidenceByConversationId: evidenceSnapshot.byConversationId,
+                switchSignalsByConversationId: signals,
+                evidenceRevision: evidenceSnapshot.revision
+            )
+            check(suppressedReport.routingSummary?.status == .ok && suppressedReport.routingSummary?.hardCount == 0,
+                  "Swift UsageAggregator suppresses intentional USER_INPUT and Plan Mode transient dips")
+            check(suppressedReport.sessionRoutingHealth[cid]?.switchCount == 4,
+                  "Swift suppressed intentional dips are emitted as 4 neutral model_switch events")
+
+            let baselineWithoutSignals = agg.aggregate(
+                records: scan2.records,
+                conversationCount: scan2.conversationCount,
+                now: now2,
+                evidenceByConversationId: evidenceSnapshot.byConversationId,
+                switchSignalsByConversationId: [:],
+                evidenceRevision: evidenceSnapshot.revision
+            )
+            check(baselineWithoutSignals.routingSummary?.hardCount == 2,
+                  "Without switchSignals, those same 2 short dips trigger hard transient_downgrade_dip alerts")
+
+            // Poll 3: append silent mid-tool-loop 1-turn carbon dip -> must still trigger hard alert.
+            let poll3Append = """
+            {"created_at":"2026-12-13T10:02:20.000Z","model":"gemini-4-carbon-high","input_tokens":42000,"cache_read_tokens":0,"output_tokens":250}
+            {"created_at":"2026-12-13T10:02:40.000Z","model":"gemini-4-neon-high","input_tokens":43000,"cache_read_tokens":0,"output_tokens":310}
+
+            """
+            let fh3 = try FileHandle(forWritingTo: transcriptURL)
+            try fh3.seekToEnd()
+            try fh3.write(contentsOf: Data(poll3Append.utf8))
+            try fh3.close()
+
+            let now3 = ISO8601DateParser.parse("2026-12-13T10:02:50.000Z")!
+            let scan3 = index.refreshDetailed(now: now3)!
+            let hardReport = agg.aggregate(
+                records: scan3.records,
+                conversationCount: scan3.conversationCount,
+                now: now3,
+                evidenceByConversationId: index.telemetryEvidenceSnapshot().byConversationId,
+                switchSignalsByConversationId: index.turnSwitchSignalsSnapshot(),
+                evidenceRevision: index.telemetryEvidenceSnapshot().revision
+            )
+            check(hardReport.routingSummary?.status == .hard && hardReport.routingSummary?.hardCount == 1,
+                  "Silent mid-loop 1-turn downgrade still raises hard alert even after earlier intentional switches")
+
+            // Poll 4 (new session): tool-only Plan Mode lines (with & without created_at) spanning incremental refreshes
+            let toolOnlyId = "tool-only-plan-mode"
+            let toolLogs = tmp.appendingPathComponent("\(toolOnlyId)/.system_generated/logs", isDirectory: true)
+            try fm.createDirectory(at: toolLogs, withIntermediateDirectories: true)
+            let toolURL = toolLogs.appendingPathComponent("transcript.jsonl")
+            try """
+            {"created_at":"2026-12-13T11:00:00.000Z","model":"gemini-4-neon-high","input_tokens":3000,"cache_read_tokens":30000,"output_tokens":300}
+            {"type":"TOOL_USE","tool_calls":[{"name":"enter_plan_mode"}]}
+
+            """.write(to: toolURL, atomically: true, encoding: .utf8)
+            _ = index.refreshDetailed(now: ISO8601DateParser.parse("2026-12-13T11:00:10.000Z")!)
+
+            let toolHandle1 = try FileHandle(forWritingTo: toolURL)
+            try toolHandle1.seekToEnd()
+            try toolHandle1.write(contentsOf: Data("""
+            {"created_at":"2026-12-13T11:00:20.000Z","model":"gemini-4-carbon-high","input_tokens":35000,"cache_read_tokens":0,"output_tokens":280}
+            {"type":"TOOL_USE","created_at":"2026-12-13T11:00:35.000Z","tool_calls":[{"name":"exit_plan_mode"}]}
+
+            """.utf8))
+            try toolHandle1.close()
+            _ = index.refreshDetailed(now: ISO8601DateParser.parse("2026-12-13T11:00:40.000Z")!)
+
+            let toolHandle2 = try FileHandle(forWritingTo: toolURL)
+            try toolHandle2.seekToEnd()
+            try toolHandle2.write(contentsOf: Data("""
+            {"created_at":"2026-12-13T11:00:50.000Z","model":"gemini-4-neon-high","input_tokens":39000,"cache_read_tokens":0,"output_tokens":320}
+
+            """.utf8))
+            try toolHandle2.close()
+            let toolNow = ISO8601DateParser.parse("2026-12-13T11:01:00.000Z")!
+            let toolScan = index.refreshDetailed(now: toolNow)!
+            let toolOnlyRecords = toolScan.records.filter { $0.conversationId == toolOnlyId }
+            let toolReport = agg.aggregate(
+                records: toolOnlyRecords,
+                conversationCount: 1,
+                now: toolNow,
+                switchSignalsByConversationId: index.turnSwitchSignalsSnapshot()
+            )
+            check(toolReport.routingSummary?.status == .ok
+                    && toolReport.routingSummary?.hardCount == 0
+                    && toolReport.sessionRoutingHealth[toolOnlyId]?.switchCount == 2,
+                  "Tool-only enter_plan_mode/exit_plan_mode across refreshes suppress false transient dip")
+
+            // Poll 5 (new session): token-bearing CHECKPOINT records preserve pending USER_INPUT across incremental polls
+            let ckptId = "checkpoint-user-switch"
+            let ckptLogs = tmp.appendingPathComponent("\(ckptId)/.system_generated/logs", isDirectory: true)
+            try fm.createDirectory(at: ckptLogs, withIntermediateDirectories: true)
+            let ckptURL = ckptLogs.appendingPathComponent("transcript.jsonl")
+            try """
+            {"created_at":"2026-12-13T11:10:00.000Z","type":"PLANNER_RESPONSE","source":"MODEL","model":"gemini-4-neon-high","input_tokens":3000,"cache_read_tokens":30000,"output_tokens":300}
+            {"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-13T11:10:10.000Z"}
+
+            """.write(to: ckptURL, atomically: true, encoding: .utf8)
+            _ = index.refreshDetailed(now: ISO8601DateParser.parse("2026-12-13T11:10:15.000Z")!)
+
+            let ckptHandle = try FileHandle(forWritingTo: ckptURL)
+            try ckptHandle.seekToEnd()
+            try ckptHandle.write(contentsOf: Data("""
+            {"created_at":"2026-12-13T11:10:20.000Z","type":"CHECKPOINT","source":"SYSTEM","input_tokens":500,"cache_read_tokens":4500,"output_tokens":150}
+            {"created_at":"2026-12-13T11:10:30.000Z","type":"PLANNER_RESPONSE","source":"MODEL","model":"gemini-4-carbon-high","input_tokens":35000,"cache_read_tokens":0,"output_tokens":280}
+            {"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-13T11:10:40.000Z"}
+            {"created_at":"2026-12-13T11:10:50.000Z","type":"CHECKPOINT","source":"SYSTEM","input_tokens":400,"cache_read_tokens":5000,"output_tokens":120}
+            {"created_at":"2026-12-13T11:11:00.000Z","type":"PLANNER_RESPONSE","source":"MODEL","model":"gemini-4-neon-high","input_tokens":39000,"cache_read_tokens":0,"output_tokens":320}
+
+            """.utf8))
+            try ckptHandle.close()
+            let ckptNow = ISO8601DateParser.parse("2026-12-13T11:11:10.000Z")!
+            let ckptScan = index.refreshDetailed(now: ckptNow)!
+            let ckptRecords = ckptScan.records.filter { $0.conversationId == ckptId }
+            let ckptReport = agg.aggregate(
+                records: ckptRecords,
+                conversationCount: 1,
+                now: ckptNow,
+                switchSignalsByConversationId: index.turnSwitchSignalsSnapshot()
+            )
+            check(ckptRecords.count == 5
+                    && ckptReport.routingSummary?.status == .ok
+                    && ckptReport.routingSummary?.hardCount == 0
+                    && ckptReport.sessionRoutingHealth[ckptId]?.switchCount == 2,
+                  "CHECKPOINT accounting records preserve token counts without consuming pending USER_INPUT switch signal")
+
+            // Poll 6: Round 2 Codex cases — CHECKPOINT naming new model + ordered exit_plan_mode -> enter_plan_mode
+            let ckptNamedId = "checkpoint-named-model"
+            let ckptNamedLogs = tmp.appendingPathComponent("\(ckptNamedId)/.system_generated/logs", isDirectory: true)
+            try fm.createDirectory(at: ckptNamedLogs, withIntermediateDirectories: true)
+            let ckptNamedURL = ckptNamedLogs.appendingPathComponent("transcript.jsonl")
+            try """
+            {"created_at":"2026-12-13T11:20:00.000Z","type":"PLANNER_RESPONSE","source":"MODEL","model":"gemini-4-neon-high","input_tokens":3000,"cache_read_tokens":30000,"output_tokens":300}
+            {"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-13T11:20:10.000Z"}
+            {"created_at":"2026-12-13T11:20:20.000Z","type":"CHECKPOINT","source":"SYSTEM","model":"gemini-4-carbon-high","input_tokens":500,"cache_read_tokens":4500,"output_tokens":150}
+            {"created_at":"2026-12-13T11:20:30.000Z","type":"PLANNER_RESPONSE","source":"MODEL","model":"gemini-4-carbon-high","input_tokens":35000,"cache_read_tokens":0,"output_tokens":280}
+            {"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-13T11:20:40.000Z"}
+            {"created_at":"2026-12-13T11:20:50.000Z","type":"CHECKPOINT","source":"SYSTEM","model":"gemini-4-neon-high","input_tokens":400,"cache_read_tokens":5000,"output_tokens":120}
+            {"created_at":"2026-12-13T11:21:00.000Z","type":"PLANNER_RESPONSE","source":"MODEL","model":"gemini-4-neon-high","input_tokens":39000,"cache_read_tokens":0,"output_tokens":320}
+
+            """.write(to: ckptNamedURL, atomically: true, encoding: .utf8)
+
+            let orderedPlanId = "ordered-exit-then-enter"
+            let orderedPlanLogs = tmp.appendingPathComponent("\(orderedPlanId)/.system_generated/logs", isDirectory: true)
+            try fm.createDirectory(at: orderedPlanLogs, withIntermediateDirectories: true)
+            let orderedPlanURL = orderedPlanLogs.appendingPathComponent("transcript.jsonl")
+            try """
+            {"type":"TOOL_USE","tool_calls":[{"name":"exit_plan_mode"}]}
+            {"type":"TOOL_USE","tool_calls":[{"name":"enter_plan_mode"}]}
+            {"created_at":"2026-12-13T11:25:00.000Z","model":"gemini-4-neon-high","input_tokens":3000,"cache_read_tokens":30000,"output_tokens":300}
+            {"created_at":"2026-12-13T11:25:20.000Z","model":"gemini-4-carbon-high","input_tokens":35000,"cache_read_tokens":0,"output_tokens":280,"tool_calls":[{"name":"exit_plan_mode"}]}
+            {"created_at":"2026-12-13T11:25:40.000Z","model":"gemini-4-neon-high","input_tokens":39000,"cache_read_tokens":0,"output_tokens":320}
+
+            """.write(to: orderedPlanURL, atomically: true, encoding: .utf8)
+
+            let orderedCancelledId = "ordered-enter-then-exit"
+            let orderedCancelledLogs = tmp.appendingPathComponent("\(orderedCancelledId)/.system_generated/logs", isDirectory: true)
+            try fm.createDirectory(at: orderedCancelledLogs, withIntermediateDirectories: true)
+            let orderedCancelledURL = orderedCancelledLogs.appendingPathComponent("transcript.jsonl")
+            try """
+            {"type":"TOOL_USE","tool_calls":[{"name":"enter_plan_mode"}]}
+            {"type":"TOOL_USE","tool_calls":[{"name":"exit_plan_mode"}]}
+            {"created_at":"2026-12-13T11:26:00.000Z","model":"gemini-4-neon-high","input_tokens":3000,"cache_read_tokens":30000,"output_tokens":300}
+            {"created_at":"2026-12-13T11:26:20.000Z","model":"gemini-4-carbon-high","input_tokens":35000,"cache_read_tokens":0,"output_tokens":280,"tool_calls":[{"name":"exit_plan_mode"}]}
+            {"created_at":"2026-12-13T11:26:40.000Z","model":"gemini-4-neon-high","input_tokens":39000,"cache_read_tokens":0,"output_tokens":320}
+
+            """.write(to: orderedCancelledURL, atomically: true, encoding: .utf8)
+
+            let r2Now = ISO8601DateParser.parse("2026-12-13T11:27:00.000Z")!
+            let r2Scan = index.refreshDetailed(now: r2Now)!
+            let r2Signals = index.turnSwitchSignalsSnapshot()
+
+            let ckptNamedReport = agg.aggregate(
+                records: r2Scan.records.filter { $0.conversationId == ckptNamedId },
+                conversationCount: 1,
+                now: r2Now,
+                switchSignalsByConversationId: r2Signals
+            )
+            check(ckptNamedReport.routingSummary?.status == .ok
+                    && ckptNamedReport.routingSummary?.hardCount == 0
+                    && ckptNamedReport.sessionRoutingHealth[ckptNamedId]?.switchCount == 2,
+                  "CHECKPOINT explicitly naming the new model stays aligned with USER_INPUT run boundaries")
+
+            let orderedPlanReport = agg.aggregate(
+                records: r2Scan.records.filter { $0.conversationId == orderedPlanId },
+                conversationCount: 1,
+                now: r2Now,
+                switchSignalsByConversationId: r2Signals
+            )
+            check(orderedPlanReport.routingSummary?.status == .ok
+                    && orderedPlanReport.routingSummary?.hardCount == 0
+                    && orderedPlanReport.sessionRoutingHealth[orderedPlanId]?.switchCount == 2,
+                  "Tool-only exit_plan_mode followed by enter_plan_mode keeps Plan Mode active into subsequent switch")
+
+            let orderedCancelledReport = agg.aggregate(
+                records: r2Scan.records.filter { $0.conversationId == orderedCancelledId },
+                conversationCount: 1,
+                now: r2Now,
+                switchSignalsByConversationId: r2Signals
+            )
+            check(orderedCancelledReport.routingSummary?.status == .hard
+                    && orderedCancelledReport.routingSummary?.hardCount == 1,
+                  "Tool-only enter_plan_mode followed by exit_plan_mode clears active state before later switch")
+
+            // Poll 7: Round 3 Codex cases — tool-only exit before final B turn & cancelled response enter before B
+            let toolExitBeforeFinalBId = "tool-only-exit-before-final-b"
+            let tebLogs = tmp.appendingPathComponent("\(toolExitBeforeFinalBId)/.system_generated/logs", isDirectory: true)
+            try fm.createDirectory(at: tebLogs, withIntermediateDirectories: true)
+            try """
+            {"created_at":"2026-12-13T11:30:00.000Z","model":"gemini-4-neon-high","input_tokens":3000,"cache_read_tokens":30000,"output_tokens":300,"tool_calls":[{"name":"enter_plan_mode"}]}
+            {"created_at":"2026-12-13T11:30:10.000Z","model":"gemini-4-carbon-high","input_tokens":35000,"cache_read_tokens":0,"output_tokens":280}
+            {"type":"TOOL_USE","tool_calls":[{"name":"exit_plan_mode"}]}
+            {"created_at":"2026-12-13T11:30:20.000Z","model":"gemini-4-carbon-high","input_tokens":2000,"cache_read_tokens":36000,"output_tokens":240}
+            {"created_at":"2026-12-13T11:30:30.000Z","model":"gemini-4-neon-high","input_tokens":39000,"cache_read_tokens":0,"output_tokens":320}
+
+            """.write(to: tebLogs.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+
+            let cancelledPrevEnterId = "prev-enter-cancelled-by-tool-exit"
+            let cpeLogs = tmp.appendingPathComponent("\(cancelledPrevEnterId)/.system_generated/logs", isDirectory: true)
+            try fm.createDirectory(at: cpeLogs, withIntermediateDirectories: true)
+            try """
+            {"created_at":"2026-12-13T11:31:00.000Z","model":"gemini-4-neon-high","input_tokens":3000,"cache_read_tokens":30000,"output_tokens":300,"tool_calls":[{"name":"enter_plan_mode"}]}
+            {"type":"TOOL_USE","tool_calls":[{"name":"exit_plan_mode"}]}
+            {"created_at":"2026-12-13T11:31:10.000Z","model":"gemini-4-carbon-high","input_tokens":35000,"cache_read_tokens":0,"output_tokens":280}
+            {"type":"USER_INPUT","source":"USER_EXPLICIT"}
+            {"created_at":"2026-12-13T11:31:20.000Z","model":"gemini-4-neon-high","input_tokens":39000,"cache_read_tokens":0,"output_tokens":320}
+
+            """.write(to: cpeLogs.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+
+            let r3Now = ISO8601DateParser.parse("2026-12-13T11:32:00.000Z")!
+            let r3Scan = index.refreshDetailed(now: r3Now)!
+            let r3Signals = index.turnSwitchSignalsSnapshot()
+
+            let tebReport = agg.aggregate(
+                records: r3Scan.records.filter { $0.conversationId == toolExitBeforeFinalBId },
+                conversationCount: 1,
+                now: r3Now,
+                switchSignalsByConversationId: r3Signals
+            )
+            check(tebReport.routingSummary?.status == .ok
+                    && tebReport.routingSummary?.hardCount == 0
+                    && tebReport.sessionRoutingHealth[toolExitBeforeFinalBId]?.switchCount == 2,
+                  "Tool-only exit_plan_mode preceding final lower-tier turn keeps A -> B -> B -> A neutral")
+
+            let cpeReport = agg.aggregate(
+                records: r3Scan.records.filter { $0.conversationId == cancelledPrevEnterId },
+                conversationCount: 1,
+                now: r3Now,
+                switchSignalsByConversationId: r3Signals
+            )
+            check(cpeReport.routingSummary?.status == .hard
+                    && cpeReport.routingSummary?.hardCount == 1,
+                  "Tool-only exit_plan_mode cancels previous turn enter_plan_mode even when return is USER_INPUT")
         }
 
         runner.runCase("ExternalSourceStore: lifecycle, symlink ancestor rejection, 0600 perms, futureVersion read-only") {
