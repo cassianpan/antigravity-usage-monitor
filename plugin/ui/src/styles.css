@@ -1027,6 +1027,17 @@ button {
   background: var(--aum-input-bg);
 }
 
+.source-tag.source-external {
+  color: var(--aum-lavender);
+  background: color-mix(in srgb, var(--aum-lavender) 12%, transparent);
+  display: inline-block;
+  max-width: 120px;
+  line-height: 15px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .aux-sub-meta {
   display: inline-flex;
   align-items: center;

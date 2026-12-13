@@ -344,6 +344,9 @@ public struct ConversationTelemetryReader: Sendable {
     /// Returns `"missing"` when the DB does not exist or is a symlink/non-regular file.
     public func signature(for conversationId: String) -> String {
         guard let dbURL = databaseURL(for: conversationId) else { return "missing" }
+        guard PathSafety.isDatabasePathSymlinkFree(atPath: dbURL.path) else {
+            return "missing"
+        }
         guard let dbMeta = regularFileStatSignature(atPath: dbURL.path) else {
             return "missing"
         }
@@ -361,8 +364,8 @@ public struct ConversationTelemetryReader: Sendable {
             return .missing(signature: "missing")
         }
 
-        // Re-verify regular non-symlink file via lstat before handing path to SQLite.
-        guard isRegularNonSymlink(atPath: dbURL.path) else {
+        // Re-verify ancestor chain + DB + sidecars contain zero symlinks before handing path to SQLite.
+        guard PathSafety.isDatabasePathSymlinkFree(atPath: dbURL.path) else {
             return .missing(signature: "missing")
         }
 

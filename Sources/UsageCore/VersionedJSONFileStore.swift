@@ -1,6 +1,197 @@
 import Darwin
 import Foundation
 
+/// POSIX path-safety helpers enforcing symlink-free traversal across every directory segment
+/// (allowing only Darwin root-owned `/var`, `/tmp`, `/etc` -> `/private/...` system symlinks).
+public enum PathSafety {
+    /// Normalizes well-known Darwin root-owned system symlinks (`/var`, `/tmp`, `/etc`)
+    /// so subsequent traversal strictly refuses every symlink via `O_NOFOLLOW`.
+    public static func canonicalSystemPrefixPath(_ rawPath: String) -> String? {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/") else { return nil }
+
+        let standardized = URL(fileURLWithPath: trimmed).standardizedFileURL.path
+        let systemPrefixes = ["/var", "/tmp", "/etc"]
+        for prefix in systemPrefixes {
+            if standardized == prefix || standardized.hasPrefix(prefix + "/") {
+                var st = stat()
+                if lstat(prefix, &st) == 0,
+                   (st.st_mode & S_IFMT) == S_IFLNK,
+                   st.st_uid == 0 {
+                    let suffix = String(standardized.dropFirst(prefix.count))
+                    return "/private" + prefix + suffix
+                }
+            }
+        }
+        return standardized
+    }
+
+    /// Splits a normalized absolute path into relative path components (rejecting empty / `.` / `..`).
+    public static func pathComponents(of normalizedPath: String) -> [String]? {
+        guard normalizedPath.hasPrefix("/") else { return nil }
+        if normalizedPath == "/" { return [] }
+        let parts = normalizedPath.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        for p in parts where p == "." || p == ".." {
+            return nil
+        }
+        return parts
+    }
+
+    public enum OpenDirOutcome {
+        case opened(Int32)
+        case missing
+        case unsafeOrInvalid
+    }
+
+    /// Walks from `/` using `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` so no
+    /// directory segment along the chain can be a symlink. Caller owns the returned file descriptor.
+    public static func openDirectoryNoFollow(atPath rawPath: String) -> OpenDirOutcome {
+        guard let canonical = canonicalSystemPrefixPath(rawPath),
+              let components = pathComponents(of: canonical) else {
+            return .unsafeOrInvalid
+        }
+
+        var curFD = Darwin.open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard curFD >= 0 else { return .unsafeOrInvalid }
+
+        for comp in components {
+            let nextFD = Darwin.openat(curFD, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            let err = errno
+            _ = Darwin.close(curFD)
+            if nextFD < 0 {
+                if err == ENOENT {
+                    return .missing
+                }
+                return .unsafeOrInvalid
+            }
+            curFD = nextFD
+        }
+        return .opened(curFD)
+    }
+
+    /// Walks from `/` creating missing directories with `mkdirat(..., 0o700)` and opening every
+    /// segment via `O_NOFOLLOW | O_DIRECTORY` so no ancestor or leaf can be a symlink.
+    public static func openOrCreatePrivateDirectoryNoFollow(atPath rawPath: String) -> Int32? {
+        guard let canonical = canonicalSystemPrefixPath(rawPath),
+              let components = pathComponents(of: canonical) else {
+            return nil
+        }
+
+        var curFD = Darwin.open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard curFD >= 0 else { return nil }
+
+        for comp in components {
+            var nextFD = Darwin.openat(curFD, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            if nextFD < 0 && errno == ENOENT {
+                if Darwin.mkdirat(curFD, comp, 0o700) == 0 || errno == EEXIST {
+                    nextFD = Darwin.openat(curFD, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                }
+            }
+            _ = Darwin.close(curFD)
+            guard nextFD >= 0 else { return nil }
+            curFD = nextFD
+        }
+        _ = Darwin.fchmod(curFD, 0o700)
+        return curFD
+    }
+
+    /// Opens a direct child directory under an already-verified parent directory descriptor without following symlinks.
+    public static func openChildDirectoryNoFollow(parentFD: Int32, name: String) -> Int32? {
+        guard !name.isEmpty, !name.contains("/"), name != ".", name != ".." else { return nil }
+        let fd = Darwin.openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        return fd >= 0 ? fd : nil
+    }
+
+    /// Opens a direct child regular file under an already-verified parent directory descriptor without following symlinks.
+    public static func openChildRegularFileNoFollow(parentFD: Int32, name: String) -> (fd: Int32, st: stat)? {
+        guard !name.isEmpty, !name.contains("/"), name != ".", name != ".." else { return nil }
+        let fd = Darwin.openat(parentFD, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            _ = Darwin.close(fd)
+            return nil
+        }
+        return (fd, st)
+    }
+
+    /// Verifies that an existing directory and every ancestor along its path is a real directory (no symlinks).
+    public static func isExistingDirectorySymlinkFree(atPath rawPath: String) -> Bool {
+        switch openDirectoryNoFollow(atPath: rawPath) {
+        case .opened(let fd):
+            _ = Darwin.close(fd)
+            return true
+        case .missing, .unsafeOrInvalid:
+            return false
+        }
+    }
+
+    /// Verifies that every existing ancestor/leaf component along `rawPath` is a symlink-free
+    /// real directory while permitting missing trailing components (`ENOENT`), so temporarily
+    /// unavailable external roots stay preserved in persisted configuration.
+    public static func isDirectoryPathSymlinkFreeAllowingMissing(atPath rawPath: String) -> Bool {
+        switch openDirectoryNoFollow(atPath: rawPath) {
+        case .opened(let fd):
+            _ = Darwin.close(fd)
+            return true
+        case .missing:
+            return true
+        case .unsafeOrInvalid:
+            return false
+        }
+    }
+
+    /// Verifies that a file (and all of its ancestor directories) contains zero symlinks.
+    /// Returns false if missing or if any segment is a symlink/non-regular file.
+    public static func isRegularFileSymlinkFree(atPath rawPath: String) -> Bool {
+        guard let canonical = canonicalSystemPrefixPath(rawPath) else { return false }
+        let url = URL(fileURLWithPath: canonical)
+        let parentPath = url.deletingLastPathComponent().path
+        let leafName = url.lastPathComponent
+        guard !leafName.isEmpty, leafName != ".", leafName != ".." else { return false }
+        guard case .opened(let dirFD) = openDirectoryNoFollow(atPath: parentPath) else {
+            return false
+        }
+        defer { _ = Darwin.close(dirFD) }
+        var st = stat()
+        guard Darwin.fstatat(dirFD, leafName, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
+            return false
+        }
+        return (st.st_mode & S_IFMT) == S_IFREG
+    }
+
+    /// Verifies that a file's ancestor directories contain zero symlinks, and if the file (or optional `-wal`/`-shm` sidecars)
+    /// exists, it is a regular non-symlink file.
+    public static func isDatabasePathSymlinkFree(atPath rawPath: String) -> Bool {
+        guard let canonical = canonicalSystemPrefixPath(rawPath) else { return false }
+        let url = URL(fileURLWithPath: canonical)
+        let parentPath = url.deletingLastPathComponent().path
+        let leafName = url.lastPathComponent
+        guard !leafName.isEmpty, leafName != ".", leafName != ".." else { return false }
+        guard case .opened(let dirFD) = openDirectoryNoFollow(atPath: parentPath) else {
+            return false
+        }
+        defer { _ = Darwin.close(dirFD) }
+
+        var st = stat()
+        guard Darwin.fstatat(dirFD, leafName, &st, AT_SYMLINK_NOFOLLOW) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG else {
+            return false
+        }
+        for sidecar in [leafName + "-wal", leafName + "-shm"] {
+            var sidecarSt = stat()
+            if Darwin.fstatat(dirFD, sidecar, &sidecarSt, AT_SYMLINK_NOFOLLOW) == 0 {
+                if (sidecarSt.st_mode & S_IFMT) != S_IFREG {
+                    return false
+                }
+            } else if errno != ENOENT {
+                return false
+            }
+        }
+        return true
+    }
+}
+
 protocol VersionedJSONPayload: Codable, Sendable {
     var version: Int { get }
 }
@@ -17,7 +208,7 @@ enum VersionedJSONLoadResult<Payload: Sendable>: Sendable {
 }
 
 /// Shared versioned, symlink-safe, atomic `0600` JSON file persistence helper
-/// used by `UsageLedger` and `QuotaEstimator`.
+/// used by `UsageLedger`, `QuotaEstimator`, `ExternalSourceStore`, and `SourceAttributionStore`.
 enum VersionedJSONFileStore {
     private struct VersionProbe: Decodable {
         let version: Int
@@ -29,13 +220,28 @@ enum VersionedJSONFileStore {
         now: Date = Date(),
         dateDecodingStrategy: JSONDecoder.DateDecodingStrategy = .iso8601
     ) -> VersionedJSONLoadResult<Payload> {
-        let path = fileURL.path
-        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let parentPath = fileURL.deletingLastPathComponent().path
+        let leafName = fileURL.lastPathComponent
+        guard !leafName.isEmpty, leafName != ".", leafName != ".." else {
+            return .unreadable
+        }
+
+        let dirFD: Int32
+        switch PathSafety.openDirectoryNoFollow(atPath: parentPath) {
+        case .opened(let fd):
+            dirFD = fd
+        case .missing:
+            return .empty
+        case .unsafeOrInvalid:
+            return .unreadable
+        }
+        defer { _ = Darwin.close(dirFD) }
+
+        let fd = Darwin.openat(dirFD, leafName, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         if fd < 0 {
             if errno == ENOENT {
                 return .empty
             }
-            // ELOOP (symlink), EACCES, EMFILE, etc. -> do not overwrite existing file.
             return .unreadable
         }
 
@@ -69,8 +275,8 @@ enum VersionedJSONFileStore {
         }
 
         // File exists as a regular file but contains corrupt JSON or an incompatible older schema:
-        // back it up before rebuilding.
-        backupCorruptFile(at: fileURL, now: now)
+        // back it up before rebuilding using the verified parent directory descriptor.
+        backupCorruptFile(dirFD: dirFD, leafName: leafName, now: now)
         return .empty
     }
 
@@ -83,35 +289,38 @@ enum VersionedJSONFileStore {
         return try? encoder.encode(payload)
     }
 
-    /// Atomically writes `data` to `fileURL` with `0700` parent dir and `0600` temp file (`O_CREAT | O_EXCL | O_NOFOLLOW`)
-    /// followed by `rename(2)`, eliminating both the post-write permission window and symlink TOCTOU.
+    /// Atomically writes `data` to `fileURL` with `0700` parent dirs (symlink-free) and `0600` temp file
+    /// (`openat` with `O_CREAT | O_EXCL | O_NOFOLLOW`) followed by `renameat(2)`.
     @discardableResult
     static func saveData(_ data: Data, to fileURL: URL) -> Bool {
-        let fm = FileManager.default
-        let dir = fileURL.deletingLastPathComponent()
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        var dirSt = stat()
-        if lstat(dir.path, &dirSt) == 0 && (dirSt.st_mode & S_IFMT) == S_IFDIR {
-            _ = chmod(dir.path, 0o700)
+        let parentPath = fileURL.deletingLastPathComponent().path
+        let leafName = fileURL.lastPathComponent
+        guard !leafName.isEmpty, leafName != ".", leafName != ".." else {
+            return false
         }
+
+        guard let dirFD = PathSafety.openOrCreatePrivateDirectoryNoFollow(atPath: parentPath) else {
+            return false
+        }
+        defer { _ = Darwin.close(dirFD) }
 
         // Refuse to write over a symlink target.
         var targetSt = stat()
-        if lstat(fileURL.path, &targetSt) == 0 && (targetSt.st_mode & S_IFMT) == S_IFLNK {
+        if Darwin.fstatat(dirFD, leafName, &targetSt, AT_SYMLINK_NOFOLLOW) == 0,
+           (targetSt.st_mode & S_IFMT) == S_IFLNK {
             return false
         }
 
         let pid = ProcessInfo.processInfo.processIdentifier
-        let baseName = fileURL.lastPathComponent
         var fd: Int32 = -1
-        var tmpPath = ""
+        var tmpName = ""
 
         for _ in 0..<4 {
-            let candidate = dir.appendingPathComponent(".\(baseName).tmp-\(pid)-\(UUID().uuidString)", isDirectory: false).path
-            let opened = Darwin.open(candidate, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            let candidate = ".\(leafName).tmp-\(pid)-\(UUID().uuidString)"
+            let opened = Darwin.openat(dirFD, candidate, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
             if opened >= 0 {
                 fd = opened
-                tmpPath = candidate
+                tmpName = candidate
                 break
             }
             if errno != EEXIST {
@@ -126,18 +335,19 @@ enum VersionedJSONFileStore {
         let closeOK = (Darwin.close(fd) == 0)
 
         guard wroteAll && chmodOK && closeOK else {
-            _ = Darwin.unlink(tmpPath)
+            _ = Darwin.unlinkat(dirFD, tmpName, 0)
             return false
         }
 
-        // Re-verify target is not a symlink immediately before atomic rename.
-        if lstat(fileURL.path, &targetSt) == 0 && (targetSt.st_mode & S_IFMT) == S_IFLNK {
-            _ = Darwin.unlink(tmpPath)
+        // Re-verify target is not a symlink immediately before atomic renameat.
+        if Darwin.fstatat(dirFD, leafName, &targetSt, AT_SYMLINK_NOFOLLOW) == 0,
+           (targetSt.st_mode & S_IFMT) == S_IFLNK {
+            _ = Darwin.unlinkat(dirFD, tmpName, 0)
             return false
         }
 
-        guard Darwin.rename(tmpPath, fileURL.path) == 0 else {
-            _ = Darwin.unlink(tmpPath)
+        guard Darwin.renameat(dirFD, tmpName, dirFD, leafName) == 0 else {
+            _ = Darwin.unlinkat(dirFD, tmpName, 0)
             return false
         }
 
@@ -219,20 +429,21 @@ enum VersionedJSONFileStore {
         }
     }
 
-    private static func backupCorruptFile(at fileURL: URL, now: Date) {
+    private static func backupCorruptFile(dirFD: Int32, leafName: String, now: Date) {
         var st = stat()
-        guard lstat(fileURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+        guard Darwin.fstatat(dirFD, leafName, &st, AT_SYMLINK_NOFOLLOW) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG else {
             return
         }
         let rawEpoch = now.timeIntervalSince1970
         let ts = rawEpoch.isFinite ? Int(rawEpoch) : 0
-        let fm = FileManager.default
-        let primary = URL(fileURLWithPath: "\(fileURL.path).corrupt-\(ts).bak")
-        if !fm.fileExists(atPath: primary.path) {
-            try? fm.moveItem(at: fileURL, to: primary)
+        let primary = "\(leafName).corrupt-\(ts).bak"
+        var probe = stat()
+        if Darwin.fstatat(dirFD, primary, &probe, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT {
+            _ = Darwin.renameat(dirFD, leafName, dirFD, primary)
             return
         }
-        let fallback = URL(fileURLWithPath: "\(fileURL.path).corrupt-\(ts)-\(UUID().uuidString.prefix(6)).bak")
-        try? fm.moveItem(at: fileURL, to: fallback)
+        let fallback = "\(leafName).corrupt-\(ts)-\(UUID().uuidString.prefix(6)).bak"
+        _ = Darwin.renameat(dirFD, leafName, dirFD, fallback)
     }
 }

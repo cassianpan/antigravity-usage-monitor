@@ -5,7 +5,7 @@ import {
   ConversationTelemetryReader,
   enrichRecordsWithGenRows,
 } from './conversationTelemetry.ts';
-import { fnv1a64, openRegularFileReadOnly, preadBytes } from './fsSafe.ts';
+import { fnv1a64, isDirectorySymlinkFree, openRegularFileReadOnly, preadBytes } from './fsSafe.ts';
 import type { UsageLedger } from './ledger.ts';
 
 const HEAD_FINGERPRINT_CAP = 256;
@@ -163,15 +163,20 @@ function serializeEvidenceSignature(map: ReadonlyMap<string, TurnTelemetryEviden
 
 export interface TranscriptSourceConfig {
   source: SessionSource;
+  sourceId?: string;
+  sourceLabel?: string;
   brainDir: string;
   telemetryReader?: ConversationTelemetryReader | null;
 }
 
 interface InternalTranscriptSource {
   source: SessionSource;
+  sourceId: string;
+  sourceLabel?: string;
   brainDir: string;
   normalizedBrainDir: string;
   telemetryReader: ConversationTelemetryReader | null;
+  telemetryReaderExplicit?: boolean;
 }
 
 export interface TranscriptScanResult {
@@ -180,6 +185,8 @@ export interface TranscriptScanResult {
   sourcesByConversationId?: Map<string, SessionSource>;
   evidenceByConversationId?: Map<string, Map<string, TurnTelemetryEvidence>>;
   evidenceRevision?: number;
+  sourceIdsByConversationId?: Map<string, string>;
+  sourceLabelsByConversationId?: Map<string, string>;
 }
 
 function shouldPreferRecords(
@@ -195,7 +202,7 @@ function shouldPreferRecords(
 }
 
 export class TranscriptIndex {
-  private readonly sources: InternalTranscriptSource[];
+  private sources: InternalTranscriptSource[];
   private readonly ledger: UsageLedger | null;
   private cursors = new Map<string, FileCursor>();
   private hasSeededLedger = false;
@@ -210,28 +217,67 @@ export class TranscriptIndex {
       this.sources = [
         {
           source: 'desktop',
+          sourceId: 'desktop',
           brainDir: brainDirOrSources,
           normalizedBrainDir: path.normalize(brainDirOrSources),
           telemetryReader: telemetryReader ?? null,
         },
       ];
     } else {
-      const seen = new Set<string>();
-      const list: InternalTranscriptSource[] = [];
-      for (const item of brainDirOrSources) {
-        const normalizedBrainDir = path.normalize(item.brainDir);
-        if (seen.has(normalizedBrainDir)) continue;
-        seen.add(normalizedBrainDir);
-        list.push({
-          source: item.source,
-          brainDir: item.brainDir,
-          normalizedBrainDir,
-          telemetryReader: item.telemetryReader ?? null,
-        });
-      }
-      this.sources = list;
+      this.sources = TranscriptIndex.buildInternalSources(brainDirOrSources);
     }
     this.ledger = ledger ?? null;
+  }
+
+  private static buildInternalSources(items: TranscriptSourceConfig[]): InternalTranscriptSource[] {
+    const seen = new Set<string>();
+    const list: InternalTranscriptSource[] = [];
+    for (const item of items) {
+      const normalizedBrainDir = path.normalize(item.brainDir);
+      if (seen.has(normalizedBrainDir)) continue;
+      seen.add(normalizedBrainDir);
+      list.push({
+        source: item.source,
+        sourceId: item.sourceId ?? item.source,
+        ...(item.sourceLabel ? { sourceLabel: item.sourceLabel } : {}),
+        brainDir: item.brainDir,
+        normalizedBrainDir,
+        telemetryReader: item.telemetryReader ?? null,
+        telemetryReaderExplicit: item.telemetryReader !== undefined,
+      });
+    }
+    return list;
+  }
+
+  public updateSources(nextSources: TranscriptSourceConfig[]): void {
+    const built = TranscriptIndex.buildInternalSources(nextSources);
+    const prevByDir = new Map<string, InternalTranscriptSource>();
+    for (const src of this.sources) {
+      prevByDir.set(src.normalizedBrainDir, src);
+    }
+
+    const nextPrefixes: string[] = [];
+    for (const src of built) {
+      const prev = prevByDir.get(src.normalizedBrainDir);
+      if (prev && !src.telemetryReaderExplicit && prev.telemetryReader) {
+        src.telemetryReader = prev.telemetryReader;
+      }
+      const prefix = src.normalizedBrainDir.endsWith(path.sep)
+        ? src.normalizedBrainDir
+        : `${src.normalizedBrainDir}${path.sep}`;
+      nextPrefixes.push(prefix);
+    }
+
+    for (const key of Array.from(this.cursors.keys())) {
+      if (!nextPrefixes.some((prefix) => key.startsWith(prefix))) {
+        this.cursors.delete(key);
+      }
+    }
+    this.sources = built;
+  }
+
+  public getBrainDirs(): string[] {
+    return this.sources.map((s) => s.brainDir);
   }
 
   public setTelemetryReader(reader: ConversationTelemetryReader | null): void {
@@ -288,10 +334,15 @@ export class TranscriptIndex {
       path: string;
       conversationId: string;
       source: SessionSource;
+      sourceId: string;
+      sourceLabel?: string;
     }> = [];
     const changedPaths = new Set<string>();
 
     for (const src of this.sources) {
+      if (!isDirectorySymlinkFree(src.brainDir)) {
+        continue;
+      }
       let entries: fs.Dirent[];
       try {
         entries = fs.readdirSync(src.brainDir, { withFileTypes: true });
@@ -324,6 +375,8 @@ export class TranscriptIndex {
               path: transcriptPath,
               conversationId,
               source: src.source,
+              sourceId: src.sourceId,
+              ...(src.sourceLabel ? { sourceLabel: src.sourceLabel } : {}),
             });
           }
           const ino = stat.ino;
@@ -478,6 +531,8 @@ export class TranscriptIndex {
           sourcesByConversationId: new Map(),
           evidenceByConversationId: new Map(),
           evidenceRevision: this.evidenceRevision,
+          sourceIdsByConversationId: new Map(),
+          sourceLabelsByConversationId: new Map(),
         };
       }
       return {
@@ -486,6 +541,8 @@ export class TranscriptIndex {
         sourcesByConversationId: new Map(),
         evidenceByConversationId: new Map(),
         evidenceRevision: this.evidenceRevision,
+        sourceIdsByConversationId: new Map(),
+        sourceLabelsByConversationId: new Map(),
       };
     }
 
@@ -503,6 +560,8 @@ export class TranscriptIndex {
       {
         records: TranscriptRecord[];
         source: SessionSource;
+        sourceId: string;
+        sourceLabel?: string;
         anyChanged: boolean;
         evidenceByKey: Map<string, TurnTelemetryEvidence>;
       }
@@ -520,6 +579,8 @@ export class TranscriptIndex {
           winnerByConversation.set(item.conversationId, {
             records: cursor.records,
             source: item.source,
+            sourceId: item.sourceId,
+            ...(item.sourceLabel ? { sourceLabel: item.sourceLabel } : {}),
             anyChanged: combinedChanged,
             evidenceByKey: cursor.evidenceByKey,
           });
@@ -530,6 +591,8 @@ export class TranscriptIndex {
         winnerByConversation.set(item.conversationId, {
           records: cursor.records,
           source: item.source,
+          sourceId: item.sourceId,
+          ...(item.sourceLabel ? { sourceLabel: item.sourceLabel } : {}),
           anyChanged: isChanged,
           evidenceByKey: cursor.evidenceByKey,
         });
@@ -542,6 +605,8 @@ export class TranscriptIndex {
     const conversationIds = new Set<string>();
     const sourcesByConversationId = new Map<string, SessionSource>();
     const evidenceByConversationId = new Map<string, Map<string, TurnTelemetryEvidence>>();
+    const sourceIdsByConversationId = new Map<string, string>();
+    const sourceLabelsByConversationId = new Map<string, string>();
 
     for (const cid of winnerOrder) {
       const winner = winnerByConversation.get(cid);
@@ -550,6 +615,10 @@ export class TranscriptIndex {
       sourcesByConversationId.set(cid, winner.source);
       if (winner.evidenceByKey.size > 0) {
         evidenceByConversationId.set(cid, new Map(winner.evidenceByKey));
+      }
+      sourceIdsByConversationId.set(cid, winner.sourceId);
+      if (winner.sourceLabel) {
+        sourceLabelsByConversationId.set(cid, winner.sourceLabel);
       }
       if (winner.anyChanged) {
         changedByConversation[cid] = winner.records;
@@ -569,6 +638,8 @@ export class TranscriptIndex {
         sourcesByConversationId,
         evidenceByConversationId,
         evidenceRevision: this.evidenceRevision,
+        sourceIdsByConversationId,
+        sourceLabelsByConversationId,
       };
     }
 
@@ -578,6 +649,8 @@ export class TranscriptIndex {
       sourcesByConversationId,
       evidenceByConversationId,
       evidenceRevision: this.evidenceRevision,
+      sourceIdsByConversationId,
+      sourceLabelsByConversationId,
     };
   }
 

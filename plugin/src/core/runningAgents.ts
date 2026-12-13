@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { CollaborationMode, RunningAgentsPayload, SessionSource } from '../shared/types.ts';
+import { isDatabasePathSymlinkFree, isPathSymlinkFree } from './fsSafe.ts';
 
 export interface RawTopologyInput {
   conversationId: string;
@@ -97,6 +98,7 @@ export interface ConversationMeta {
   conversationId: string;
   title: string;
   source?: SessionSource;
+  sourceLabel?: string;
   isRunning: boolean;
   subagentCount: number;
   lastModifiedMs: number | null;
@@ -105,6 +107,13 @@ export interface ConversationMeta {
   agentName?: string;
   rootConversationId?: string;
   collaborationMode?: CollaborationMode;
+}
+
+export interface ExternalAgentDbSource {
+  sourceId: string;
+  label: string;
+  dbPath: string;
+  brainDir?: string;
 }
 
 export interface AgentInspectionResult {
@@ -186,6 +195,9 @@ interface RawSummaryRow {
 function hasRegularSwarmMarker(brainDirs: string[], conversationId: string): boolean {
   for (const brainDir of brainDirs) {
     const markerPath = path.join(brainDir, conversationId, '.system_generated', 'swarm', 'swarm.json');
+    if (!isPathSymlinkFree(markerPath, { allowMissing: false })) {
+      continue;
+    }
     try {
       const lst = fs.lstatSync(markerPath);
       if (!lst.isSymbolicLink() && lst.isFile()) {
@@ -204,14 +216,10 @@ function queryDatabase(
   cutoffMs: number,
   source: SessionSource,
   brainDirs: string[],
+  sourceLabel?: string,
 ): { ok: boolean; runningTopLevelCount: number; metaById: Map<string, ConversationMeta> } {
   const empty = { ok: false, runningTopLevelCount: 0, metaById: new Map<string, ConversationMeta>() };
-  try {
-    const lst = fs.lstatSync(dbPath);
-    if (lst.isSymbolicLink() || !lst.isFile()) {
-      return empty;
-    }
-  } catch {
+  if (!isDatabasePathSymlinkFree(dbPath)) {
     return empty;
   }
 
@@ -317,6 +325,7 @@ function queryDatabase(
         conversationId: r.id,
         title: r.title || r.id.slice(0, 8),
         source,
+        ...(sourceLabel ? { sourceLabel } : {}),
         isRunning,
         subagentCount: subagentCountByTopId.get(r.id) ?? 0,
         lastModifiedMs: r.lastModifiedMs,
@@ -353,6 +362,7 @@ function queryDatabase(
 export async function inspectRunningAgents(options: {
   desktopDbCandidates: string[];
   cliDbPath: string;
+  externalSources?: ExternalAgentDbSource[];
   brainDirs?: string[];
   now?: Date;
   maxStaleMs?: number;
@@ -379,14 +389,23 @@ export async function inspectRunningAgents(options: {
   let anyAvailable = false;
   let desktopCount = 0;
   let cliCount = 0;
+  let externalCount = 0;
+  const externalLabelSet = new Set<string>();
   const conversationsById = new Map<string, ConversationMeta>();
 
-  const brainDirs = options.brainDirs ?? [];
+  const brainDirs = Array.from(
+    new Set([
+      ...(options.brainDirs ?? []),
+      ...(options.externalSources ?? []).map((e) => e.brainDir).filter((v): v is string => Boolean(v)),
+    ]),
+  );
 
+  let resolvedDesktopDb: string | null = null;
   for (const desktopDbPath of options.desktopDbCandidates) {
     const res = queryDatabase(sqliteMod.DatabaseSync, desktopDbPath, cutoffMs, 'desktop', brainDirs);
     if (res.ok) {
       anyAvailable = true;
+      resolvedDesktopDb = path.normalize(desktopDbPath);
       desktopCount += res.runningTopLevelCount;
       for (const [id, meta] of res.metaById) {
         const existing = conversationsById.get(id);
@@ -410,13 +429,50 @@ export async function inspectRunningAgents(options: {
     }
   }
 
+  const seenDbs = new Set<string>([path.normalize(options.cliDbPath)]);
+  if (resolvedDesktopDb) seenDbs.add(resolvedDesktopDb);
+  for (const ext of options.externalSources ?? []) {
+    const normDb = path.normalize(ext.dbPath);
+    if (seenDbs.has(normDb)) continue;
+    seenDbs.add(normDb);
+    const extRes = queryDatabase(
+      sqliteMod.DatabaseSync,
+      ext.dbPath,
+      cutoffMs,
+      'external',
+      brainDirs,
+      ext.label,
+    );
+    if (extRes.ok) {
+      anyAvailable = true;
+      externalCount += extRes.runningTopLevelCount;
+      if (extRes.runningTopLevelCount > 0 && ext.label) {
+        externalLabelSet.add(ext.label);
+      }
+      for (const [id, meta] of extRes.metaById) {
+        const existing = conversationsById.get(id);
+        if (!existing || meta.isRunning || (meta.lastModifiedMs ?? 0) > (existing.lastModifiedMs ?? 0)) {
+          conversationsById.set(id, meta);
+        }
+      }
+    }
+  }
+
+  const runningAgents: RunningAgentsPayload = {
+    available: anyAvailable,
+    totalCount: desktopCount + cliCount + externalCount,
+    desktopCount,
+    cliCount,
+  };
+  if (externalCount > 0) {
+    runningAgents.externalCount = externalCount;
+    if (externalLabelSet.size > 0) {
+      runningAgents.externalLabels = Array.from(externalLabelSet);
+    }
+  }
+
   return {
-    runningAgents: {
-      available: anyAvailable,
-      totalCount: desktopCount + cliCount,
-      desktopCount,
-      cliCount,
-    },
+    runningAgents,
     conversationsById,
   };
 }

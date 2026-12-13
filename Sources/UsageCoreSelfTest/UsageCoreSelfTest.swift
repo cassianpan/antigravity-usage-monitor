@@ -2069,6 +2069,8 @@ struct UsageCoreSelfTest {
             check(wFresh?.isRunRate == false && abs((wFresh?.remainingCostUSD ?? 0) - 1920.0) < 0.01, "Fresh week remaining must equal (1 - u) * fullWeek")
             let wStale = UsageAggregator.projectWeek(summary: wsMixed, period: wp, calibratedFullWeekCostUSD: 2400, calibratedFullWeekTokens: 6_000_000_000, officialWeeklyUsedFraction: 0.20, officialQuotaIsStale: true, officialWeeklyResetElapsed: false)
             check(wStale?.isRunRate == false && abs((wStale?.remainingCostUSD ?? 0) - 1950.0) < 0.01, "Stale week remaining must fall back to fullWeek - geminiCostUSD")
+            let wCalibOverride = UsageAggregator.projectWeek(summary: wsMixed, period: wp, calibratedFullWeekCostUSD: 2400, calibratedFullWeekTokens: 6_000_000_000, officialWeeklyUsedFraction: 0.20, officialQuotaIsStale: true, officialWeeklyResetElapsed: false, calibrationWeekGeminiCostUSD: 300.0)
+            check(wCalibOverride?.isRunRate == false && abs((wCalibOverride?.remainingCostUSD ?? 0) - 2100.0) < 0.01, "Stale week remaining must subtract calibrationWeekGeminiCostUSD when excluding external accounts")
             let wRunRate = UsageAggregator.projectWeek(summary: wsMixed, period: wp, calibratedFullWeekCostUSD: nil, calibratedFullWeekTokens: nil, officialWeeklyUsedFraction: nil, officialQuotaIsStale: true, officialWeeklyResetElapsed: false)
             check(wRunRate?.isRunRate == true && abs((wRunRate?.costUSD ?? 0) - 1200.0) < 0.01, "Uncalibrated week must fall back to exact-elapsed run-rate")
         }
@@ -2823,6 +2825,541 @@ struct UsageCoreSelfTest {
                 now: now.addingTimeInterval(5)
             )
             check(r6.toSend.isEmpty, "Re-enabling routing alerts advances watermark and suppresses prior anomalies")
+        }
+
+        runner.runCase("ExternalSourceStore: lifecycle, symlink ancestor rejection, 0600 perms, futureVersion read-only") {
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory
+                .appendingPathComponent("selftest-ext-sources-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tmp) }
+
+            let configURL = tmp.appendingPathComponent("app-support/usage-monitor-sources-v1.json")
+            let defaultDesktopRoot = tmp.appendingPathComponent("default-desktop", isDirectory: true)
+            let defaultCLIRoot = tmp.appendingPathComponent("default-cli", isDirectory: true)
+            try fm.createDirectory(at: defaultDesktopRoot, withIntermediateDirectories: true)
+            try fm.createDirectory(at: defaultCLIRoot, withIntermediateDirectories: true)
+
+            let t3Root = tmp.appendingPathComponent("t3/hash1/antigravity-acp", isDirectory: true)
+            try fm.createDirectory(at: t3Root.appendingPathComponent("brain", isDirectory: true), withIntermediateDirectories: true)
+
+            let store = ExternalSourceStore(
+                fileURL: configURL,
+                excludedDefaultRoots: [defaultDesktopRoot, defaultCLIRoot]
+            )
+            check(store.enabledSources().isEmpty && store.snapshot().sources.isEmpty, "Fresh ExternalSourceStore is empty")
+
+            let fixedNow = ISO8601DateParser.parse("2026-12-13T09:00:00Z")!
+            let discovered = store.registerDiscovered(
+                rootPath: t3Root.path,
+                label: "T3 Code",
+                discoveredBy: "t3code",
+                now: fixedNow
+            )
+            check(discovered?.status == .enabled && discovered?.includeInQuotaCalibration == false,
+                  "Discovered source is silently enabled and excluded from quota calibration by default")
+            check(store.enabledSources().count == 1 && store.enabledSources().first?.label == "T3 Code",
+                  "Silently discovered source appears in enabledSources immediately")
+            check(store.rename(id: discovered?.id ?? "", label: "T3 Code (Work)", now: fixedNow), "Rename discovered source")
+
+            let attrs = try fm.attributesOfItem(atPath: configURL.path)
+            let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+            check((perms & 0o777) == 0o600, "Sources config file must have 0600 permissions")
+
+            let reloaded = ExternalSourceStore(
+                fileURL: configURL,
+                excludedDefaultRoots: [defaultDesktopRoot, defaultCLIRoot]
+            )
+            check(reloaded.enabledSources().count == 1 && reloaded.enabledSources().first?.label == "T3 Code (Work)",
+                  "Reloaded store preserves silently discovered sources")
+
+            let entryId = discovered?.id ?? ""
+            check(reloaded.setQuotaCalibration(id: entryId, included: true, now: fixedNow), "Quota calibration toggles on")
+            check(reloaded.enabledSources().first?.includeInQuotaCalibration == true, "Quota calibration flag updates")
+            check(reloaded.setEnabled(id: entryId, enabled: false, now: fixedNow) && reloaded.enabledSources().isEmpty,
+                  "Disabling source removes it from enabledSources")
+            check(reloaded.registerDiscovered(rootPath: t3Root.path, label: "T3 Code", discoveredBy: "t3code", now: fixedNow) == nil,
+                  "Re-discovering disabled source must not re-enable it")
+
+            let acpRoot = tmp.appendingPathComponent("custom-acp", isDirectory: true)
+            try fm.createDirectory(at: acpRoot.appendingPathComponent("brain", isDirectory: true), withIntermediateDirectories: true)
+            let discovered2 = reloaded.registerDiscovered(rootPath: acpRoot.path, label: "Custom ACP", discoveredBy: "agy-process", now: fixedNow)
+            check(discovered2 != nil && reloaded.remove(id: discovered2?.id ?? "", now: fixedNow),
+                  "Removing discovered source succeeds")
+            check(reloaded.registerDiscovered(rootPath: acpRoot.path, label: "Custom ACP", discoveredBy: "agy-process", now: fixedNow) == nil,
+                  "Removed path suppressed from future silent discovery")
+
+            let manualRes = reloaded.addOrUpdateManual(rootPath: acpRoot.path, label: "Custom ACP", includeInQuotaCalibration: false, now: fixedNow)
+            if case .added(let m) = manualRes {
+                check(m.status == .enabled && m.id == discovered2?.id, "Manual add overrides ignored state and preserves deterministic ID")
+            } else {
+                check(false, "Expected .added from manual add over ignored path")
+            }
+
+            if case .rejected = reloaded.addOrUpdateManual(rootPath: defaultCLIRoot.path, label: "CLI", now: fixedNow) {
+                check(true, "Rejects default CLI root")
+            } else {
+                check(false, "Must reject default CLI root")
+            }
+            if case .rejected = reloaded.addOrUpdateManual(rootPath: "relative/path", label: "Rel", now: fixedNow) {
+                check(true, "Rejects relative path")
+            } else {
+                check(false, "Must reject relative path")
+            }
+
+            let realTarget = tmp.appendingPathComponent("real-target", isDirectory: true)
+            try fm.createDirectory(at: realTarget.appendingPathComponent("nested-acp", isDirectory: true), withIntermediateDirectories: true)
+            let symlinkParent = tmp.appendingPathComponent("sym-parent", isDirectory: true)
+            try fm.createSymbolicLink(at: symlinkParent, withDestinationURL: realTarget)
+            let nestedUnderSym = symlinkParent.appendingPathComponent("nested-acp", isDirectory: true)
+            if case .rejected = reloaded.addOrUpdateManual(rootPath: symlinkParent.path, label: "Sym", now: fixedNow) {
+                check(true, "Rejects direct symlink rootPath")
+            } else {
+                check(false, "Must reject direct symlink rootPath")
+            }
+            if case .rejected = reloaded.addOrUpdateManual(rootPath: nestedUnderSym.path, label: "NestedSym", now: fixedNow) {
+                check(true, "Rejects rootPath with symlinked ancestor")
+            } else {
+                check(false, "Must reject rootPath with symlinked ancestor")
+            }
+
+            let symConfigParent = tmp.appendingPathComponent("sym-config-parent", isDirectory: true)
+            try fm.createSymbolicLink(at: symConfigParent, withDestinationURL: realTarget)
+            let symConfigURL = symConfigParent.appendingPathComponent("sub/usage-monitor-sources-v1.json")
+            let symStore = ExternalSourceStore(fileURL: symConfigURL, excludedDefaultRoots: [])
+            if case .rejected = symStore.addOrUpdateManual(rootPath: t3Root.path, label: "ShouldFail", now: fixedNow) {
+                check(true, "Refuses persisting config under symlinked parent directory")
+            } else {
+                check(false, "Must refuse persisting config under symlinked parent directory")
+            }
+            check(!fm.fileExists(atPath: realTarget.appendingPathComponent("sub/usage-monitor-sources-v1.json").path),
+                  "Config file must never be written through symlinked parent")
+
+            let futureURL = tmp.appendingPathComponent("future-sources.json")
+            let futurePayload = #"{"version":99,"updatedAt":"2026-12-13T09:00:00Z","sources":[],"ignoredPaths":[]}"#
+            try futurePayload.write(to: futureURL, atomically: true, encoding: .utf8)
+            let futureStore = ExternalSourceStore(fileURL: futureURL, excludedDefaultRoots: [])
+            check(futureStore.snapshot().isReadOnlyFutureVersion, "Future version flagged read-only")
+            check(futureStore.registerDiscovered(rootPath: t3Root.path, label: "T3", discoveredBy: "t3code", now: fixedNow) == nil,
+                  "Future version store refuses mutations")
+            let actualFuture = try String(contentsOf: futureURL, encoding: .utf8)
+            check(actualFuture == futurePayload,
+                  "Future version file untouched on disk")
+
+            let corruptURL = tmp.appendingPathComponent("corrupt-sources.json")
+            try "{not valid".write(to: corruptURL, atomically: true, encoding: .utf8)
+            let corruptStore = ExternalSourceStore(fileURL: corruptURL, excludedDefaultRoots: [])
+            _ = corruptStore.addOrUpdateManual(rootPath: t3Root.path, label: "T3", now: fixedNow)
+            let files = try fm.contentsOfDirectory(atPath: tmp.path)
+            check(files.contains { $0.hasPrefix("corrupt-sources.json.corrupt-") && $0.hasSuffix(".bak") },
+                  "Corrupt sources config backed up before rebuild")
+
+            // Temporarily unavailable configured source stays preserved across reload & unrelated mutation
+            let offlineCfgURL = tmp.appendingPathComponent("offline-sources.json")
+            let offlineDirA = tmp.appendingPathComponent("offline-dir-a", isDirectory: true)
+            let offlineDirB = tmp.appendingPathComponent("offline-dir-b", isDirectory: true)
+            try fm.createDirectory(at: offlineDirA, withIntermediateDirectories: true)
+            try fm.createDirectory(at: offlineDirB, withIntermediateDirectories: true)
+            let offlineStore1 = ExternalSourceStore(fileURL: offlineCfgURL, excludedDefaultRoots: [])
+            _ = offlineStore1.addOrUpdateManual(rootPath: offlineDirA.path, label: "Offline Drive", includeInQuotaCalibration: false, now: fixedNow)
+            let resB = offlineStore1.addOrUpdateManual(rootPath: offlineDirB.path, label: "Local B", includeInQuotaCalibration: false, now: fixedNow)
+            guard case .added(let entryB) = resB else { fatalError("Expected added B") }
+
+            try fm.removeItem(at: offlineDirA)
+            let offlineStore2 = ExternalSourceStore(fileURL: offlineCfgURL, excludedDefaultRoots: [])
+            check(offlineStore2.snapshot().sources.contains(where: { $0.label == "Offline Drive" && $0.status == .enabled }),
+                  "Temporarily missing configured directory stays preserved on load")
+            check(offlineStore2.setEnabled(id: entryB.id, enabled: false, now: fixedNow), "Mutating unrelated source succeeds")
+
+            let offlineStore3 = ExternalSourceStore(fileURL: offlineCfgURL, excludedDefaultRoots: [])
+            check(offlineStore3.snapshot().sources.contains(where: { $0.label == "Offline Drive" && $0.status == .enabled }),
+                  "Temporarily missing source survives unrelated persist on disk")
+            try fm.createDirectory(at: offlineDirA, withIntermediateDirectories: true)
+            check(offlineStore3.enabledSources().contains(where: { $0.label == "Offline Drive" }),
+                  "Restored directory resumes enabled scan immediately")
+
+            // 11. Legacy `.pending` entry migrates to `.enabled` on disk immediately, and legacy UUID survives remove + manual re-add
+            let legacyDir = tmp.appendingPathComponent("legacy-uuid-dir", isDirectory: true)
+            try fm.createDirectory(at: legacyDir.appendingPathComponent("brain", isDirectory: true), withIntermediateDirectories: true)
+            let legacyCanon = PathSafety.canonicalSystemPrefixPath(legacyDir.path)!
+            let legacyFileURL = tmp.appendingPathComponent("legacy-sources.json")
+            let legacyRaw = """
+            {"version":1,"updatedAt":"2026-12-13T09:00:00Z","sources":[{"id":"legacy-uuid-999","label":"Legacy T3","rootPath":"\(legacyCanon)","status":"pending","origin":"discovered","discoveredBy":"t3code","includeInQuotaCalibration":false,"createdAt":"2026-12-13T09:00:00Z","updatedAt":"2026-12-13T09:00:00Z"}],"ignoredPaths":[]}
+            """
+            try legacyRaw.write(to: legacyFileURL, atomically: true, encoding: .utf8)
+            let legacyStore = ExternalSourceStore(fileURL: legacyFileURL, excludedDefaultRoots: [])
+            let loadedLegacy = legacyStore.snapshot(now: fixedNow)
+            check(loadedLegacy.sources.first?.status == .enabled, "Legacy pending entry promotes to enabled")
+            let rawAfterLoad = try String(contentsOf: legacyFileURL, encoding: .utf8)
+            check(!rawAfterLoad.contains("\"pending\"") && rawAfterLoad.contains("\"enabled\""),
+                  "Pending->enabled migration must persist immediately to shared config JSON")
+
+            check(legacyStore.remove(id: "legacy-uuid-999", suppressRediscovery: true, now: fixedNow),
+                  "Removes legacy UUID source")
+            let restoredLegacyRes = legacyStore.addOrUpdateManual(
+                rootPath: legacyDir.path,
+                label: "Legacy T3",
+                includeInQuotaCalibration: false,
+                now: fixedNow
+            )
+            if case .added(let restoredLegacy) = restoredLegacyRes {
+                check(restoredLegacy.id == "legacy-uuid-999",
+                      "Manually re-adding removed legacy UUID root preserves original ID for archived attribution")
+            } else {
+                check(false, "Expected .added when re-adding removed legacy UUID root")
+            }
+        }
+
+        runner.runCase("ExternalSourceDiscovery: agy CLI argument parsing, 4-state preflight, limits, and T3 Code probe") {
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory
+                .appendingPathComponent("selftest-discovery-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tmp) }
+
+            let home = tmp.appendingPathComponent("home", isDirectory: true)
+            try fm.createDirectory(at: home, withIntermediateDirectories: true)
+            let defaultCLI = PathSafety.canonicalSystemPrefixPath(home.appendingPathComponent(".gemini/antigravity-cli").path)!
+            let defaultDesktop = PathSafety.canonicalSystemPrefixPath(home.appendingPathComponent(".gemini/antigravity").path)!
+
+            // 1. CLI argument parsing edge cases
+            let t3Data = ExternalSourceDiscovery.parseAgyArguments(
+                ["/usr/local/bin/agy", "acp", "--gemini-dir", "/Users/alice/.t3/userdata/providers/antigravity/h1", "--app-data-dir=antigravity-acp"],
+                homeDirectory: "/Users/alice",
+                excludedDefaultRoots: [defaultCLI, defaultDesktop]
+            )
+            check(t3Data?.rootPath == "/Users/alice/.t3/userdata/providers/antigravity/h1/antigravity-acp" && t3Data?.label == "T3 Code",
+                  "Parses T3 Code --gemini-dir and --app-data-dir=...")
+
+            // Relative --gemini-dir resolves against homeDirectory, spaces preserved, last duplicate flag wins, -- stops flags
+            let spaceArgs = [
+                "agy", "acp",
+                "--gemini-dir", "./old-gem",
+                "--gemini-dir", "./my space gem",
+                "--app-data-dir", "acp sub",
+                "--",
+                "--gemini-dir", "/should-ignore-after-dashdash",
+            ]
+            let relParsed = ExternalSourceDiscovery.parseAgyArguments(
+                spaceArgs,
+                homeDirectory: home.path,
+                excludedDefaultRoots: [defaultCLI, defaultDesktop]
+            )
+            let expectedRel = PathSafety.canonicalSystemPrefixPath(home.appendingPathComponent("my space gem/acp sub").path)
+            check(relParsed?.rootPath == expectedRel,
+                  "Resolves relative --gemini-dir under homeDirectory, keeps last duplicate, stops at --")
+
+            // Default ~/.gemini/antigravity-cli must be excluded (returns nil)
+            let defaultParsed = ExternalSourceDiscovery.parseAgyArguments(
+                ["agy", "acp", "--gemini-dir", ".gemini", "--app-data-dir", "antigravity-cli"],
+                homeDirectory: home.path,
+                excludedDefaultRoots: [defaultCLI, defaultDesktop]
+            )
+            check(defaultParsed == nil, "Default CLI dir must be excluded")
+
+            // Empty flag value or silent-sync probe must be rejected
+            let emptyParsed = ExternalSourceDiscovery.parseAgyArguments(
+                ["agy", "acp", "--gemini-dir", ""],
+                homeDirectory: home.path,
+                excludedDefaultRoots: [defaultCLI, defaultDesktop]
+            )
+            check(emptyParsed == nil, "Empty --gemini-dir must be rejected without guessing")
+
+            let probeParsed = ExternalSourceDiscovery.parseAgyArguments(
+                ["agy", "--settings", "/tmp/agy-silent-sync-123/settings.json"],
+                homeDirectory: home.path,
+                excludedDefaultRoots: [defaultCLI, defaultDesktop]
+            )
+            check(probeParsed == nil, "Silent sync probe args must be ignored")
+
+            // 2. 4-state directory preflight
+            // 2a. Empty valid T3 Code layout (brain + conversation_summaries.db, 0 transcripts)
+            let t3EmptyRoot = home.appendingPathComponent(".t3/userdata/providers/antigravity/hash-empty/antigravity-acp", isDirectory: true)
+            try fm.createDirectory(at: t3EmptyRoot.appendingPathComponent("brain", isDirectory: true), withIntermediateDirectories: true)
+            try fm.createDirectory(at: t3EmptyRoot.appendingPathComponent("conversations", isDirectory: true), withIntermediateDirectories: true)
+            try Data().write(to: t3EmptyRoot.appendingPathComponent("conversation_summaries.db"))
+
+            let emptyInsp = ExternalSourceDiscovery.inspectDirectory(atPath: t3EmptyRoot.path)
+            if case .foundEmptyStructure(let candidates, let hitLimit) = emptyInsp {
+                check(candidates.count == 1 && candidates[0].transcriptCount == 0 && !hitLimit,
+                      "Empty T3 layout must report .foundEmptyStructure")
+            } else {
+                check(false, "Expected .foundEmptyStructure for empty T3 dir")
+            }
+
+            // 2b. Selecting .../brain directly must lift to parent root and report .foundWithData when transcripts exist
+            let t3RichRoot = home.appendingPathComponent(".t3/userdata/providers/antigravity/hash-rich/antigravity-acp", isDirectory: true)
+            let richLogs = t3RichRoot.appendingPathComponent("brain/conv-1/.system_generated/logs", isDirectory: true)
+            try fm.createDirectory(at: richLogs, withIntermediateDirectories: true)
+            try fm.createDirectory(at: t3RichRoot.appendingPathComponent("conversations", isDirectory: true), withIntermediateDirectories: true)
+            try "{\"created_at\":\"2026-12-13T09:00:00Z\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":10,\"output_tokens\":5}\n"
+                .write(to: richLogs.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+
+            let liftedInsp = ExternalSourceDiscovery.inspectDirectory(atPath: t3RichRoot.appendingPathComponent("brain").path)
+            if case .foundWithData(let candidates, _) = liftedInsp {
+                let canonRich = PathSafety.canonicalSystemPrefixPath(t3RichRoot.path)
+                check(candidates.count == 1 && candidates[0].rootPath == canonRich && candidates[0].transcriptCount == 1,
+                      "Selecting brain subdir lifts to parent root and reports transcriptCount == 1")
+            } else {
+                check(false, "Expected .foundWithData when selecting brain dir directly")
+            }
+
+            // 2c. Random directory (even containing an unrelated folder named `brain`) must report .notDataDirectory
+            let fakeDir = tmp.appendingPathComponent("unrelated-project", isDirectory: true)
+            try fm.createDirectory(at: fakeDir.appendingPathComponent("brain/notes", isDirectory: true), withIntermediateDirectories: true)
+            if case .notDataDirectory = ExternalSourceDiscovery.inspectDirectory(atPath: fakeDir.path) {
+                check(true, "Unrelated dir with empty brain folder returns .notDataDirectory")
+            } else {
+                check(false, "Expected .notDataDirectory for unrelated dir")
+            }
+
+            // 2d. Depth / entry limit must report .scanLimitReached instead of .notDataDirectory
+            let deepDir = tmp.appendingPathComponent("too-deep", isDirectory: true)
+            let level5 = deepDir.appendingPathComponent("l1/l2/l3/l4/l5/antigravity-acp", isDirectory: true)
+            try fm.createDirectory(at: level5.appendingPathComponent("brain/c1/.system_generated/logs", isDirectory: true), withIntermediateDirectories: true)
+            try "{\"created_at\":\"2026-12-13T09:00:00Z\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":10,\"output_tokens\":5}\n"
+                .write(to: level5.appendingPathComponent("brain/c1/.system_generated/logs/transcript.jsonl"), atomically: true, encoding: .utf8)
+            if case .scanLimitReached = ExternalSourceDiscovery.inspectDirectory(atPath: deepDir.path, maxDepth: 4, maxVisitedDirectories: 300) {
+                check(true, "Exceeding depth 4 without match returns .scanLimitReached")
+            } else {
+                check(false, "Expected .scanLimitReached when target is deeper than maxDepth")
+            }
+
+            // 2e. Symlinked intermediate directory inside picked root must not be traversed
+            let secretHost = tmp.appendingPathComponent("secret-host", isDirectory: true)
+            let secretLogs = secretHost.appendingPathComponent("antigravity-acp/brain/c-sec/.system_generated/logs", isDirectory: true)
+            try fm.createDirectory(at: secretLogs, withIntermediateDirectories: true)
+            try "{\"created_at\":\"2026-12-13T09:00:00Z\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":10,\"output_tokens\":5}\n"
+                .write(to: secretLogs.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+            let safeContainer = tmp.appendingPathComponent("safe-container", isDirectory: true)
+            try fm.createDirectory(at: safeContainer, withIntermediateDirectories: true)
+            try fm.createSymbolicLink(at: safeContainer.appendingPathComponent("linked-child"), withDestinationURL: secretHost)
+            if case .notDataDirectory = ExternalSourceDiscovery.inspectDirectory(atPath: safeContainer.path) {
+                check(true, "Symlinked child directory skipped during inspection")
+            } else {
+                check(false, "Symlinked child directory must not be traversed")
+            }
+
+            // 3. T3 Code known-tool discovery finds both hash-empty and hash-rich, skipping symlinks
+            let discovered = ExternalSourceDiscovery.discoverKnownSources(
+                homeDirectory: home.path,
+                excludedDefaultPaths: [defaultCLI, defaultDesktop]
+            )
+            check(discovered.count == 2, "Discovers both empty and data-bearing T3 Code ACP directories")
+            check(discovered.allSatisfy { $0.label == "T3 Code" && $0.discoveredBy == "t3code" },
+                  "Labels T3 Code discoveries cleanly")
+        }
+
+        runner.runCase("TranscriptIndex multi-source: zero pre-confirm ledger writes, empty->populated T3, symlink intermediate skip, calibration isolation, stale gen guard") {
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory
+                .appendingPathComponent("selftest-multisource-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tmp) }
+
+            let desktopRoot = tmp.appendingPathComponent("desktop", isDirectory: true)
+            let desktopBrain = desktopRoot.appendingPathComponent("brain", isDirectory: true)
+            let desktopConvLogs = desktopBrain.appendingPathComponent("desk-1/.system_generated/logs", isDirectory: true)
+            try fm.createDirectory(at: desktopConvLogs, withIntermediateDirectories: true)
+            try "{\"created_at\":\"2026-12-13T08:00:00Z\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":100000,\"cache_read_tokens\":0,\"output_tokens\":1000}\n"
+                .write(to: desktopConvLogs.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+
+            let t3Root = tmp.appendingPathComponent("t3/hash/antigravity-acp", isDirectory: true)
+            let t3Brain = t3Root.appendingPathComponent("brain", isDirectory: true)
+            let t3Convs = t3Root.appendingPathComponent("conversations", isDirectory: true)
+            try fm.createDirectory(at: t3Brain, withIntermediateDirectories: true)
+            try fm.createDirectory(at: t3Convs, withIntermediateDirectories: true)
+
+            let sourcesConfigURL = tmp.appendingPathComponent("app-support/usage-monitor-sources-v1.json")
+            let ledgerURL = tmp.appendingPathComponent("app-support/usage-monitor-ledger-v1.json")
+            let sourceStore = ExternalSourceStore(
+                fileURL: sourcesConfigURL,
+                excludedDefaultRoots: [desktopRoot]
+            )
+
+            let defaultSrc = TranscriptSource(
+                brainDirectory: desktopBrain,
+                conversationsDirectory: nil,
+                sourceId: "desktop",
+                sourceKind: .desktop,
+                displayLabel: nil,
+                includeInQuotaCalibration: true
+            )
+
+            // 1. Register T3 Code silently as enabled (initially empty, includeInQuotaCalibration = false)
+            let discoveredT3 = sourceStore.registerDiscovered(rootPath: t3Root.path, label: "T3 Code", discoveredBy: "t3code")!
+            let index = TranscriptIndex(sources: [defaultSrc], ledgerURL: ledgerURL)
+            let beforeRes = index.refreshDetailed()!
+            check(beforeRes.records.count == 1 && beforeRes.records.first?.conversationId == "desk-1",
+                  "Initial scan contains desktop record")
+            index.flushLedger()
+
+            let updatedGen = index.updateSources([defaultSrc] + sourceStore.enabledSources().map { $0.toTranscriptSource() })
+            check(updatedGen > beforeRes.sourceGeneration, "updateSources increments sourceGeneration")
+
+            let emptyPass = index.refreshDetailed()!
+            check(emptyPass.records.count == 1, "Empty silently enabled T3 Code dir yields only existing desktop record initially")
+
+            // Stale generation guard: expectedSourceGeneration mismatch must abort without reading/writing
+            let staleAttempt = index.refreshDetailed(expectedSourceGeneration: beforeRes.sourceGeneration)
+            check(staleAttempt == nil, "Stale sourceGeneration refresh must return nil")
+
+            // Write T3 conversation later (simulating first prompt in previously empty T3 dir) + symlinked sibling intermediate dir
+            let t3Logs = t3Brain.appendingPathComponent("t3-conv-1/.system_generated/logs", isDirectory: true)
+            try fm.createDirectory(at: t3Logs, withIntermediateDirectories: true)
+            try "{\"created_at\":\"2026-12-13T09:00:00Z\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":500000,\"cache_read_tokens\":0,\"output_tokens\":2000}\n"
+                .write(to: t3Logs.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+
+            // Intermediate symlink inside brain/<cid>/.system_generated -> must be skipped
+            let secretDir = tmp.appendingPathComponent("secret-logs", isDirectory: true)
+            try fm.createDirectory(at: secretDir, withIntermediateDirectories: true)
+            try "{\"created_at\":\"2026-12-13T09:05:00Z\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":9999999,\"cache_read_tokens\":0,\"output_tokens\":1}\n"
+                .write(to: secretDir.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+            let symConv = t3Brain.appendingPathComponent("t3-sym", isDirectory: true)
+            try fm.createDirectory(at: symConv, withIntermediateDirectories: true)
+            try fm.createSymbolicLink(at: symConv.appendingPathComponent(".system_generated"), withDestinationURL: tmp)
+            // Also symlink logs directly
+            let symConv2 = t3Brain.appendingPathComponent("t3-sym2/.system_generated", isDirectory: true)
+            try fm.createDirectory(at: symConv2, withIntermediateDirectories: true)
+            try fm.createSymbolicLink(at: symConv2.appendingPathComponent("logs"), withDestinationURL: secretDir)
+
+            let populatedPass = index.refreshDetailed()!
+            check(populatedPass.records.count == 2,
+                  "Populated T3 dir picked up automatically while symlinked intermediate dirs skipped")
+            check(populatedPass.sourcesByConversationId["t3-conv-1"]?.kind == .external
+                  && populatedPass.sourcesByConversationId["t3-conv-1"]?.label == "T3 Code",
+                  "Attribution preserves external source kind and T3 Code label")
+            check(populatedPass.calibrationEligibleRecords.count == 1
+                  && populatedPass.calibrationEligibleRecords.first?.conversationId == "desk-1",
+                  "External source with includeInQuotaCalibration=false excluded from calibrationEligibleRecords even for same model")
+
+            // 3. Disable T3 source and delete T3 folder from disk: excluded immediately from stats/calibration, while ledger retains backup so re-enabling restores it
+            index.flushLedger()
+            check(sourceStore.setEnabled(id: discoveredT3.id, enabled: false), "Disable T3 source")
+            try fm.removeItem(at: t3Brain.appendingPathComponent("t3-conv-1"))
+            let reloadedIndex = TranscriptIndex(
+                sources: [defaultSrc] + sourceStore.enabledSources().map { $0.toTranscriptSource() },
+                ledgerURL: ledgerURL
+            )
+            let afterDisable = reloadedIndex.refreshDetailed()!
+            check(afterDisable.records.count == 1 && afterDisable.records.first?.conversationId == "desk-1",
+                  "Disabled external source records immediately excluded from totals and session list")
+            check(afterDisable.calibrationEligibleRecords.count == 1
+                  && afterDisable.calibrationEligibleRecords.first?.conversationId == "desk-1",
+                  "Disabled external records excluded from quota calibration")
+            check(afterDisable.sourcesByConversationId["t3-conv-1"] == nil,
+                  "Disabled external source omitted from active attribution")
+
+            // Re-enabling recovers archived external records from UsageLedger without rescanning deleted disk folder
+            check(sourceStore.setEnabled(id: discoveredT3.id, enabled: true), "Re-enable T3 source")
+            _ = reloadedIndex.updateSources([defaultSrc] + sourceStore.enabledSources().map { $0.toTranscriptSource() })
+            let afterReenable = reloadedIndex.refreshDetailed()!
+            check(afterReenable.records.count == 2,
+                  "Re-enabling external source restores archived records from UsageLedger")
+            check(afterReenable.sourcesByConversationId["t3-conv-1"]?.kind == .external
+                  && afterReenable.sourcesByConversationId["t3-conv-1"]?.label == "T3 Code",
+                  "Re-enabled external source restores attribution and label")
+
+            // Replacing an active external root with a symlink at runtime must immediately exclude archived records
+            try fm.removeItem(at: t3Root)
+            try fm.createSymbolicLink(at: t3Root, withDestinationURL: secretDir)
+            let afterSymlink = reloadedIndex.refreshDetailed()!
+            check(afterSymlink.records.count == 1 && afterSymlink.records.first?.conversationId == "desk-1",
+                  "Runtime symlink replacement excludes archived external records immediately without restart")
+            check(afterSymlink.sourcesByConversationId["t3-conv-1"] == nil,
+                  "Runtime symlink replacement hides attribution for unsafe root")
+        }
+
+        runner.runCase("RunningAgentDetector multi-source: per-source process liveness isolation, sourceLabel, and external topology") {
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory
+                .appendingPathComponent("selftest-ext-agents-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tmp) }
+
+            let desktopDB = tmp.appendingPathComponent("desktop/conversation_summaries.db")
+            let cliDB = tmp.appendingPathComponent("cli/conversation_summaries.db")
+            let t3DB = tmp.appendingPathComponent("t3/antigravity-acp/conversation_summaries.db")
+            let t3Brain = tmp.appendingPathComponent("t3/antigravity-acp/brain", isDirectory: true)
+            try fm.createDirectory(at: desktopDB.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.createDirectory(at: cliDB.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.createDirectory(at: t3DB.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.createDirectory(at: t3Brain, withIntermediateDirectories: true)
+
+            func createSummaryDB(at url: URL, rows: [(id: String, title: String, status: String, depth: Int, parent: String, agent: String, mtime: String)]) throws {
+                var db: OpaquePointer?
+                guard sqlite3_open(url.path, &db) == SQLITE_OK, let db else { return }
+                defer { sqlite3_close(db) }
+                let ddl = """
+                CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    status TEXT,
+                    killed INTEGER,
+                    nesting_depth INTEGER,
+                    parent_conversation_id TEXT,
+                    agent_name TEXT,
+                    last_modified_time TEXT
+                );
+                """
+                sqlite3_exec(db, ddl, nil, nil, nil)
+                for r in rows {
+                    let sql = "INSERT INTO conversation_summaries VALUES ('\(r.id)', '\(r.title)', '\(r.status)', 0, \(r.depth), '\(r.parent)', '\(r.agent)', '\(r.mtime)');"
+                    sqlite3_exec(db, sql, nil, nil, nil)
+                }
+            }
+
+            try createSummaryDB(at: cliDB, rows: [
+                ("cli-root", "Default CLI Task", "CASCADE_RUN_STATUS_RUNNING", 0, "", "", "2026-12-13 09:50:00.000+00:00"),
+            ])
+            try createSummaryDB(at: t3DB, rows: [
+                ("t3-root", "T3 Code Feature", "CASCADE_RUN_STATUS_RUNNING", 0, "", "", "2026-12-13 09:52:00.000+00:00"),
+                ("t3-sub", "Researcher", "CASCADE_RUN_STATUS_RUNNING", 1, "t3-root", "research", "2026-12-13 09:53:00.000+00:00"),
+            ])
+
+            let now = RunningAgentDetector.parseSQLiteTimestamp("2026-12-13 09:55:00.000+00:00")!
+            let detector = RunningAgentDetector(desktopDatabaseURL: desktopDB, cliDatabaseURL: cliDB)
+
+            // 1. T3 ACP alive, default CLI dead -> only T3 agent shown, default CLI agent must NOT leak as alive
+            let extSpec = ExternalAgentDatabaseSpec(
+                sourceId: "ext-t3",
+                label: "T3 Code",
+                databaseURL: t3DB,
+                processAlive: true
+            )
+            let summary1 = detector.detect(
+                desktopProcessAlive: false,
+                cliProcessAlive: false,
+                externalSources: [extSpec],
+                now: now
+            )
+            check(summary1.desktopCount == 0 && summary1.cliCount == 0 && summary1.externalCount == 1 && summary1.totalCount == 1,
+                  "Only alive external source reports running agents")
+            check(summary1.externalAgents.first?.sourceId == "ext-t3"
+                  && summary1.externalAgents.first?.sourceLabel == "T3 Code"
+                  && summary1.externalAgents.first?.subagentCount == 1,
+                  "External agent preserves sourceId, sourceLabel, and subagentCount")
+
+            // 2. T3 ACP exits while default CLI becomes alive -> T3 clears immediately, CLI appears
+            let extDead = ExternalAgentDatabaseSpec(
+                sourceId: "ext-t3",
+                label: "T3 Code",
+                databaseURL: t3DB,
+                processAlive: false
+            )
+            let summary2 = detector.detect(
+                desktopProcessAlive: false,
+                cliProcessAlive: true,
+                externalSources: [extDead],
+                now: now
+            )
+            check(summary2.externalCount == 0 && summary2.cliCount == 1 && summary2.totalCount == 1,
+                  "Dead external ACP clears immediately even when default CLI process is alive")
+
+            // 3. Topology includes external DB
+            let topo = detector.loadTopology(brainDirectories: [t3Brain], additionalDatabaseURLs: [t3DB])
+            check(topo["t3-sub"]?.mode == .subagent && topo["t3-sub"]?.rootConversationId == "t3-root",
+                  "loadTopology classifies subagent hierarchy from external conversation_summaries.db")
         }
 
         print("Summary: \(runner.passed) assertions passed, \(runner.failed) failed.")

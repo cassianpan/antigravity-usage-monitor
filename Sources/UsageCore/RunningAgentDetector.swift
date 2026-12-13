@@ -6,12 +6,29 @@ import Synchronization
 public enum RunningAgentSource: String, Sendable, Equatable {
     case desktop
     case cli
+    case external
+}
+
+public struct ExternalAgentDatabaseSpec: Sendable, Equatable {
+    public let sourceId: String
+    public let label: String
+    public let databaseURL: URL
+    public let processAlive: Bool
+
+    public init(sourceId: String, label: String, databaseURL: URL, processAlive: Bool) {
+        self.sourceId = sourceId
+        self.label = label
+        self.databaseURL = databaseURL
+        self.processAlive = processAlive
+    }
 }
 
 public struct RunningAgentInfo: Sendable, Equatable, Identifiable {
     public let id: String
     public let title: String
     public let source: RunningAgentSource
+    public let sourceId: String?
+    public let sourceLabel: String?
     public let subagentCount: Int
     public let lastModifiedAt: Date?
 
@@ -19,12 +36,16 @@ public struct RunningAgentInfo: Sendable, Equatable, Identifiable {
         id: String,
         title: String,
         source: RunningAgentSource,
+        sourceId: String? = nil,
+        sourceLabel: String? = nil,
         subagentCount: Int = 0,
         lastModifiedAt: Date? = nil
     ) {
         self.id = id
         self.title = title
         self.source = source
+        self.sourceId = sourceId
+        self.sourceLabel = sourceLabel
         self.subagentCount = subagentCount
         self.lastModifiedAt = lastModifiedAt
     }
@@ -33,20 +54,27 @@ public struct RunningAgentInfo: Sendable, Equatable, Identifiable {
 public struct RunningAgentSummary: Sendable, Equatable {
     public let desktopAgents: [RunningAgentInfo]
     public let cliAgents: [RunningAgentInfo]
+    public let externalAgents: [RunningAgentInfo]
 
-    public init(desktopAgents: [RunningAgentInfo], cliAgents: [RunningAgentInfo]) {
+    public init(
+        desktopAgents: [RunningAgentInfo],
+        cliAgents: [RunningAgentInfo],
+        externalAgents: [RunningAgentInfo] = []
+    ) {
         self.desktopAgents = desktopAgents
         self.cliAgents = cliAgents
+        self.externalAgents = externalAgents
     }
 
-    public static let empty = RunningAgentSummary(desktopAgents: [], cliAgents: [])
+    public static let empty = RunningAgentSummary(desktopAgents: [], cliAgents: [], externalAgents: [])
 
     public var desktopCount: Int { desktopAgents.count }
     public var cliCount: Int { cliAgents.count }
-    public var totalCount: Int { desktopAgents.count + cliAgents.count }
+    public var externalCount: Int { externalAgents.count }
+    public var totalCount: Int { desktopAgents.count + cliAgents.count + externalAgents.count }
 
     public var allAgents: [RunningAgentInfo] {
-        (desktopAgents + cliAgents).sorted { lhs, rhs in
+        (desktopAgents + cliAgents + externalAgents).sorted { lhs, rhs in
             let l = lhs.lastModifiedAt ?? .distantPast
             let r = rhs.lastModifiedAt ?? .distantPast
             if l != r { return l > r }
@@ -110,12 +138,15 @@ public struct RunningAgentDetector: Sendable {
     public func detect(
         desktopProcessAlive: Bool,
         cliProcessAlive: Bool,
+        externalSources: [ExternalAgentDatabaseSpec] = [],
         now: Date = Date(),
         maxStaleSeconds: TimeInterval = 6 * 3600
     ) -> RunningAgentSummary {
         let desktop = detectSource(
             at: desktopDatabaseURL,
             source: .desktop,
+            sourceId: "desktop",
+            sourceLabel: nil,
             processAlive: desktopProcessAlive,
             now: now,
             maxStaleSeconds: maxStaleSeconds
@@ -123,19 +154,53 @@ public struct RunningAgentDetector: Sendable {
         let cli = detectSource(
             at: cliDatabaseURL,
             source: .cli,
+            sourceId: "cli",
+            sourceLabel: nil,
             processAlive: cliProcessAlive,
             now: now,
             maxStaleSeconds: maxStaleSeconds
         )
-        return RunningAgentSummary(desktopAgents: desktop, cliAgents: cli)
+
+        var external: [RunningAgentInfo] = []
+        var seenDBs = Set<String>([
+            PathSafety.canonicalSystemPrefixPath(desktopDatabaseURL.path) ?? desktopDatabaseURL.standardizedFileURL.path,
+            PathSafety.canonicalSystemPrefixPath(cliDatabaseURL.path) ?? cliDatabaseURL.standardizedFileURL.path,
+        ])
+        for spec in externalSources {
+            let canon = PathSafety.canonicalSystemPrefixPath(spec.databaseURL.path) ?? spec.databaseURL.standardizedFileURL.path
+            guard seenDBs.insert(canon).inserted else { continue }
+            let agents = detectSource(
+                at: spec.databaseURL,
+                source: .external,
+                sourceId: spec.sourceId,
+                sourceLabel: spec.label,
+                processAlive: spec.processAlive,
+                now: now,
+                maxStaleSeconds: maxStaleSeconds
+            )
+            external.append(contentsOf: agents)
+        }
+
+        return RunningAgentSummary(desktopAgents: desktop, cliAgents: cli, externalAgents: external)
     }
 
-    /// Loads read-only parent/child collaboration topology from desktop & CLI `conversation_summaries.db`
+    /// Loads read-only parent/child collaboration topology from desktop, CLI, and external `conversation_summaries.db`
     /// combined with `.system_generated/swarm/swarm.json` regular-file markers under `brainDirectories`.
     /// Reads only IDs, nesting depth, and `agent_name` — never prompts, previews, or message content.
-    public func loadTopology(brainDirectories: [URL]) -> [String: ConversationTopologyNode] {
+    public func loadTopology(
+        brainDirectories: [URL],
+        additionalDatabaseURLs: [URL] = []
+    ) -> [String: ConversationTopologyNode] {
         var rowsById: [String: RawTopologyRow] = [:]
-        for dbURL in [desktopDatabaseURL, cliDatabaseURL] {
+        var dbURLs: [URL] = []
+        var seenDBPaths = Set<String>()
+        for url in [desktopDatabaseURL, cliDatabaseURL] + additionalDatabaseURLs {
+            let key = PathSafety.canonicalSystemPrefixPath(url.path) ?? url.standardizedFileURL.path
+            if seenDBPaths.insert(key).inserted {
+                dbURLs.append(url)
+            }
+        }
+        for dbURL in dbURLs {
             for row in queryTopologyRows(at: dbURL) {
                 if rowsById[row.conversationId] == nil {
                     rowsById[row.conversationId] = row
@@ -158,8 +223,7 @@ public struct RunningAgentDetector: Sendable {
                     .appendingPathComponent(cid, isDirectory: true)
                     .appendingPathComponent(".system_generated/swarm/swarm.json", isDirectory: false)
                     .path
-                var st = stat()
-                if lstat(markerPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG {
+                if PathSafety.isRegularFileSymlinkFree(atPath: markerPath) {
                     swarmCoordinatorIds.insert(cid)
                     break
                 }
@@ -173,8 +237,7 @@ public struct RunningAgentDetector: Sendable {
     }
 
     private func queryTopologyRows(at url: URL) -> [RawTopologyRow] {
-        var st = stat()
-        guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+        guard PathSafety.isDatabasePathSymlinkFree(atPath: url.path) else {
             return []
         }
 
@@ -241,6 +304,8 @@ public struct RunningAgentDetector: Sendable {
     private func detectSource(
         at url: URL,
         source: RunningAgentSource,
+        sourceId: String,
+        sourceLabel: String?,
         processAlive: Bool,
         now: Date,
         maxStaleSeconds: TimeInterval
@@ -251,13 +316,24 @@ public struct RunningAgentDetector: Sendable {
         }
 
         let cutoff = now.addingTimeInterval(-maxStaleSeconds)
-        switch queryRunningAgents(at: url, source: source, cutoff: cutoff) {
+        switch queryRunningAgents(at: url, source: source, sourceId: sourceId, sourceLabel: sourceLabel, cutoff: cutoff) {
         case .success(let agents):
             cache.set(agents, for: url.path)
             return agents
         case .busy:
-            // Preserve last known non-stale agents when SQLite is momentarily locked by writer.
-            return cache.get(for: url.path, cutoff: cutoff)
+            // Preserve last known non-stale agents when SQLite is momentarily locked by writer,
+            // refreshing `sourceLabel` so renames take effect immediately.
+            return cache.get(for: url.path, cutoff: cutoff).map { cached in
+                RunningAgentInfo(
+                    id: cached.id,
+                    title: cached.title,
+                    source: cached.source,
+                    sourceId: sourceId,
+                    sourceLabel: sourceLabel,
+                    subagentCount: cached.subagentCount,
+                    lastModifiedAt: cached.lastModifiedAt
+                )
+            }
         case .unavailable:
             cache.clear(for: url.path)
             return []
@@ -275,10 +351,11 @@ public struct RunningAgentDetector: Sendable {
     private func queryRunningAgents(
         at url: URL,
         source: RunningAgentSource,
+        sourceId: String,
+        sourceLabel: String?,
         cutoff: Date
     ) -> QueryOutcome {
-        var st = stat()
-        guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+        guard PathSafety.isDatabasePathSymlinkFree(atPath: url.path) else {
             return .unavailable
         }
 
@@ -370,6 +447,8 @@ public struct RunningAgentDetector: Sendable {
                 id: row.id,
                 title: row.title.isEmpty ? String(row.id.prefix(8)) : row.title,
                 source: source,
+                sourceId: sourceId,
+                sourceLabel: sourceLabel,
                 subagentCount: subagentCountByTopId[row.id] ?? 0,
                 lastModifiedAt: row.lastModifiedAt
             )

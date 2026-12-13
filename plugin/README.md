@@ -111,6 +111,41 @@ antigravity-usage-monitor/
 
 ---
 
+## 外部扫描源与跨平台目录配置（T3 Code / 隔离 `agy` 目录）
+
+插件除默认扫描 Antigravity 桌面端与 `agy` CLI 数据目录外，还支持统计第三方工具（如 **T3 Code**）使用 `--gemini-dir` / `--app-data-dir` 产生的隔离目录：
+
+- **macOS 自动同步**：菜单栏客户端静默加入或手动添加的目录保存在 `~/Library/Application Support/AntigravityUsageMonitor/usage-monitor-sources-v1.json`，插件会在刷新时按文件与目录状态自动热加载其中已启用的来源；在客户端关闭或移除来源后，插件端也会同步停止扫描并在统计和会话列表中剔除该来源。
+- **环境变量 `AUM_EXTRA_DATA_DIRS`（跨平台 / CI / 快速覆盖）**：在 `mcp_config.json` 或启动环境中传入额外数据根目录列表（macOS / Linux 使用 `:` 分隔，Windows 使用 `;` 分隔，支持多路径与 UNC 路径）：
+  - 传入根目录应包含 `brain/`（例如 `~/.t3/userdata/providers/antigravity/<hash>/antigravity-acp`）。
+  - 通过环境变量显式传入的目录会在当次运行直接生效，即使设置了 `AUM_BRAIN_DIR` 做测试隔离也不会被屏蔽。
+- **插件本地配置文件（Windows / Linux / 无菜单栏客户端）**：可在 `${PLUGIN_DATA}/usage-monitor-sources-v1.json` 写入标准版本化配置：
+
+```json
+{
+  "version": 1,
+  "updatedAt": "2026-12-13T10:00:00Z",
+  "sources": [
+    {
+      "id": "ext-t3-1",
+      "label": "T3 Code",
+      "rootPath": "/Users/alice/.t3/userdata/providers/antigravity/<hash>/antigravity-acp",
+      "status": "enabled",
+      "origin": "discovered",
+      "discoveredBy": "t3code",
+      "includeInQuotaCalibration": false,
+      "createdAt": "2026-12-13T10:00:00Z",
+      "updatedAt": "2026-12-13T10:00:00Z"
+    }
+  ],
+  "ignoredPaths": []
+}
+```
+
+> 安全说明：插件会逐段校验所有外部数据目录、子目录与 SQLite 数据库文件，遇到符号链接或目录联接时直接跳过，不读取任何越权目标。
+
+---
+
 ## 本地开发与验证
 
 ```bash

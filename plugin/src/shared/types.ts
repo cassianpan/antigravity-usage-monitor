@@ -21,7 +21,7 @@ export type CollapsibleSectionId =
 
 export type BillingDaySource = 'mac_app' | 'plugin';
 
-export type SessionSource = 'desktop' | 'cli';
+export type SessionSource = 'desktop' | 'cli' | 'external';
 
 export type ThinkingAccountingState = 'positive' | 'explicit_zero' | 'unknown';
 
@@ -330,6 +330,7 @@ export interface SessionUsageItem {
   shortId: string;
   title: string;
   source?: SessionSource;
+  sourceLabel?: string;
   primaryModel: string;
   displayModel: string;
   estimatedCostUSD: number;
@@ -372,6 +373,8 @@ export interface RunningAgentsPayload {
   totalCount: number;
   desktopCount: number;
   cliCount: number;
+  externalCount?: number;
+  externalLabels?: string[];
 }
 
 export interface DashboardPayload {

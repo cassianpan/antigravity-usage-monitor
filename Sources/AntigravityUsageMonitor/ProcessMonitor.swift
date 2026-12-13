@@ -11,6 +11,10 @@ struct RunningProcessInfo: Identifiable, Sendable, Equatable {
     let tty: String?
     let isDetached: Bool
     let memoryBytes: Int64
+    let isolatedDataRoot: String?
+    let isolatedSourceLabel: String?
+    let startSec: UInt64
+    let startUsec: UInt64
 
     init(
         id: Int32,
@@ -20,7 +24,11 @@ struct RunningProcessInfo: Identifiable, Sendable, Equatable {
         kind: String,
         tty: String? = nil,
         isDetached: Bool = false,
-        memoryBytes: Int64 = 0
+        memoryBytes: Int64 = 0,
+        isolatedDataRoot: String? = nil,
+        isolatedSourceLabel: String? = nil,
+        startSec: UInt64 = 0,
+        startUsec: UInt64 = 0
     ) {
         self.id = id
         self.memberPIDs = memberPIDs.isEmpty ? [id] : memberPIDs
@@ -30,13 +38,17 @@ struct RunningProcessInfo: Identifiable, Sendable, Equatable {
         self.tty = tty
         self.isDetached = isDetached
         self.memoryBytes = memoryBytes
+        self.isolatedDataRoot = isolatedDataRoot
+        self.isolatedSourceLabel = isolatedSourceLabel
+        self.startSec = startSec
+        self.startUsec = startUsec
     }
 }
 
 enum ProcessMonitor {
     private enum ProcessKind: Equatable {
         case desktop(main: Bool)
-        case cli
+        case cli(isolatedRoot: String?, isolatedLabel: String?)
     }
 
     private struct RawProcess {
@@ -161,11 +173,13 @@ enum ProcessMonitor {
             ))
         }
 
-        // 2) Real agy CLI sessions: one row per root session with working directory, detached flag & summed memory.
-        for root in roots.filter({ $0.kind == .cli }).sorted(by: { $0.pid < $1.pid }) {
+        // 2) Real agy CLI sessions: one row per root session with working directory, detached flag, isolated source & summed memory.
+        for root in roots.sorted(by: { $0.pid < $1.pid }) {
+            guard case .cli(let isolatedRoot, let isolatedLabel) = root.kind else { continue }
             let members = subtree(root)
             let totalBytes = members.reduce(Int64(0)) { $0 + $1.bytes }
             let isDetached = (root.tty == nil && root.ppid == 1)
+            let stamp = processStartStamp(root.pid)
             results.append(RunningProcessInfo(
                 id: root.pid,
                 memberPIDs: Array(Set(members.map(\.pid))).sorted(),
@@ -174,7 +188,11 @@ enum ProcessMonitor {
                 kind: "CLI",
                 tty: root.tty,
                 isDetached: isDetached,
-                memoryBytes: totalBytes
+                memoryBytes: totalBytes,
+                isolatedDataRoot: isolatedRoot,
+                isolatedSourceLabel: isolatedLabel,
+                startSec: stamp?.sec ?? 0,
+                startUsec: stamp?.usec ?? 0
             ))
         }
 
@@ -235,13 +253,20 @@ enum ProcessMonitor {
         return current.sec == startSec && current.usec == startUsec
     }
 
-    static func agentDatabaseSignature(detector: RunningAgentDetector) -> String {
-        let paths = [
+    static func agentDatabaseSignature(
+        detector: RunningAgentDetector,
+        additionalDatabaseURLs: [URL] = []
+    ) -> String {
+        var paths = [
             detector.desktopDatabaseURL.path,
             detector.desktopDatabaseURL.path + "-wal",
             detector.cliDatabaseURL.path,
             detector.cliDatabaseURL.path + "-wal",
         ]
+        for dbURL in additionalDatabaseURLs {
+            paths.append(dbURL.path)
+            paths.append(dbURL.path + "-wal")
+        }
         return paths.map { fileSignature(atPath: $0) ?? "-" }.joined(separator: "|")
     }
 
@@ -260,7 +285,8 @@ enum ProcessMonitor {
                 if args.contains(where: { $0.contains("agy-silent-sync-") }) {
                     return nil
                 }
-                return .cli
+                let parsed = ExternalSourceDiscovery.parseAgyArguments(args)
+                return .cli(isolatedRoot: parsed?.rootPath, isolatedLabel: parsed?.label)
             }
             return nil
         }
@@ -280,7 +306,8 @@ enum ProcessMonitor {
             if args.contains(where: { $0.contains("agy-silent-sync-") }) {
                 return nil
             }
-            return .cli
+            let parsed = ExternalSourceDiscovery.parseAgyArguments(args)
+            return .cli(isolatedRoot: parsed?.rootPath, isolatedLabel: parsed?.label)
         }
         return nil
     }
@@ -292,14 +319,18 @@ enum ProcessMonitor {
         return String(decoding: buffer.prefix(Int(length)), as: UTF8.self)
     }
 
-    private static func processWorkingDirectory(_ pid: Int32) -> String? {
+    static func processWorkingDirectoryFullPath(_ pid: Int32) -> String? {
         var info = proc_vnodepathinfo()
         let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
         guard proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, size) == size else { return nil }
         let path = withUnsafeBytes(of: &info.pvi_cdir.vip_path) { bytes in
             String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
         }
-        guard !path.isEmpty else { return nil }
+        return path.isEmpty ? nil : path
+    }
+
+    private static func processWorkingDirectory(_ pid: Int32) -> String? {
+        guard let path = processWorkingDirectoryFullPath(pid) else { return nil }
         if path == FileManager.default.homeDirectoryForCurrentUser.path { return "~" }
         return URL(fileURLWithPath: path).lastPathComponent
     }

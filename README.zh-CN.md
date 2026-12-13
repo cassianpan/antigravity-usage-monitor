@@ -169,10 +169,18 @@ codesign --force --deep --sign "<你的证书名称>" "/Applications/Antigravity
 | 数据类别 | 来源 | 说明 |
 | :--- | :--- | :--- |
 | **官方配额与订阅** | 官方 `agy` CLI `statusLine` JSON | 5 小时 / 每周额度、重置时间、订阅档位、账号邮箱 |
-| **本地消耗统计** | `~/.gemini/antigravity/brain/**/transcript.jsonl` | 新增输入 / 缓存命中 / 输出 Token、缓存命中率、模型分布、API 等效估算费用 |
-| **会话遥测增强** | `~/.gemini/antigravity/conversations/<id>.db`（只读 `gen_metadata`） | 仅提取数值与模型枚举（`thinkingTokens`、`ttftMs`、`streamingMs`、真实子模型），绝不读取对话正文；缺失时静默回退 `transcript.jsonl` |
-| **运行中 Agent** | 本地 SQLite `conversation_summaries.db`（只读） | 顶层运行中会话数、任务标题与子 Agent 计数 |
+| **本地消耗统计** | `~/.gemini/antigravity/brain/**/transcript.jsonl`、默认 CLI 及已确认的外部目录 | 新增输入 / 缓存命中 / 输出 Token、缓存命中率、模型分布、API 等效估算费用 |
+| **会话遥测增强** | `<数据目录>/conversations/<id>.db`（只读 `gen_metadata`） | 仅提取数值与模型枚举（`thinkingTokens`、`ttftMs`、`streamingMs`、真实子模型），绝不读取对话正文；缺失时静默回退 `transcript.jsonl` |
+| **运行中 Agent** | 本地 SQLite `conversation_summaries.db`（只读） | 顶层运行中会话数、任务标题、外部工具来源标签与子 Agent 计数 |
 | **抓包 / 凭据读取** | **无** | 零抓包、零未公开 HTTP 接口、零 Keychain 与 OAuth 凭据访问 |
+
+### 外部扫描源（T3 Code 与自定义隔离目录）
+
+通过 `--gemini-dir` 或 `--app-data-dir` 启动隔离目录的第三方工具（例如 **T3 Code** 的 `~/.t3/userdata/providers/antigravity/<hash>/antigravity-acp`）不会混入默认目录，应用按以下规则纳入统计：
+
+- **静默发现与单独剔除（macOS 客户端）**：自动识别的第三方工具或进程目录会静默加入本地统计，可在 **设置 › 数据** 中单独关闭开关、移除（不再被后台重加）、重命名或手动选择文件夹（含 4 态目录预检，默认显示隐藏目录）。关闭或移除后立即从统计和会话中剔除，底层账本保留备份，重新加入即可恢复。
+- **独立来源标识与配额校准隔离**：已启用的外部来源会在会话和运行中 Agent 中显示对应标签（如 `T3 Code`）；为避免不同账号间的消耗互相干扰，外部目录默认不参与主账号的周限额校准计算，可按目录单独开启。
+- **跨端共享配置与插件同步**：目录配置保存于 `~/Library/Application Support/AntigravityUsageMonitor/usage-monitor-sources-v1.json`（`0600` 权限），MCP App 插件会自动热加载其中已启用的来源。Windows / Linux 或独立使用插件时，可通过环境变量 `AUM_EXTRA_DATA_DIRS`（macOS/Linux 用 `:` 分隔，Windows 用 `;` 分隔）或 `${PLUGIN_DATA}/usage-monitor-sources-v1.json` 配置。所有路径逐段拒绝符号链接与目录联接。
 
 **免责声明**：本项目为非官方独立开源工具，按 MIT 协议以“现状（AS IS）”提供，与 Google 无任何关联。本工具不提取、不代理、不复用任何 OAuth Token，也不代发任何模型推理请求，官方配额快照均由用户本机官方 `agy` CLI 通过 `statusLine` 机制生成。请在使用任何第三方伴生工具时自行遵守服务提供商的相关服务条款（ToS）。
 

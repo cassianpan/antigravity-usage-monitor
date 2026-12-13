@@ -264,7 +264,7 @@ export interface SessionRequestsPayload {
   routingSummary?: SessionRoutingHealthPayload;
 }
 
-export type SessionSource = 'desktop' | 'cli';
+export type SessionSource = 'desktop' | 'cli' | 'external';
 
 export interface SessionChildPayload {
   conversationId: string;
@@ -300,6 +300,7 @@ export interface SessionUsagePayload {
   shortId: string;
   title: string;
   source?: SessionSource;
+  sourceLabel?: string;
   primaryModel: string;
   displayModel: string;
   estimatedCostUSD: number;
@@ -342,6 +343,8 @@ export interface RunningAgentsPayload {
   totalCount: number;
   desktopCount: number;
   cliCount: number;
+  externalCount?: number;
+  externalLabels?: string[];
 }
 
 export interface DashboardPayload {
