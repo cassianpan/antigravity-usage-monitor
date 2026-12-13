@@ -29,6 +29,7 @@ import type {
   TelemetryMatchConfidence,
   ThinkingAccountingState,
   TranscriptRecord,
+  TurnSwitchSignal,
   TurnTelemetryEvidence,
 } from '../src/shared/types.ts';
 
@@ -77,6 +78,11 @@ interface SharedFixtures {
       streamingMs?: number;
       thinkingState?: ThinkingAccountingState;
       matchConfidence?: TelemetryMatchConfidence;
+      precededByUserInput?: boolean;
+      hasEnterPlanMode?: boolean;
+      hasExitPlanMode?: boolean;
+      precededByEnterPlanMode?: boolean;
+      precededByExitPlanMode?: boolean;
     }>;
     expectStatus: 'ok' | 'suspected' | 'hard';
     expectKinds: string[];
@@ -402,6 +408,7 @@ test('T2 shared parity fixtures: all 14 sessionCases match expected status, kind
 
     const sessionRecords: TranscriptRecord[] = [];
     const sessionEvMap = new Map<string, TurnTelemetryEvidence>();
+    const sessionSwitchSignals = new Map<string, TurnSwitchSignal>();
     for (const t of c.turns) {
       const rec: TranscriptRecord = {
         conversationId: 'target-conv',
@@ -416,11 +423,27 @@ test('T2 shared parity fixtures: all 14 sessionCases match expected status, kind
       };
       sessionRecords.push(rec);
       allRecords.push(rec);
-      sessionEvMap.set(turnEvidenceKey(rec), {
+      const evKey = turnEvidenceKey(rec);
+      sessionEvMap.set(evKey, {
         matchConfidence: t.matchConfidence ?? 'exact_unique',
         nominalModel: rec.model,
         thinkingState: t.thinkingState ?? 'unknown',
       });
+      if (
+        t.precededByUserInput ||
+        t.hasEnterPlanMode ||
+        t.hasExitPlanMode ||
+        t.precededByEnterPlanMode ||
+        t.precededByExitPlanMode
+      ) {
+        sessionSwitchSignals.set(evKey, {
+          precededByUserInput: Boolean(t.precededByUserInput),
+          hasEnterPlanMode: Boolean(t.hasEnterPlanMode),
+          hasExitPlanMode: Boolean(t.hasExitPlanMode),
+          precededByEnterPlanMode: Boolean(t.precededByEnterPlanMode),
+          precededByExitPlanMode: Boolean(t.precededByExitPlanMode),
+        });
+      }
     }
     allEvidence.set('target-conv', sessionEvMap);
 
@@ -434,6 +457,7 @@ test('T2 shared parity fixtures: all 14 sessionCases match expected status, kind
       conversationId: 'target-conv',
       records: sessionRecords,
       evidenceByKey: sessionEvMap,
+      switchSignalsByKey: sessionSwitchSignals.size > 0 ? sessionSwitchSignals : undefined,
       baselineIndex,
       knownEnums: KNOWN_MODEL_ENUMS,
       evidenceRevision: 1,
@@ -856,6 +880,566 @@ test('T2 UsageMonitorEngine buildPayload and getSessionRequests share identical 
     assert.equal(reqs.requests[0]?.routingEvent, undefined);
     assert.equal(reqs.requests[1]?.routingEvent?.kind, 'thinking_dropped');
     assert.equal(reqs.requests[1]?.routingEvent?.severity, 'hard');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('T4 intentional USER_INPUT and Plan Mode switch suppression works incrementally in TranscriptIndex and UsageMonitorEngine without DB', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aum-t4-guard-'));
+  try {
+    const brainDir = path.join(tmp, 'brain');
+    const convDir = path.join(tmp, 'conversations');
+    const cid = 'conv-plan-manual-guard';
+    const logsDir = path.join(brainDir, cid, '.system_generated', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    fs.mkdirSync(convDir, { recursive: true });
+    const transcriptPath = path.join(logsDir, 'transcript.jsonl');
+
+    // Poll 1: turn 1 + USER_INPUT marker ending with newline so pendingUserInput carries into next poll
+    fs.writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({
+          created_at: '2026-12-13T10:00:00.000Z',
+          model: 'gemini-4-neon-high',
+          input_tokens: 3000,
+          cache_read_tokens: 30000,
+          output_tokens: 300,
+        }),
+        JSON.stringify({
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          created_at: '2026-12-13T10:00:15.000Z',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const engine = new UsageMonitorEngine({
+      homeDir: tmp,
+      env: {
+        AUM_BRAIN_DIR: brainDir,
+        AUM_CONVERSATIONS_DIR: convDir,
+        AUM_DATA_DIR: path.join(tmp, 'data'),
+      },
+      platform: 'darwin',
+    });
+
+    const dash1 = await engine.buildPayload({
+      viewMode: 'dashboard',
+      now: new Date('2026-12-13T10:00:16.000Z'),
+    });
+    assert.equal(dash1.routingSummary?.status, 'ok');
+    assert.equal(dash1.activeSession?.turnCount, 1);
+
+    // Poll 2: user-triggered switch return + Plan Mode enter/exit + SYSTEM_MESSAGE return
+    fs.appendFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({
+          created_at: '2026-12-13T10:00:20.000Z',
+          model: 'gemini-4-carbon-high',
+          input_tokens: 35000,
+          cache_read_tokens: 0,
+          output_tokens: 280,
+        }),
+        JSON.stringify({
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          created_at: '2026-12-13T10:00:35.000Z',
+        }),
+        JSON.stringify({
+          created_at: '2026-12-13T10:00:40.000Z',
+          model: 'gemini-4-neon-high',
+          input_tokens: 38000,
+          cache_read_tokens: 0,
+          output_tokens: 310,
+        }),
+        JSON.stringify({
+          created_at: '2026-12-13T10:01:00.000Z',
+          model: 'gemini-4-neon-high',
+          input_tokens: 2000,
+          cache_read_tokens: 37000,
+          output_tokens: 260,
+          tool_calls: ['enter_plan_mode'],
+        }),
+        JSON.stringify({
+          created_at: '2026-12-13T10:01:20.000Z',
+          model: 'gemini-4-carbon-high',
+          input_tokens: 40000,
+          cache_read_tokens: 0,
+          output_tokens: 240,
+        }),
+        JSON.stringify({
+          created_at: '2026-12-13T10:01:40.000Z',
+          model: 'gemini-4-carbon-high',
+          input_tokens: 2100,
+          cache_read_tokens: 39000,
+          output_tokens: 220,
+          tool_calls: [{ name: 'exit_plan_mode' }],
+        }),
+        JSON.stringify({
+          type: 'SYSTEM_MESSAGE',
+          source: 'SYSTEM',
+          created_at: '2026-12-13T10:01:55.000Z',
+        }),
+        JSON.stringify({
+          created_at: '2026-12-13T10:02:00.000Z',
+          model: 'gemini-4-neon-high',
+          input_tokens: 41000,
+          cache_read_tokens: 0,
+          output_tokens: 320,
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const now2 = new Date('2026-12-13T10:02:10.000Z');
+    const dash2 = await engine.buildPayload({ viewMode: 'dashboard', now: now2 });
+    const reqs2 = await engine.getSessionRequests({ conversationId: cid, now: now2 });
+    assert.equal(dash2.routingSummary?.status, 'ok');
+    assert.equal(dash2.routingSummary?.hardCount, 0);
+    assert.equal(dash2.activeSession?.routingHealth?.status, 'ok');
+    assert.equal(dash2.activeSession?.routingHealth?.switchCount, 4);
+    assert.deepEqual(reqs2.routingSummary, dash2.activeSession?.routingHealth);
+    const events2 = reqs2.requests.map((r) => r.routingEvent).filter((e) => e !== undefined);
+    assert.equal(events2.length, 4);
+    assert.ok(events2.every((e) => e?.kind === 'model_switch'));
+
+    // Also verify evidenceByConversationId stays strictly DB-only (undefined without <cid>.db)
+    const idx = new TranscriptIndex(brainDir, null, null);
+    const scanCheck = idx.refresh();
+    assert.equal(scanCheck.evidenceByConversationId?.get(cid), undefined);
+    assert.equal(scanCheck.switchSignalsByConversationId?.get(cid)?.size, 4);
+
+    // Poll 3: silent 1-turn dip without USER_INPUT or exit_plan_mode -> still hard alert
+    fs.appendFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({
+          created_at: '2026-12-13T10:02:20.000Z',
+          model: 'gemini-4-carbon-high',
+          input_tokens: 42000,
+          cache_read_tokens: 0,
+          output_tokens: 250,
+        }),
+        JSON.stringify({
+          created_at: '2026-12-13T10:02:40.000Z',
+          model: 'gemini-4-neon-high',
+          input_tokens: 43000,
+          cache_read_tokens: 0,
+          output_tokens: 310,
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const now3 = new Date('2026-12-13T10:02:50.000Z');
+    const dash3 = await engine.buildPayload({ viewMode: 'dashboard', now: now3 });
+    const reqs3 = await engine.getSessionRequests({ conversationId: cid, now: now3 });
+    assert.equal(dash3.routingSummary?.status, 'hard');
+    assert.equal(dash3.routingSummary?.hardCount, 1);
+    assert.equal(reqs3.routingSummary?.status, 'hard');
+    assert.equal(reqs3.routingSummary?.hardCount, 1);
+    assert.ok(
+      reqs3.requests.some((r) => r.routingEvent?.kind === 'transient_downgrade_dip'),
+    );
+
+    // Poll 4 (new session): tool-only Plan Mode lines (with & without created_at) spanning incremental refreshes
+    const toolCid = 'conv-tool-only-plan-mode';
+    const toolLogsDir = path.join(brainDir, toolCid, '.system_generated', 'logs');
+    fs.mkdirSync(toolLogsDir, { recursive: true });
+    const toolTranscriptPath = path.join(toolLogsDir, 'transcript.jsonl');
+    fs.writeFileSync(
+      toolTranscriptPath,
+      [
+        JSON.stringify({
+          created_at: '2026-12-13T11:00:00.000Z',
+          model: 'gemini-4-neon-high',
+          input_tokens: 3000,
+          cache_read_tokens: 30000,
+          output_tokens: 300,
+        }),
+        JSON.stringify({
+          type: 'TOOL_USE',
+          tool_calls: [{ name: 'enter_plan_mode' }],
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    await engine.buildPayload({
+      viewMode: 'dashboard',
+      now: new Date('2026-12-13T11:00:10.000Z'),
+    });
+
+    fs.appendFileSync(
+      toolTranscriptPath,
+      [
+        JSON.stringify({
+          created_at: '2026-12-13T11:00:20.000Z',
+          model: 'gemini-4-carbon-high',
+          input_tokens: 35000,
+          cache_read_tokens: 0,
+          output_tokens: 280,
+        }),
+        JSON.stringify({
+          type: 'TOOL_USE',
+          created_at: '2026-12-13T11:00:35.000Z',
+          tool_calls: [{ name: 'exit_plan_mode' }],
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    await engine.buildPayload({
+      viewMode: 'dashboard',
+      now: new Date('2026-12-13T11:00:40.000Z'),
+    });
+
+    fs.appendFileSync(
+      toolTranscriptPath,
+      JSON.stringify({
+        created_at: '2026-12-13T11:00:50.000Z',
+        model: 'gemini-4-neon-high',
+        input_tokens: 39000,
+        cache_read_tokens: 0,
+        output_tokens: 320,
+      }) + '\n',
+      'utf8',
+    );
+    const toolNow = new Date('2026-12-13T11:01:00.000Z');
+    const toolDash = await engine.buildPayload({ viewMode: 'dashboard', now: toolNow });
+    const toolReqs = await engine.getSessionRequests({ conversationId: toolCid, now: toolNow });
+    const toolSess = toolDash.sessions.find((s) => s.conversationId === toolCid);
+    assert.equal(toolSess?.routingHealth?.status, 'ok');
+    assert.equal(toolSess?.routingHealth?.hardCount, 0);
+    assert.equal(toolSess?.routingHealth?.switchCount, 2);
+    assert.deepEqual(toolReqs.routingSummary, toolSess?.routingHealth);
+    assert.equal(
+      toolReqs.requests.filter((r) => r.routingEvent?.kind === 'model_switch').length,
+      2,
+    );
+
+    // Poll 5 (new session): token-bearing CHECKPOINT records preserve pending USER_INPUT across incremental polls
+    const ckptCid = 'conv-checkpoint-user-switch';
+    const ckptLogsDir = path.join(brainDir, ckptCid, '.system_generated', 'logs');
+    fs.mkdirSync(ckptLogsDir, { recursive: true });
+    const ckptTranscriptPath = path.join(ckptLogsDir, 'transcript.jsonl');
+    fs.writeFileSync(
+      ckptTranscriptPath,
+      [
+        JSON.stringify({
+          created_at: '2026-12-13T11:10:00.000Z',
+          type: 'PLANNER_RESPONSE',
+          source: 'MODEL',
+          model: 'gemini-4-neon-high',
+          input_tokens: 3000,
+          cache_read_tokens: 30000,
+          output_tokens: 300,
+        }),
+        JSON.stringify({
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          created_at: '2026-12-13T11:10:10.000Z',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    await engine.buildPayload({
+      viewMode: 'dashboard',
+      now: new Date('2026-12-13T11:10:15.000Z'),
+    });
+
+    fs.appendFileSync(
+      ckptTranscriptPath,
+      [
+        JSON.stringify({
+          created_at: '2026-12-13T11:10:20.000Z',
+          type: 'CHECKPOINT',
+          source: 'SYSTEM',
+          input_tokens: 500,
+          cache_read_tokens: 4500,
+          output_tokens: 150,
+        }),
+        JSON.stringify({
+          created_at: '2026-12-13T11:10:30.000Z',
+          type: 'PLANNER_RESPONSE',
+          source: 'MODEL',
+          model: 'gemini-4-carbon-high',
+          input_tokens: 35000,
+          cache_read_tokens: 0,
+          output_tokens: 280,
+        }),
+        JSON.stringify({
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          created_at: '2026-12-13T11:10:40.000Z',
+        }),
+        JSON.stringify({
+          created_at: '2026-12-13T11:10:50.000Z',
+          type: 'CHECKPOINT',
+          source: 'SYSTEM',
+          input_tokens: 400,
+          cache_read_tokens: 5000,
+          output_tokens: 120,
+        }),
+        JSON.stringify({
+          created_at: '2026-12-13T11:11:00.000Z',
+          type: 'PLANNER_RESPONSE',
+          source: 'MODEL',
+          model: 'gemini-4-neon-high',
+          input_tokens: 39000,
+          cache_read_tokens: 0,
+          output_tokens: 320,
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const ckptNow = new Date('2026-12-13T11:11:10.000Z');
+    const ckptDash = await engine.buildPayload({ viewMode: 'dashboard', now: ckptNow });
+    const ckptReqs = await engine.getSessionRequests({ conversationId: ckptCid, now: ckptNow });
+    const ckptSess = ckptDash.sessions.find((s) => s.conversationId === ckptCid);
+    assert.equal(ckptSess?.turnCount, 5);
+    assert.equal(ckptSess?.routingHealth?.status, 'ok');
+    assert.equal(ckptSess?.routingHealth?.hardCount, 0);
+    assert.equal(ckptSess?.routingHealth?.switchCount, 2);
+    assert.deepEqual(ckptReqs.routingSummary, ckptSess?.routingHealth);
+
+    // Poll 6: Round 2 Codex cases — CHECKPOINT naming new model + ordered exit_plan_mode -> enter_plan_mode
+    const ckptNamedCid = 'conv-checkpoint-named-model';
+    const ckptNamedLogs = path.join(brainDir, ckptNamedCid, '.system_generated', 'logs');
+    fs.mkdirSync(ckptNamedLogs, { recursive: true });
+    fs.writeFileSync(
+      path.join(ckptNamedLogs, 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          created_at: '2026-12-13T11:20:00.000Z',
+          type: 'PLANNER_RESPONSE',
+          source: 'MODEL',
+          model: 'gemini-4-neon-high',
+          input_tokens: 3000,
+          cache_read_tokens: 30000,
+          output_tokens: 300,
+        }),
+        JSON.stringify({
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          created_at: '2026-12-13T11:20:10.000Z',
+        }),
+        JSON.stringify({
+          created_at: '2026-12-13T11:20:20.000Z',
+          type: 'CHECKPOINT',
+          source: 'SYSTEM',
+          model: 'gemini-4-carbon-high',
+          input_tokens: 500,
+          cache_read_tokens: 4500,
+          output_tokens: 150,
+        }),
+        JSON.stringify({
+          created_at: '2026-12-13T11:20:30.000Z',
+          type: 'PLANNER_RESPONSE',
+          source: 'MODEL',
+          model: 'gemini-4-carbon-high',
+          input_tokens: 35000,
+          cache_read_tokens: 0,
+          output_tokens: 280,
+        }),
+        JSON.stringify({
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          created_at: '2026-12-13T11:20:40.000Z',
+        }),
+        JSON.stringify({
+          created_at: '2026-12-13T11:20:50.000Z',
+          type: 'CHECKPOINT',
+          source: 'SYSTEM',
+          model: 'gemini-4-neon-high',
+          input_tokens: 400,
+          cache_read_tokens: 5000,
+          output_tokens: 120,
+        }),
+        JSON.stringify({
+          created_at: '2026-12-13T11:21:00.000Z',
+          type: 'PLANNER_RESPONSE',
+          source: 'MODEL',
+          model: 'gemini-4-neon-high',
+          input_tokens: 39000,
+          cache_read_tokens: 0,
+          output_tokens: 320,
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const orderedPlanCid = 'conv-ordered-exit-then-enter';
+    const orderedPlanLogs = path.join(brainDir, orderedPlanCid, '.system_generated', 'logs');
+    fs.mkdirSync(orderedPlanLogs, { recursive: true });
+    fs.writeFileSync(
+      path.join(orderedPlanLogs, 'transcript.jsonl'),
+      [
+        JSON.stringify({ type: 'TOOL_USE', tool_calls: [{ name: 'exit_plan_mode' }] }),
+        JSON.stringify({ type: 'TOOL_USE', tool_calls: [{ name: 'enter_plan_mode' }] }),
+        JSON.stringify({
+          created_at: '2026-12-13T11:25:00.000Z',
+          model: 'gemini-4-neon-high',
+          input_tokens: 3000,
+          cache_read_tokens: 30000,
+          output_tokens: 300,
+        }),
+        JSON.stringify({
+          created_at: '2026-12-13T11:25:20.000Z',
+          model: 'gemini-4-carbon-high',
+          input_tokens: 35000,
+          cache_read_tokens: 0,
+          output_tokens: 280,
+          tool_calls: [{ name: 'exit_plan_mode' }],
+        }),
+        JSON.stringify({
+          created_at: '2026-12-13T11:25:40.000Z',
+          model: 'gemini-4-neon-high',
+          input_tokens: 39000,
+          cache_read_tokens: 0,
+          output_tokens: 320,
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const orderedCancelCid = 'conv-ordered-enter-then-exit';
+    const orderedCancelLogs = path.join(brainDir, orderedCancelCid, '.system_generated', 'logs');
+    fs.mkdirSync(orderedCancelLogs, { recursive: true });
+    fs.writeFileSync(
+      path.join(orderedCancelLogs, 'transcript.jsonl'),
+      [
+        JSON.stringify({ type: 'TOOL_USE', tool_calls: [{ name: 'enter_plan_mode' }] }),
+        JSON.stringify({ type: 'TOOL_USE', tool_calls: [{ name: 'exit_plan_mode' }] }),
+        JSON.stringify({
+          created_at: '2026-12-13T11:26:00.000Z',
+          model: 'gemini-4-neon-high',
+          input_tokens: 3000,
+          cache_read_tokens: 30000,
+          output_tokens: 300,
+        }),
+        JSON.stringify({
+          created_at: '2026-12-13T11:26:20.000Z',
+          model: 'gemini-4-carbon-high',
+          input_tokens: 35000,
+          cache_read_tokens: 0,
+          output_tokens: 280,
+          tool_calls: [{ name: 'exit_plan_mode' }],
+        }),
+        JSON.stringify({
+          created_at: '2026-12-13T11:26:40.000Z',
+          model: 'gemini-4-neon-high',
+          input_tokens: 39000,
+          cache_read_tokens: 0,
+          output_tokens: 320,
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const r2Now = new Date('2026-12-13T11:27:00.000Z');
+    const r2Dash = await engine.buildPayload({ viewMode: 'dashboard', now: r2Now });
+    const ckptNamedSess = r2Dash.sessions.find((s) => s.conversationId === ckptNamedCid);
+    assert.equal(ckptNamedSess?.routingHealth?.status, 'ok');
+    assert.equal(ckptNamedSess?.routingHealth?.hardCount, 0);
+    assert.equal(ckptNamedSess?.routingHealth?.switchCount, 2);
+
+    const orderedPlanSess = r2Dash.sessions.find((s) => s.conversationId === orderedPlanCid);
+    assert.equal(orderedPlanSess?.routingHealth?.status, 'ok');
+    assert.equal(orderedPlanSess?.routingHealth?.hardCount, 0);
+    assert.equal(orderedPlanSess?.routingHealth?.switchCount, 2);
+
+    const orderedCancelSess = r2Dash.sessions.find((s) => s.conversationId === orderedCancelCid);
+    assert.equal(orderedCancelSess?.routingHealth?.status, 'hard');
+    assert.equal(orderedCancelSess?.routingHealth?.hardCount, 1);
+
+    // Poll 7: Round 3 Codex cases — tool-only exit before final B turn & cancelled response enter before B
+    const tebCid = 'conv-tool-only-exit-before-final-b';
+    const tebLogs = path.join(brainDir, tebCid, '.system_generated', 'logs');
+    fs.mkdirSync(tebLogs, { recursive: true });
+    fs.writeFileSync(
+      path.join(tebLogs, 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          created_at: '2026-12-13T11:30:00.000Z',
+          model: 'gemini-4-neon-high',
+          input_tokens: 3000,
+          cache_read_tokens: 30000,
+          output_tokens: 300,
+          tool_calls: [{ name: 'enter_plan_mode' }],
+        }),
+        JSON.stringify({
+          created_at: '2026-12-13T11:30:10.000Z',
+          model: 'gemini-4-carbon-high',
+          input_tokens: 35000,
+          cache_read_tokens: 0,
+          output_tokens: 280,
+        }),
+        JSON.stringify({ type: 'TOOL_USE', tool_calls: [{ name: 'exit_plan_mode' }] }),
+        JSON.stringify({
+          created_at: '2026-12-13T11:30:20.000Z',
+          model: 'gemini-4-carbon-high',
+          input_tokens: 2000,
+          cache_read_tokens: 36000,
+          output_tokens: 240,
+        }),
+        JSON.stringify({
+          created_at: '2026-12-13T11:30:30.000Z',
+          model: 'gemini-4-neon-high',
+          input_tokens: 39000,
+          cache_read_tokens: 0,
+          output_tokens: 320,
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const cpeCid = 'conv-prev-enter-cancelled-by-tool-exit';
+    const cpeLogs = path.join(brainDir, cpeCid, '.system_generated', 'logs');
+    fs.mkdirSync(cpeLogs, { recursive: true });
+    fs.writeFileSync(
+      path.join(cpeLogs, 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          created_at: '2026-12-13T11:31:00.000Z',
+          model: 'gemini-4-neon-high',
+          input_tokens: 3000,
+          cache_read_tokens: 30000,
+          output_tokens: 300,
+          tool_calls: [{ name: 'enter_plan_mode' }],
+        }),
+        JSON.stringify({ type: 'TOOL_USE', tool_calls: [{ name: 'exit_plan_mode' }] }),
+        JSON.stringify({
+          created_at: '2026-12-13T11:31:10.000Z',
+          model: 'gemini-4-carbon-high',
+          input_tokens: 35000,
+          cache_read_tokens: 0,
+          output_tokens: 280,
+        }),
+        JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT' }),
+        JSON.stringify({
+          created_at: '2026-12-13T11:31:20.000Z',
+          model: 'gemini-4-neon-high',
+          input_tokens: 39000,
+          cache_read_tokens: 0,
+          output_tokens: 320,
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const r3Now = new Date('2026-12-13T11:32:00.000Z');
+    const r3Dash = await engine.buildPayload({ viewMode: 'dashboard', now: r3Now });
+    const tebSess = r3Dash.sessions.find((s) => s.conversationId === tebCid);
+    assert.equal(tebSess?.routingHealth?.status, 'ok');
+    assert.equal(tebSess?.routingHealth?.hardCount, 0);
+    assert.equal(tebSess?.routingHealth?.switchCount, 2);
+
+    const cpeSess = r3Dash.sessions.find((s) => s.conversationId === cpeCid);
+    assert.equal(cpeSess?.routingHealth?.status, 'hard');
+    assert.equal(cpeSess?.routingHealth?.hardCount, 1);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

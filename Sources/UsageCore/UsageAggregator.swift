@@ -18,6 +18,7 @@ public struct UsageAggregator: Sendable {
         billingDay: Int? = nil,
         topology: [String: ConversationTopologyNode] = [:],
         evidenceByConversationId: [String: [TurnEvidenceKey: TurnTelemetryEvidence]] = [:],
+        switchSignalsByConversationId: [String: [TurnEvidenceKey: TurnSwitchSignal]] = [:],
         evidenceRevision: Int = 0,
         conversationTitles: [String: String] = [:],
         includeRoutingAnalysis: Bool = true
@@ -117,6 +118,7 @@ public struct UsageAggregator: Sendable {
                     conversationId: cid,
                     records: convRecords,
                     evidenceByKey: evidenceByConversationId[cid],
+                    switchSignalsByKey: switchSignalsByConversationId[cid],
                     baselineIndex: baselineIndex,
                     evidenceRevision: evidenceRevision
                 )

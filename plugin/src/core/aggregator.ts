@@ -13,6 +13,7 @@ import type {
   SessionSource,
   SessionUsageItem,
   TranscriptRecord,
+  TurnSwitchSignal,
   TurnTelemetryEvidence,
 } from '../shared/types.ts';
 import { KNOWN_MODEL_ENUMS } from './conversationTelemetry.ts';
@@ -55,6 +56,7 @@ export interface AggregationInput {
   sessionLimit?: number;
   focusConversationId?: string | null;
   evidenceByConversationId?: ReadonlyMap<string, ReadonlyMap<string, TurnTelemetryEvidence>>;
+  switchSignalsByConversationId?: ReadonlyMap<string, ReadonlyMap<string, TurnSwitchSignal>>;
   evidenceRevision?: number;
   calibrationExcludedConversationIds?: ReadonlySet<string>;
 }
@@ -683,6 +685,7 @@ function buildSessions(
   baselineIndex: ModelBaselineIndex,
   evidenceByConversationId?: ReadonlyMap<string, ReadonlyMap<string, TurnTelemetryEvidence>>,
   evidenceRevision?: number,
+  switchSignalsByConversationId?: ReadonlyMap<string, ReadonlyMap<string, TurnSwitchSignal>>,
 ): {
   sessions: SessionUsageItem[];
   activeSession: SessionUsageItem | null;
@@ -785,6 +788,7 @@ function buildSessions(
       conversationId,
       records: acc.records,
       evidenceByKey: evidenceByConversationId?.get(conversationId),
+      switchSignalsByKey: switchSignalsByConversationId?.get(conversationId),
       baselineIndex,
       knownEnums: KNOWN_MODEL_ENUMS,
       evidenceRevision,
@@ -1336,6 +1340,7 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
     baselineIndex,
     input.evidenceByConversationId,
     input.evidenceRevision,
+    input.switchSignalsByConversationId,
   );
 
   return {

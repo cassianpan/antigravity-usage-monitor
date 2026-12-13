@@ -487,6 +487,95 @@
       "expectHardCount": 0,
       "expectSuspectedCount": 0,
       "expectSwitchCount": 2
+    },
+    {
+      "name": "Plan Mode 2-turn switch bracketed by enter_plan_mode and exit_plan_mode stays neutral model_switch",
+      "baselineCount": 0,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-high", "input": 3000, "cache": 30000, "output": 300, "thinking": 150, "thinkingState": "positive", "matchConfidence": "exact_unique", "hasEnterPlanMode": true },
+        { "offsetSec": 30, "model": "gemini-4-carbon-high", "input": 35000, "cache": 0, "output": 280, "thinking": 120, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 60, "model": "gemini-4-carbon-high", "input": 2000, "cache": 36000, "output": 260, "thinking": 110, "thinkingState": "positive", "matchConfidence": "exact_unique", "hasExitPlanMode": true },
+        { "offsetSec": 90, "model": "gemini-4-neon-high", "input": 39000, "cache": 0, "output": 320, "thinking": 160, "thinkingState": "positive", "matchConfidence": "exact_unique" }
+      ],
+      "expectStatus": "ok",
+      "expectKinds": ["model_switch", "model_switch"],
+      "expectHardCount": 0,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 2
+    },
+    {
+      "name": "dual USER_INPUT manual 2-turn switch stays neutral model_switch",
+      "baselineCount": 0,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-high", "input": 3000, "cache": 30000, "output": 300, "thinking": 150, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 30, "model": "gemini-4-carbon-high", "input": 35000, "cache": 0, "output": 280, "thinking": 120, "thinkingState": "positive", "matchConfidence": "exact_unique", "precededByUserInput": true },
+        { "offsetSec": 60, "model": "gemini-4-carbon-high", "input": 2000, "cache": 36000, "output": 260, "thinking": 110, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 90, "model": "gemini-4-neon-high", "input": 39000, "cache": 0, "output": 320, "thinking": 160, "thinkingState": "positive", "matchConfidence": "exact_unique", "precededByUserInput": true }
+      ],
+      "expectStatus": "ok",
+      "expectKinds": ["model_switch", "model_switch"],
+      "expectHardCount": 0,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 2
+    },
+    {
+      "name": "mid-tool-loop silent 2-turn carbon dip with no USER_INPUT or Plan Mode still triggers transient_downgrade_dip",
+      "baselineCount": 0,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-high", "input": 3000, "cache": 30000, "output": 300, "thinking": 150, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 30, "model": "gemini-4-carbon-high", "input": 35000, "cache": 0, "output": 280, "thinking": 120, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 60, "model": "gemini-4-carbon-high", "input": 2000, "cache": 36000, "output": 260, "thinking": 110, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 90, "model": "gemini-4-neon-high", "input": 39000, "cache": 0, "output": 320, "thinking": 160, "thinkingState": "positive", "matchConfidence": "exact_unique" }
+      ],
+      "expectStatus": "hard",
+      "expectKinds": ["transient_downgrade_dip"],
+      "expectHardCount": 1,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 0
+    },
+    {
+      "name": "single-sided USER_INPUT entry with silent return still triggers transient_downgrade_dip",
+      "baselineCount": 0,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-high", "input": 3000, "cache": 30000, "output": 300, "thinking": 150, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 30, "model": "gemini-4-carbon-high", "input": 35000, "cache": 0, "output": 280, "thinking": 120, "thinkingState": "positive", "matchConfidence": "exact_unique", "precededByUserInput": true },
+        { "offsetSec": 60, "model": "gemini-4-neon-high", "input": 39000, "cache": 0, "output": 320, "thinking": 160, "thinkingState": "positive", "matchConfidence": "exact_unique" }
+      ],
+      "expectStatus": "hard",
+      "expectKinds": ["transient_downgrade_dip"],
+      "expectHardCount": 1,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 0
+    },
+    {
+      "name": "tool-only enter_plan_mode and exit_plan_mode boundaries keep 1-turn dip neutral model_switch",
+      "baselineCount": 0,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-high", "input": 3000, "cache": 30000, "output": 300, "thinking": 150, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 30, "model": "gemini-4-carbon-high", "input": 35000, "cache": 0, "output": 280, "thinking": 120, "thinkingState": "positive", "matchConfidence": "exact_unique", "precededByEnterPlanMode": true },
+        { "offsetSec": 60, "model": "gemini-4-neon-high", "input": 39000, "cache": 0, "output": 320, "thinking": 160, "thinkingState": "positive", "matchConfidence": "exact_unique", "precededByExitPlanMode": true }
+      ],
+      "expectStatus": "ok",
+      "expectKinds": ["model_switch", "model_switch"],
+      "expectHardCount": 0,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 2
+    },
+    {
+      "name": "Plan Mode exit remains detected when a trailing same-model checkpoint follows exit_plan_mode",
+      "baselineCount": 0,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-high", "input": 3000, "cache": 30000, "output": 300, "thinking": 150, "thinkingState": "positive", "matchConfidence": "exact_unique", "hasEnterPlanMode": true },
+        { "offsetSec": 10, "model": "gemini-4-neon-high", "input": 500, "cache": 30500, "output": 50, "thinkingState": "unknown", "matchConfidence": "unmatched" },
+        { "offsetSec": 30, "model": "gemini-4-carbon-high", "input": 35000, "cache": 0, "output": 280, "thinking": 120, "thinkingState": "positive", "matchConfidence": "exact_unique", "hasExitPlanMode": true },
+        { "offsetSec": 45, "model": "gemini-4-carbon-high", "input": 400, "cache": 35000, "output": 40, "thinkingState": "unknown", "matchConfidence": "unmatched" },
+        { "offsetSec": 60, "model": "gemini-4-neon-high", "input": 39000, "cache": 0, "output": 320, "thinking": 160, "thinkingState": "positive", "matchConfidence": "exact_unique" }
+      ],
+      "expectStatus": "ok",
+      "expectKinds": ["model_switch", "model_switch"],
+      "expectHardCount": 0,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 2
     }
   ]
 }

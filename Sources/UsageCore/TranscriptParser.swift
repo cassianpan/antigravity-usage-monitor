@@ -19,10 +19,37 @@ public enum ISO8601DateParser {
 
 public struct TranscriptParser: Sendable {
     private struct RawToolCall: Decodable {
+        private struct FunctionWrapper: Decodable {
+            let name: String?
+        }
+
         let name: String?
+
+        enum CodingKeys: String, CodingKey {
+            case name
+            case function
+        }
+
+        init(from decoder: any Decoder) throws {
+            if let single = try? decoder.singleValueContainer(),
+               let rawString = try? single.decode(String.self) {
+                self.name = rawString
+                return
+            }
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            if let direct = try container.decodeIfPresent(String.self, forKey: .name) {
+                self.name = direct
+            } else if let fn = try container.decodeIfPresent(FunctionWrapper.self, forKey: .function) {
+                self.name = fn.name
+            } else {
+                self.name = nil
+            }
+        }
     }
 
     private struct RawLine: Decodable {
+        let type: String?
+        let source: String?
         let createdAt: String?
         let model: String?
         let inputTokens: Int?
@@ -31,6 +58,8 @@ public struct TranscriptParser: Sendable {
         let toolCalls: [RawToolCall]?
 
         enum CodingKeys: String, CodingKey {
+            case type
+            case source
             case createdAt = "created_at"
             case model
             case inputTokens = "input_tokens"
@@ -46,33 +75,102 @@ public struct TranscriptParser: Sendable {
         parseLineWithTools(data, conversationId: conversationId, fallbackModel: fallbackModel, decoder: JSONDecoder()).record
     }
 
+    fileprivate enum PlanModeDirective: Sendable, Equatable {
+        case enter
+        case exit
+    }
+
+    fileprivate struct PendingSwitchState: Sendable, Equatable {
+        var userInput = false
+        var enterPlanMode = false
+        var exitPlanMode = false
+
+        mutating func apply(_ directives: [PlanModeDirective]) {
+            for directive in directives {
+                switch directive {
+                case .enter:
+                    enterPlanMode = true
+                case .exit:
+                    exitPlanMode = true
+                    enterPlanMode = false
+                }
+            }
+        }
+    }
+
+    private static func isUserInputLine(type: String?, source: String?) -> Bool {
+        if let t = type?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(), t == "USER_INPUT" {
+            return true
+        }
+        if let s = source?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(), s == "USER_EXPLICIT" {
+            return true
+        }
+        return false
+    }
+
+    private static func isNonModelAccountingLine(type: String?, source: String?) -> Bool {
+        if let t = type?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+           t == "CHECKPOINT" || t == "SYSTEM_MESSAGE" || t == "ERROR_MESSAGE" {
+            return true
+        }
+        if let s = source?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+           s == "SYSTEM" {
+            return true
+        }
+        return false
+    }
+
     private func parseLineWithTools(
         _ data: Data,
         conversationId: String,
         fallbackModel: String?,
         decoder: JSONDecoder
-    ) -> (record: TranscriptRecord?, toolEvents: [ToolCallEvent]) {
-        guard !data.isEmpty else { return (nil, []) }
+    ) -> (
+        record: TranscriptRecord?,
+        toolEvents: [ToolCallEvent],
+        isUserInput: Bool,
+        hasEnterPlanMode: Bool,
+        hasExitPlanMode: Bool,
+        planDirectives: [PlanModeDirective],
+        isAccountingOnly: Bool
+    ) {
+        guard !data.isEmpty else { return (nil, [], false, false, false, [], false) }
         guard let raw = try? decoder.decode(RawLine.self, from: data) else {
-            return (nil, [])
+            return (nil, [], false, false, false, [], false)
         }
-        guard let createdAt = raw.createdAt, let timestamp = ISO8601DateParser.parse(createdAt) else {
-            return (nil, [])
-        }
+        let isUserInput = Self.isUserInputLine(type: raw.type, source: raw.source)
+        let isAccountingOnly = Self.isNonModelAccountingLine(type: raw.type, source: raw.source)
 
-        var toolEvents: [ToolCallEvent] = []
+        var toolNames: [String] = []
+        var hasEnterPlanMode = false
+        var hasExitPlanMode = false
+        var planDirectives: [PlanModeDirective] = []
         if let rawCalls = raw.toolCalls, !rawCalls.isEmpty {
-            toolEvents.reserveCapacity(rawCalls.count)
+            toolNames.reserveCapacity(rawCalls.count)
             for tc in rawCalls {
                 if let name = tc.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
-                    toolEvents.append(ToolCallEvent(timestamp: timestamp, name: name))
+                    let lower = name.lowercased()
+                    if lower == "enter_plan_mode" {
+                        hasEnterPlanMode = true
+                        planDirectives.append(.enter)
+                    } else if lower == "exit_plan_mode" {
+                        hasExitPlanMode = true
+                        planDirectives.append(.exit)
+                    }
+                    toolNames.append(name)
                 }
             }
         }
 
+        guard let createdAt = raw.createdAt, let timestamp = ISO8601DateParser.parse(createdAt) else {
+            return (nil, [], isUserInput, hasEnterPlanMode, hasExitPlanMode, planDirectives, isAccountingOnly)
+        }
+
+        let toolEvents = toolNames.map { ToolCallEvent(timestamp: timestamp, name: $0) }
+
         // Only lines carrying token metrics represent billed/tracked model responses.
         guard raw.inputTokens != nil || raw.outputTokens != nil || raw.cacheReadTokens != nil else {
-            return (nil, toolEvents)
+            return (nil, toolEvents, isUserInput, hasEnterPlanMode, hasExitPlanMode, planDirectives, isAccountingOnly)
         }
 
         let explicitModel = raw.model?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -93,7 +191,7 @@ public struct TranscriptParser: Sendable {
             outputTokens: raw.outputTokens ?? 0,
             conversationId: conversationId
         )
-        return (record, toolEvents)
+        return (record, toolEvents, isUserInput, hasEnterPlanMode, hasExitPlanMode, planDirectives, isAccountingOnly)
     }
 
     public func parseData(_ data: Data, conversationId: String) -> [TranscriptRecord] {
@@ -110,8 +208,25 @@ public struct TranscriptParser: Sendable {
         conversationId: String,
         lastKnownModel: inout String?
     ) -> (records: [TranscriptRecord], toolEvents: [ToolCallEvent]) {
+        var pendingSignals = PendingSwitchState()
+        let res = parseDataWithSignals(
+            data,
+            conversationId: conversationId,
+            lastKnownModel: &lastKnownModel,
+            pendingSignals: &pendingSignals
+        )
+        return (res.records, res.toolEvents)
+    }
+
+    fileprivate func parseDataWithSignals(
+        _ data: Data,
+        conversationId: String,
+        lastKnownModel: inout String?,
+        pendingSignals: inout PendingSwitchState
+    ) -> (records: [TranscriptRecord], toolEvents: [ToolCallEvent], turnSignals: [TurnSwitchSignal]) {
         var results: [TranscriptRecord] = []
         var allTools: [ToolCallEvent] = []
+        var turnSignals: [TurnSwitchSignal] = []
         let decoder = JSONDecoder()
         let newline: UInt8 = 0x0A
         var start = data.startIndex
@@ -124,6 +239,9 @@ public struct TranscriptParser: Sendable {
                 if !parsed.toolEvents.isEmpty {
                     allTools.append(contentsOf: parsed.toolEvents)
                 }
+                if parsed.isUserInput {
+                    pendingSignals.userInput = true
+                }
                 if let record = parsed.record {
                     if record.model.lowercased() != "unknown" {
                         lastKnownModel = record.model
@@ -131,6 +249,22 @@ public struct TranscriptParser: Sendable {
                         hasLeadingUnknown = true
                     }
                     results.append(record)
+                    // Attach current pending boundaries onto accounting records too (e.g. CHECKPOINT naming the new model)
+                    // while keeping pending state alive until the actual model response arrives.
+                    turnSignals.append(TurnSwitchSignal(
+                        precededByUserInput: pendingSignals.userInput,
+                        hasEnterPlanMode: parsed.hasEnterPlanMode,
+                        hasExitPlanMode: parsed.hasExitPlanMode,
+                        precededByEnterPlanMode: pendingSignals.enterPlanMode,
+                        precededByExitPlanMode: pendingSignals.exitPlanMode
+                    ))
+                    if parsed.isAccountingOnly {
+                        pendingSignals.apply(parsed.planDirectives)
+                    } else {
+                        pendingSignals = PendingSwitchState()
+                    }
+                } else {
+                    pendingSignals.apply(parsed.planDirectives)
                 }
             }
             start = end < data.endIndex ? data.index(after: end) : data.endIndex
@@ -149,7 +283,7 @@ public struct TranscriptParser: Sendable {
                 )
             }
         }
-        return (results, allTools)
+        return (results, allTools, turnSignals)
     }
 }
 
@@ -247,6 +381,10 @@ public final class TranscriptIndex: Sendable {
         var lastFailedDBSignature: String? = nil
         var recentToolEvents: [ToolCallEvent] = []
         var latestToolEvent: ToolCallEvent? = nil
+        var turnSignals: [TurnSwitchSignal] = []
+        var pendingUserInput: Bool = false
+        var pendingEnterPlanMode: Bool = false
+        var pendingExitPlanMode: Bool = false
         var evidenceByKey: [TurnEvidenceKey: TurnTelemetryEvidence] = [:]
     }
 
@@ -521,7 +659,8 @@ public final class TranscriptIndex: Sendable {
                             if wasRewritten {
                                 let hadEvidence = !cursor.evidenceByKey.isEmpty
                                 var lastModel: String? = nil
-                                let fresh = readSlice(fd: fd, offset: 0, fileSize: fileSize, conversationId: conversationId, lastKnownModel: &lastModel)
+                                var pendingSignals = TranscriptParser.PendingSwitchState()
+                                let fresh = readSlice(fd: fd, offset: 0, fileSize: fileSize, conversationId: conversationId, lastKnownModel: &lastModel, pendingSignals: &pendingSignals)
                                 cursor = FileCursor(
                                     conversationId: conversationId,
                                     inode: inode,
@@ -535,7 +674,11 @@ public final class TranscriptIndex: Sendable {
                                     lastKnownModel: lastModel,
                                     dbSignature: nil,
                                     recentToolEvents: Self.pruneToolEvents(fresh.toolEvents),
-                                    latestToolEvent: fresh.toolEvents.last
+                                    latestToolEvent: fresh.toolEvents.last,
+                                    turnSignals: fresh.turnSignals,
+                                    pendingUserInput: pendingSignals.userInput,
+                                    pendingEnterPlanMode: pendingSignals.enterPlanMode,
+                                    pendingExitPlanMode: pendingSignals.exitPlanMode
                                 )
                                 if hadEvidence { evidenceChanged = true }
                                 fileChanged = true
@@ -543,13 +686,21 @@ public final class TranscriptIndex: Sendable {
                             } else if fileSize > cursor.byteOffset {
                                 let hadNoModelBefore = (cursor.lastKnownModel == nil)
                                 var lastModel = cursor.lastKnownModel
-                                let delta = readSlice(fd: fd, offset: cursor.byteOffset, fileSize: fileSize, conversationId: conversationId, lastKnownModel: &lastModel)
+                                var pendingSignals = TranscriptParser.PendingSwitchState(
+                                    userInput: cursor.pendingUserInput,
+                                    enterPlanMode: cursor.pendingEnterPlanMode,
+                                    exitPlanMode: cursor.pendingExitPlanMode
+                                )
+                                let delta = readSlice(fd: fd, offset: cursor.byteOffset, fileSize: fileSize, conversationId: conversationId, lastKnownModel: &lastModel, pendingSignals: &pendingSignals)
                                 cursor.byteOffset = delta.newOffset
                                 cursor.mtimeSec = mtimeSec
                                 cursor.mtimeNsec = mtimeNsec
                                 cursor.headFingerprint = upgradedHash
                                 cursor.headFingerprintLength = upgradedLen
                                 cursor.lastKnownModel = lastModel
+                                cursor.pendingUserInput = pendingSignals.userInput
+                                cursor.pendingEnterPlanMode = pendingSignals.enterPlanMode
+                                cursor.pendingExitPlanMode = pendingSignals.exitPlanMode
                                 // Backfill any earlier leading "unknown" records once a real model appears in later steps.
                                 if hadNoModelBefore, let resolvedModel = lastModel {
                                     cursor.records = cursor.records.map { rec in
@@ -574,6 +725,7 @@ public final class TranscriptIndex: Sendable {
                                 }
                                 cursor.records.append(contentsOf: delta.records)
                                 cursor.nominalModels.append(contentsOf: delta.records.map(\.model))
+                                cursor.turnSignals.append(contentsOf: delta.turnSignals)
                                 if !delta.toolEvents.isEmpty {
                                     cursor.recentToolEvents.append(contentsOf: delta.toolEvents)
                                     cursor.recentToolEvents = Self.pruneToolEvents(cursor.recentToolEvents)
@@ -612,7 +764,8 @@ public final class TranscriptIndex: Sendable {
                             maxCount: Self.headFingerprintCap
                         ) ?? Data()
                         var lastModel: String? = nil
-                        let fresh = readSlice(fd: fd, offset: 0, fileSize: fileSize, conversationId: conversationId, lastKnownModel: &lastModel)
+                        var pendingSignals = TranscriptParser.PendingSwitchState()
+                        let fresh = readSlice(fd: fd, offset: 0, fileSize: fileSize, conversationId: conversationId, lastKnownModel: &lastModel, pendingSignals: &pendingSignals)
                         let cursor = FileCursor(
                             conversationId: conversationId,
                             inode: inode,
@@ -626,7 +779,11 @@ public final class TranscriptIndex: Sendable {
                             lastKnownModel: lastModel,
                             dbSignature: nil,
                             recentToolEvents: Self.pruneToolEvents(fresh.toolEvents),
-                            latestToolEvent: fresh.toolEvents.last
+                            latestToolEvent: fresh.toolEvents.last,
+                            turnSignals: fresh.turnSignals,
+                            pendingUserInput: pendingSignals.userInput,
+                            pendingEnterPlanMode: pendingSignals.enterPlanMode,
+                            pendingExitPlanMode: pendingSignals.exitPlanMode
                         )
                         cursors[path] = cursor
                         if !cursor.records.isEmpty {
@@ -1002,6 +1159,34 @@ public final class TranscriptIndex: Sendable {
         return (out, snap.evidenceRevision)
     }
 
+    /// Returns non-persisted per-conversation switch signals (`USER_INPUT` / Plan Mode tool boundaries) keyed by turn identity.
+    public func turnSwitchSignalsSnapshot() -> [String: [TurnEvidenceKey: TurnSwitchSignal]] {
+        let cursors = state.withLock { $0.cursors }
+        var byConv: [String: FileCursor] = [:]
+        for cursor in cursors.values where !cursor.records.isEmpty {
+            let cid = cursor.conversationId
+            if let existing = byConv[cid] {
+                if Self.shouldPreferRecords(cursor.records, over: existing.records) {
+                    byConv[cid] = cursor
+                }
+            } else {
+                byConv[cid] = cursor
+            }
+        }
+        var out: [String: [TurnEvidenceKey: TurnSwitchSignal]] = [:]
+        for (cid, cursor) in byConv {
+            guard cursor.turnSignals.count == cursor.records.count else { continue }
+            var map: [TurnEvidenceKey: TurnSwitchSignal] = [:]
+            for (rec, sig) in zip(cursor.records, cursor.turnSignals) where !sig.isEmpty {
+                map[TurnEvidenceKey(record: rec)] = sig
+            }
+            if !map.isEmpty {
+                out[cid] = map
+            }
+        }
+        return out
+    }
+
     /// Returns a read-only per-conversation summary of enum tool names (latest tool and 1-hour coarse counts).
     public func toolActivitySnapshot(now: Date = Date()) -> [String: ConversationToolActivity] {
         let cursors = state.withLock { $0.cursors }
@@ -1060,15 +1245,16 @@ public final class TranscriptIndex: Sendable {
         offset: UInt64,
         fileSize: UInt64,
         conversationId: String,
-        lastKnownModel: inout String?
-    ) -> (records: [TranscriptRecord], toolEvents: [ToolCallEvent], newOffset: UInt64) {
-        guard fileSize > offset else { return ([], [], offset) }
+        lastKnownModel: inout String?,
+        pendingSignals: inout TranscriptParser.PendingSwitchState
+    ) -> (records: [TranscriptRecord], toolEvents: [ToolCallEvent], turnSignals: [TurnSwitchSignal], newOffset: UInt64) {
+        guard fileSize > offset else { return ([], [], [], offset) }
         guard lseek(fd, off_t(offset), SEEK_SET) == off_t(offset) else {
-            return ([], [], offset)
+            return ([], [], [], offset)
         }
         guard let data = VersionedJSONFileStore.readAll(fd: fd, expectedSize: off_t(fileSize - offset)),
               !data.isEmpty else {
-            return ([], [], offset)
+            return ([], [], [], offset)
         }
 
         // Only advance offset up to the last complete newline so partial trailing writes are retried next refresh.
@@ -1076,15 +1262,17 @@ public final class TranscriptIndex: Sendable {
         if let lastNewline = data.lastIndex(of: newline) {
             let completeLength = data.distance(from: data.startIndex, to: lastNewline) + 1
             let completeData = data.prefix(completeLength)
-            let parsed = parser.parseDataWithTools(completeData, conversationId: conversationId, lastKnownModel: &lastKnownModel)
-            return (parsed.records, parsed.toolEvents, offset + UInt64(completeLength))
+            let parsed = parser.parseDataWithSignals(completeData, conversationId: conversationId, lastKnownModel: &lastKnownModel, pendingSignals: &pendingSignals)
+            return (parsed.records, parsed.toolEvents, parsed.turnSignals, offset + UInt64(completeLength))
         } else {
-            // Single line without trailing newline: attempt parse, only advance if valid JSON record.
-            let parsed = parser.parseDataWithTools(data, conversationId: conversationId, lastKnownModel: &lastKnownModel)
-            if !parsed.records.isEmpty || !parsed.toolEvents.isEmpty {
-                return (parsed.records, parsed.toolEvents, offset + UInt64(data.count))
+            // Single line without trailing newline: attempt parse, only advance if valid JSON record or signal state changed.
+            var tentativePending = pendingSignals
+            let parsed = parser.parseDataWithSignals(data, conversationId: conversationId, lastKnownModel: &lastKnownModel, pendingSignals: &tentativePending)
+            if !parsed.records.isEmpty || !parsed.toolEvents.isEmpty || tentativePending != pendingSignals {
+                pendingSignals = tentativePending
+                return (parsed.records, parsed.toolEvents, parsed.turnSignals, offset + UInt64(data.count))
             }
-            return ([], [], offset)
+            return ([], [], [], offset)
         }
     }
 }
