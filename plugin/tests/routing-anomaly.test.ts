@@ -1,0 +1,862 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import {
+  ConversationTelemetryReader,
+  decodeGenerationRow,
+  enrichRecordsWithGenRows,
+  isTrustedModelNameCandidate,
+  KNOWN_MODEL_ENUMS,
+  loadNodeSqliteSync,
+  turnEvidenceKey,
+  type SqliteDatabaseSyncCtor,
+} from '../src/core/conversationTelemetry.ts';
+import { UsageMonitorEngine } from '../src/core/engine.ts';
+import { UsageLedger } from '../src/core/ledger.ts';
+import {
+  analyzeSessionRouting,
+  buildModelBaselineIndex,
+  compareModelTier,
+  detectFieldMismatch,
+  parseStrictModelIdentity,
+  summarizeDashboardRouting,
+} from '../src/core/routingAnomaly.ts';
+import { TranscriptIndex } from '../src/core/transcript.ts';
+import type {
+  TelemetryMatchConfidence,
+  ThinkingAccountingState,
+  TranscriptRecord,
+  TurnTelemetryEvidence,
+} from '../src/shared/types.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const fixturesPath = path.resolve(__dirname, '../../shared/routing-anomaly-fixtures.json');
+
+interface SharedFixtures {
+  version: number;
+  identityCases: Array<{
+    input: string;
+    family: string;
+    effort: string;
+    isOrchestratorWrapper: boolean;
+    isReasoningModel: boolean;
+    tierGroup: string | null;
+  }>;
+  tierCompareCases: Array<{
+    from: string;
+    to: string;
+    expected: -1 | 0 | 1;
+  }>;
+  fieldMismatchCases: Array<{
+    name: string;
+    nominalModel: string;
+    matchConfidence: 'exact_unique' | 'ambiguous' | 'unmatched';
+    chatModelEnum?: number;
+    usageModelEnum?: number;
+    executionModelEnum?: number;
+    rawModelId?: string;
+    displayModelName?: string;
+    expectConflict: boolean;
+  }>;
+  sessionCases: Array<{
+    name: string;
+    baselineCount: number;
+    baselineInFuture?: boolean;
+    turns: Array<{
+      offsetSec: number;
+      model: string;
+      input: number;
+      cache: number;
+      output: number;
+      thinking?: number;
+      ttftMs?: number;
+      streamingMs?: number;
+      thinkingState?: ThinkingAccountingState;
+      matchConfidence?: TelemetryMatchConfidence;
+    }>;
+    expectStatus: 'ok' | 'suspected' | 'hard';
+    expectKinds: string[];
+    expectHardCount: number;
+    expectSuspectedCount: number;
+    expectSwitchCount: number;
+    expectWithCacheCliff?: boolean;
+    expectAnchorOffsetSec?: number;
+  }>;
+}
+
+const fixtures = JSON.parse(fs.readFileSync(fixturesPath, 'utf8')) as SharedFixtures;
+
+function encodeVarint(value: number | bigint): Buffer {
+  let v = BigInt.asUintN(64, BigInt(value));
+  const bytes: number[] = [];
+  while (true) {
+    const b = Number(v & 0x7fn);
+    v >>= 7n;
+    if (v !== 0n) bytes.push(b | 0x80);
+    else {
+      bytes.push(b);
+      break;
+    }
+  }
+  return Buffer.from(bytes);
+}
+
+function pbVarint(field: number, value: number | bigint): Buffer {
+  return Buffer.concat([encodeVarint((BigInt(field) << 3n) | 0n), encodeVarint(value)]);
+}
+
+function pbBytes(field: number, payload: Buffer): Buffer {
+  return Buffer.concat([
+    encodeVarint((BigInt(field) << 3n) | 2n),
+    encodeVarint(payload.length),
+    payload,
+  ]);
+}
+
+function pbDurationMs(ms: number): Buffer {
+  const sec = Math.floor(ms / 1000);
+  const nanos = Math.round((ms % 1000) * 1_000_000);
+  const parts: Buffer[] = [];
+  if (sec > 0) parts.push(pbVarint(1, sec));
+  if (nanos > 0) parts.push(pbVarint(2, nanos));
+  return Buffer.concat(parts);
+}
+
+function syntheticGenBlob(opts: {
+  chatModelEnum?: number;
+  usageModelEnum?: number;
+  executionModelEnum?: number;
+  rawModelId?: string;
+  displayModelName?: string;
+  input: number;
+  cache: number;
+  output: number;
+  thinking?: number;
+  reply?: number;
+  ttftMs?: number;
+  streamingMs?: number;
+}): Buffer {
+  const usageParts: Buffer[] = [];
+  if (opts.usageModelEnum !== undefined) usageParts.push(pbVarint(1, opts.usageModelEnum));
+  if (opts.input > 0) usageParts.push(pbVarint(2, opts.input));
+  if (opts.output > 0) usageParts.push(pbVarint(3, opts.output));
+  if (opts.cache > 0) usageParts.push(pbVarint(5, opts.cache));
+  if (opts.thinking !== undefined) usageParts.push(pbVarint(9, opts.thinking));
+  if (opts.reply !== undefined) usageParts.push(pbVarint(10, opts.reply));
+
+  const chatParts: Buffer[] = [];
+  if (opts.chatModelEnum !== undefined) chatParts.push(pbVarint(3, opts.chatModelEnum));
+  chatParts.push(pbBytes(4, Buffer.concat(usageParts)));
+  if (opts.ttftMs !== undefined) chatParts.push(pbBytes(11, pbDurationMs(opts.ttftMs)));
+  if (opts.streamingMs !== undefined) chatParts.push(pbBytes(12, pbDurationMs(opts.streamingMs)));
+  if (opts.rawModelId !== undefined) chatParts.push(pbBytes(19, Buffer.from(opts.rawModelId, 'utf8')));
+  if (opts.displayModelName !== undefined) {
+    chatParts.push(pbBytes(21, Buffer.from(opts.displayModelName, 'utf8')));
+  }
+
+  const genParts: Buffer[] = [pbBytes(1, Buffer.concat(chatParts))];
+  if (opts.executionModelEnum !== undefined) {
+    genParts.push(pbBytes(3, pbBytes(60, pbVarint(1, opts.executionModelEnum))));
+  }
+  return Buffer.concat(genParts);
+}
+
+function writeConvDb(DatabaseSync: SqliteDatabaseSyncCtor, dbPath: string, blobs: Buffer[]): void {
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec('CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER);');
+    db.exec('DELETE FROM gen_metadata;');
+    const stmt = db.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?);');
+    blobs.forEach((blob, idx) => stmt.run(idx, blob, blob.length));
+  } finally {
+    db.close();
+  }
+}
+
+test('T1 shared parity fixtures: strict ModelIdentity, tierCompare, and fieldMismatch cases', () => {
+  for (const c of fixtures.identityCases) {
+    const id = parseStrictModelIdentity(c.input);
+    assert.equal(id.family, c.family, `family mismatch for "${c.input}"`);
+    assert.equal(id.effort, c.effort, `effort mismatch for "${c.input}"`);
+    assert.equal(id.isOrchestratorWrapper, c.isOrchestratorWrapper, `orch mismatch for "${c.input}"`);
+    assert.equal(id.isReasoningModel, c.isReasoningModel, `reasoning mismatch for "${c.input}"`);
+    assert.equal(id.tierGroup, c.tierGroup, `tierGroup mismatch for "${c.input}"`);
+  }
+
+  for (const c of fixtures.tierCompareCases) {
+    const got = compareModelTier(
+      parseStrictModelIdentity(c.from),
+      parseStrictModelIdentity(c.to),
+    );
+    assert.equal(got, c.expected, `tier compare "${c.from}" vs "${c.to}"`);
+  }
+
+  for (const c of fixtures.fieldMismatchCases) {
+    const ev: TurnTelemetryEvidence = {
+      matchConfidence: c.matchConfidence,
+      nominalModel: c.nominalModel,
+      thinkingState: 'positive',
+      chatModelEnum: c.chatModelEnum,
+      usageModelEnum: c.usageModelEnum,
+      executionModelEnum: c.executionModelEnum,
+      rawModelId: c.rawModelId,
+      displayModelName: c.displayModelName,
+    };
+    const match = detectFieldMismatch(ev, KNOWN_MODEL_ENUMS);
+    assert.equal(Boolean(match), c.expectConflict, c.name);
+  }
+
+  // Strict privacy guard rejects ASCII prose containing a known model name
+  const ts = Date.parse('2026-12-12T10:00:00Z');
+  assert.equal(isTrustedModelNameCandidate('Please use Gemini 4 Neon today', ts), false);
+  assert.equal(isTrustedModelNameCandidate('Gemini 4 Neon (XHigh)', ts), true);
+  assert.equal(isTrustedModelNameCandidate('Gemini 4 Hydrogen (XHigh)', ts), true);
+  assert.equal(KNOWN_MODEL_ENUMS.get(1531), 'Gemini 4 Hydrogen (XHigh)');
+  assert.equal(KNOWN_MODEL_ENUMS.get(1667), 'Orchestrator (Carbon)');
+});
+
+test('T1 wire-level thinkingState distinguishes positive, explicit_zero (f9=0 or f10==f3), and unknown', () => {
+  const pos = decodeGenerationRow(
+    syntheticGenBlob({ chatModelEnum: 1535, usageModelEnum: 1535, input: 1000, cache: 5000, output: 300, thinking: 120, reply: 180 }),
+    0,
+  );
+  assert.equal(pos?.thinkingState, 'positive');
+  assert.equal(pos?.thinkingTokens, 120);
+  assert.equal(pos?.usageModelEnum, 1535);
+  assert.equal(pos?.idx, 0);
+
+  const explicitZeroF9 = decodeGenerationRow(
+    syntheticGenBlob({ chatModelEnum: 1535, usageModelEnum: 1535, input: 1000, cache: 5000, output: 300, thinking: 0, reply: 300 }),
+    1,
+  );
+  assert.equal(explicitZeroF9?.thinkingState, 'explicit_zero');
+  assert.equal(explicitZeroF9?.thinkingTokens, undefined);
+
+  const explicitZeroProto3Omit = decodeGenerationRow(
+    syntheticGenBlob({ chatModelEnum: 1535, usageModelEnum: 1535, input: 1000, cache: 5000, output: 300, reply: 300 }),
+    2,
+  );
+  assert.equal(explicitZeroProto3Omit?.thinkingState, 'explicit_zero');
+
+  const missingBoth = decodeGenerationRow(
+    syntheticGenBlob({ chatModelEnum: 1535, usageModelEnum: 1535, input: 1000, cache: 5000, output: 300 }),
+    3,
+  );
+  assert.equal(missingBoth?.thinkingState, 'unknown');
+
+  const invalidOverflow = decodeGenerationRow(
+    syntheticGenBlob({ chatModelEnum: 1535, usageModelEnum: 1535, input: 1000, cache: 5000, output: 100, thinking: 999 }),
+    4,
+  );
+  assert.equal(invalidOverflow?.thinkingState, 'unknown');
+});
+
+test('T1 Tracer Bullet: non-persisted evidence overlay survives UsageLedger v1 rebuilds, DB-only updates, and clears on DB removal', () => {
+  const DatabaseSync = loadNodeSqliteSync();
+  assert.ok(DatabaseSync);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aum-t1-tracer-'));
+  try {
+    const brainDir = path.join(tmp, 'brain');
+    const convDir = path.join(tmp, 'conversations');
+    const ledgerPath = path.join(tmp, 'ledger.json');
+    const cid = 'conv-t1-mismatch';
+    const logsDir = path.join(brainDir, cid, '.system_generated', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(logsDir, 'transcript.jsonl'),
+      JSON.stringify({
+        created_at: '2026-12-13T08:00:00.000Z',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 4000,
+        cache_read_tokens: 40000,
+        output_tokens: 500,
+      }) + '\n',
+      'utf8',
+    );
+
+    const dbPath = path.join(convDir, `${cid}.db`);
+    // Initial DB: clean Neon XHigh
+    writeConvDb(DatabaseSync, dbPath, [
+      syntheticGenBlob({
+        chatModelEnum: 1535,
+        usageModelEnum: 1535,
+        rawModelId: 'gemini-4-neon',
+        displayModelName: 'Gemini 4 Neon (XHigh)',
+        input: 4000,
+        cache: 40000,
+        output: 500,
+        thinking: 250,
+        reply: 250,
+      }),
+    ]);
+
+    const ledger = new UsageLedger(ledgerPath);
+    const reader = new ConversationTelemetryReader(convDir, DatabaseSync);
+    const index = new TranscriptIndex(brainDir, ledger, reader);
+
+    // First scan (seeds ledger + builds evidence side-table)
+    const scan1 = index.refresh({ now: new Date('2026-12-13T08:01:00.000Z') });
+    assert.equal(scan1.records.length, 1);
+    const key = turnEvidenceKey(scan1.records[0]!);
+    const ev1 = scan1.evidenceByConversationId?.get(cid)?.get(key);
+    assert.ok(ev1, 'Evidence must survive UsageLedger reconstruction');
+    assert.equal(ev1.matchConfidence, 'exact_unique');
+    assert.equal(ev1.thinkingState, 'positive');
+    assert.equal(detectFieldMismatch(ev1, KNOWN_MODEL_ENUMS), null);
+
+    // Verify UsageLedger v1 JSON on disk strictly preserves ONLY original fields (t,m,i,c,o,k,f,s)
+    const rawLedger = JSON.parse(fs.readFileSync(ledgerPath, 'utf8')) as {
+      version: number;
+      conversations: Record<string, Array<Record<string, unknown>>>;
+    };
+    assert.equal(rawLedger.version, 1);
+    const allowedKeys = new Set(['t', 'm', 'i', 'c', 'o', 'k', 'f', 's']);
+    for (const k of Object.keys(rawLedger.conversations[cid]![0]!)) {
+      assert.ok(allowedKeys.has(k), `Unexpected persisted ledger key: ${k}`);
+    }
+
+    // Second scan with no file changes: evidence must still be present & revision unchanged
+    const rev1 = scan1.evidenceRevision ?? 0;
+    const scan2 = index.refresh({ now: new Date('2026-12-13T08:01:05.000Z') });
+    assert.equal(scan2.evidenceRevision, rev1);
+    assert.ok(scan2.evidenceByConversationId?.get(cid)?.get(key));
+
+    // DB-only update (transcript untouched): introduce chatEnum 1535 vs usageEnum 1533 mismatch!
+    writeConvDb(DatabaseSync, dbPath, [
+      syntheticGenBlob({
+        chatModelEnum: 1535,
+        usageModelEnum: 1533,
+        rawModelId: 'gemini-4-neon',
+        displayModelName: 'Gemini 4 Neon (XHigh)',
+        input: 4000,
+        cache: 40000,
+        output: 500,
+        thinking: 250,
+        reply: 250,
+      }),
+    ]);
+    // Bump mtime slightly to guarantee signature change on coarse filesystems
+    const nextTime = new Date(Date.now() + 2000);
+    fs.utimesSync(dbPath, nextTime, nextTime);
+
+    const scan3 = index.refresh({ now: new Date('2026-12-13T08:01:10.000Z') });
+    assert.ok((scan3.evidenceRevision ?? 0) > rev1, 'DB-only update must bump evidenceRevision');
+    const ev3 = scan3.evidenceByConversationId?.get(cid)?.get(key);
+    assert.ok(ev3);
+    const conflict = detectFieldMismatch(ev3, KNOWN_MODEL_ENUMS);
+    assert.ok(conflict, 'DB-only mismatch must be caught after ledger rebuild');
+    assert.equal(conflict.leftSource, 'chatEnum');
+    assert.equal(conflict.rightSource, 'usageEnum');
+
+    // DB deletion clears evidence cleanly and bumps revision
+    const rev3 = scan3.evidenceRevision ?? 0;
+    fs.rmSync(dbPath, { force: true });
+    const scan4 = index.refresh({ now: new Date('2026-12-13T08:01:15.000Z') });
+    assert.ok((scan4.evidenceRevision ?? 0) > rev3, 'DB removal must bump evidenceRevision');
+    assert.equal(scan4.evidenceByConversationId?.get(cid), undefined);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('T2 shared parity fixtures: all 14 sessionCases match expected status, kinds, and counts', () => {
+  const baseTs = Date.parse('2026-12-13T10:00:00.000Z');
+  const nowMs = baseTs + 3600 * 1000;
+
+  for (const c of fixtures.sessionCases) {
+    const allRecords: TranscriptRecord[] = [];
+    const allEvidence = new Map<string, Map<string, TurnTelemetryEvidence>>();
+
+    // Synthesize baseline history from another conversation ("baseline-conv")
+    if (c.baselineCount > 0) {
+      const baseEvMap = new Map<string, TurnTelemetryEvidence>();
+      for (let i = 0; i < c.baselineCount; i += 1) {
+        const ts = c.baselineInFuture
+          ? baseTs + (i + 1) * 60_000 + 300_000
+          : baseTs - (c.baselineCount - i + 5) * 60_000;
+        const rec: TranscriptRecord = {
+          conversationId: 'baseline-conv',
+          timestampMs: ts,
+          model: 'gemini-4-neon-xhigh',
+          inputTokens: 2000,
+          cacheReadTokens: 45000,
+          outputTokens: 300,
+          thinkingTokens: 150,
+          ttftMs: 5000,
+          streamingMs: 1500, // 200 tok/s
+        };
+        allRecords.push(rec);
+        baseEvMap.set(turnEvidenceKey(rec), {
+          matchConfidence: 'exact_unique',
+          nominalModel: rec.model,
+          thinkingState: 'positive',
+        });
+      }
+      allEvidence.set('baseline-conv', baseEvMap);
+    }
+
+    const sessionRecords: TranscriptRecord[] = [];
+    const sessionEvMap = new Map<string, TurnTelemetryEvidence>();
+    for (const t of c.turns) {
+      const rec: TranscriptRecord = {
+        conversationId: 'target-conv',
+        timestampMs: baseTs + t.offsetSec * 1000,
+        model: t.model,
+        inputTokens: t.input,
+        cacheReadTokens: t.cache,
+        outputTokens: t.output,
+        ...(t.thinking !== undefined ? { thinkingTokens: t.thinking } : {}),
+        ...(t.ttftMs !== undefined ? { ttftMs: t.ttftMs } : {}),
+        ...(t.streamingMs !== undefined ? { streamingMs: t.streamingMs } : {}),
+      };
+      sessionRecords.push(rec);
+      allRecords.push(rec);
+      sessionEvMap.set(turnEvidenceKey(rec), {
+        matchConfidence: t.matchConfidence ?? 'exact_unique',
+        nominalModel: rec.model,
+        thinkingState: t.thinkingState ?? 'unknown',
+      });
+    }
+    allEvidence.set('target-conv', sessionEvMap);
+
+    const baselineIndex = buildModelBaselineIndex(
+      allRecords,
+      c.baselineInFuture ? nowMs + 10 * 3600 * 1000 : nowMs,
+      allEvidence,
+      KNOWN_MODEL_ENUMS,
+    );
+    const analysis = analyzeSessionRouting({
+      conversationId: 'target-conv',
+      records: sessionRecords,
+      evidenceByKey: sessionEvMap,
+      baselineIndex,
+      knownEnums: KNOWN_MODEL_ENUMS,
+      evidenceRevision: 1,
+    });
+
+    assert.equal(analysis.health.status, c.expectStatus, `status mismatch: ${c.name}`);
+    assert.equal(analysis.health.hardCount, c.expectHardCount, `hardCount mismatch: ${c.name}`);
+    assert.equal(
+      analysis.health.suspectedCount,
+      c.expectSuspectedCount,
+      `suspectedCount mismatch: ${c.name}`,
+    );
+    assert.equal(
+      analysis.health.switchCount,
+      c.expectSwitchCount,
+      `switchCount mismatch: ${c.name}`,
+    );
+    assert.deepEqual(
+      analysis.events.map((e) => e.kind),
+      c.expectKinds,
+      `event kinds mismatch: ${c.name}`,
+    );
+    if (c.expectWithCacheCliff !== undefined) {
+      assert.equal(
+        Boolean(analysis.events[0]?.withCacheCliff),
+        c.expectWithCacheCliff,
+        `withCacheCliff mismatch: ${c.name}`,
+      );
+    }
+    if (c.expectAnchorOffsetSec !== undefined) {
+      assert.equal(
+        analysis.events[0]?.anchorTimestampMs,
+        baseTs + c.expectAnchorOffsetSec * 1000,
+        `anchorTimestampMs mismatch: ${c.name}`,
+      );
+    }
+  }
+});
+
+test('T2 negative boundaries: ambiguous duplicate triplets, compaction break, 24h summary, and large history speed', () => {
+  const baseTs = Date.parse('2026-12-13T10:00:00.000Z');
+
+  // 1. Duplicate (input, cache, output) triplets -> matchConfidence = 'ambiguous' skips transcript-vs-db cross mismatch
+  const dupRecords: TranscriptRecord[] = [
+    {
+      conversationId: 'dup-conv',
+      timestampMs: baseTs,
+      model: 'gemini-4-neon-xhigh',
+      inputTokens: 1000,
+      cacheReadTokens: 10000,
+      outputTokens: 300,
+    },
+    {
+      conversationId: 'dup-conv',
+      timestampMs: baseTs + 10_000,
+      model: 'gemini-4-neon-xhigh',
+      inputTokens: 1000,
+      cacheReadTokens: 10000,
+      outputTokens: 300,
+    },
+  ];
+  const enrichedDup = enrichRecordsWithGenRows(
+    dupRecords,
+    [
+      {
+        idx: 0,
+        inputTokens: 1000,
+        cacheReadTokens: 10000,
+        outputTokens: 300,
+        thinkingTokens: 120,
+        thinkingState: 'positive',
+        modelEnum: 1530,
+        usageModelEnum: 1530,
+        rawModelId: 'gemini-4-hydrogen-tiered-high',
+        displayModelName: 'Gemini 4 Hydrogen (High)',
+      },
+      {
+        idx: 1,
+        inputTokens: 1000,
+        cacheReadTokens: 10000,
+        outputTokens: 300,
+        thinkingTokens: 120,
+        thinkingState: 'positive',
+        modelEnum: 1530,
+        usageModelEnum: 1530,
+        rawModelId: 'gemini-4-hydrogen-tiered-high',
+        displayModelName: 'Gemini 4 Hydrogen (High)',
+      },
+    ],
+    8,
+    dupRecords.map((r) => r.model),
+  );
+  for (const ev of enrichedDup.evidenceByKey.values()) {
+    assert.equal(ev.matchConfidence, 'ambiguous');
+    assert.equal(detectFieldMismatch(ev, KNOWN_MODEL_ENUMS), null);
+  }
+
+  // 2. Context compaction breaks contiguous telemetry_drift chain
+  const baselineRecords: TranscriptRecord[] = [];
+  const allEv = new Map<string, Map<string, TurnTelemetryEvidence>>();
+  const baseEv = new Map<string, TurnTelemetryEvidence>();
+  for (let i = 0; i < 25; i += 1) {
+    const rec: TranscriptRecord = {
+      conversationId: 'base',
+      timestampMs: baseTs - (30 - i) * 60_000,
+      model: 'gemini-4-neon-xhigh',
+      inputTokens: 2000,
+      cacheReadTokens: 80000,
+      outputTokens: 300,
+      thinkingTokens: 150,
+      ttftMs: 5000,
+      streamingMs: 1500,
+    };
+    baselineRecords.push(rec);
+    baseEv.set(turnEvidenceKey(rec), {
+      matchConfidence: 'exact_unique',
+      nominalModel: rec.model,
+      thinkingState: 'positive',
+    });
+  }
+  allEv.set('base', baseEv);
+
+  const compactedTurns: TranscriptRecord[] = [
+    { conversationId: 'cmp', timestampMs: baseTs, model: 'gemini-4-neon-xhigh', inputTokens: 2000, cacheReadTokens: 118000, outputTokens: 360, thinkingTokens: 25, ttftMs: 1500, streamingMs: 1000 },
+    { conversationId: 'cmp', timestampMs: baseTs + 30_000, model: 'gemini-4-neon-xhigh', inputTokens: 2000, cacheReadTokens: 120000, outputTokens: 360, thinkingTokens: 25, ttftMs: 1500, streamingMs: 1000 },
+    // Compaction drop: 122k -> 42k (>35k drop, <=70%) breaks chain before 3rd turn
+    { conversationId: 'cmp', timestampMs: baseTs + 60_000, model: 'gemini-4-neon-xhigh', inputTokens: 2000, cacheReadTokens: 40000, outputTokens: 360, thinkingTokens: 25, ttftMs: 1500, streamingMs: 1000 },
+  ];
+  const cmpEv = new Map<string, TurnTelemetryEvidence>();
+  for (const r of compactedTurns) {
+    cmpEv.set(turnEvidenceKey(r), {
+      matchConfidence: 'exact_unique',
+      nominalModel: r.model,
+      thinkingState: 'positive',
+    });
+  }
+  allEv.set('cmp', cmpEv);
+  const cmpBaseline = buildModelBaselineIndex(
+    [...baselineRecords, ...compactedTurns],
+    baseTs + 120_000,
+    allEv,
+    KNOWN_MODEL_ENUMS,
+  );
+  const cmpAnalysis = analyzeSessionRouting({
+    conversationId: 'cmp',
+    records: compactedTurns,
+    evidenceByKey: cmpEv,
+    baselineIndex: cmpBaseline,
+    knownEnums: KNOWN_MODEL_ENUMS,
+  });
+  assert.equal(cmpAnalysis.health.status, 'ok');
+  assert.equal(cmpAnalysis.health.suspectedCount, 0);
+
+  // 3. summarizeDashboardRouting filters to 24h recent sessions and prioritizes hard > suspected
+  const summary = summarizeDashboardRouting(
+    [
+      {
+        conversationId: 'old-hard',
+        title: 'Old Hard',
+        lastUpdatedMs: baseTs - 25 * 3600 * 1000,
+        health: {
+          status: 'hard',
+          hardCount: 2,
+          suspectedCount: 0,
+          switchCount: 0,
+          evidenceRevision: '1',
+          latestAnomaly: {
+            severity: 'hard',
+            kind: 'thinking_dropped',
+            turnIndex: 1,
+            affectedTurns: [1],
+            anchorTimestampMs: baseTs - 25 * 3600 * 1000,
+            modelKey: 'gemini-4-neon:xhigh',
+            summaryZh: 'old',
+            summaryEn: 'old',
+          },
+        },
+      },
+      {
+        conversationId: 'recent-suspected',
+        title: 'Recent Suspected',
+        lastUpdatedMs: baseTs - 1000,
+        health: {
+          status: 'suspected',
+          hardCount: 0,
+          suspectedCount: 1,
+          switchCount: 0,
+          evidenceRevision: '1',
+          latestAnomaly: {
+            severity: 'suspected',
+            kind: 'telemetry_drift',
+            turnIndex: 3,
+            affectedTurns: [3, 4, 5],
+            anchorTimestampMs: baseTs - 1000,
+            modelKey: 'gemini-4-neon:xhigh',
+            summaryZh: 'suspected',
+            summaryEn: 'suspected',
+          },
+        },
+      },
+      {
+        conversationId: 'recent-hard',
+        title: 'Recent Hard',
+        lastUpdatedMs: baseTs - 60_000,
+        health: {
+          status: 'hard',
+          hardCount: 1,
+          suspectedCount: 0,
+          switchCount: 0,
+          evidenceRevision: '1',
+          latestAnomaly: {
+            severity: 'hard',
+            kind: 'model_field_mismatch',
+            turnIndex: 2,
+            affectedTurns: [2],
+            anchorTimestampMs: baseTs - 60_000,
+            modelKey: 'gemini-4-neon:xhigh',
+            summaryZh: 'hard',
+            summaryEn: 'hard',
+          },
+        },
+      },
+    ],
+    baseTs,
+  );
+  assert.equal(summary.status, 'hard');
+  assert.equal(summary.hardCount, 1);
+  assert.equal(summary.suspectedCount, 1);
+  assert.equal(summary.affectedSessionCount, 2);
+  assert.equal(summary.latestSessionId, 'recent-hard');
+
+  // 4. Performance check: 25,000 low-thinking turns across 25 sessions (every window queries baseline!) must stay fast
+  const perfRecords: TranscriptRecord[] = [];
+  for (let s = 0; s < 25; s += 1) {
+    for (let t = 0; t < 1000; t += 1) {
+      perfRecords.push({
+        conversationId: `perf-${s}`,
+        timestampMs: baseTs - (25000 - (s * 1000 + t)) * 1000,
+        model: 'gemini-4-neon-xhigh',
+        inputTokens: 2000,
+        cacheReadTokens: 40000,
+        outputTokens: 300,
+        thinkingTokens: 30, // 10% < 20% forces baseline lookup on every sliding window
+        ttftMs: 4500,
+        streamingMs: 1400,
+      });
+    }
+  }
+  const t0 = performance.now();
+  const perfBaseline = buildModelBaselineIndex(perfRecords, baseTs + 1000, undefined, KNOWN_MODEL_ENUMS);
+  for (let s = 0; s < 25; s += 1) {
+    analyzeSessionRouting({
+      conversationId: `perf-${s}`,
+      records: perfRecords.slice(s * 1000, (s + 1) * 1000),
+      baselineIndex: perfBaseline,
+      knownEnums: KNOWN_MODEL_ENUMS,
+    });
+  }
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 350, `25000-turn low-thinking analysis took ${elapsedMs.toFixed(1)}ms (>350ms)`);
+
+  // 5. >500 recent samples from the current conversation must NOT evict earlier external baseline samples
+  const selfHeavyRecords: TranscriptRecord[] = [];
+  const selfHeavyEv = new Map<string, Map<string, TurnTelemetryEvidence>>();
+  const extEv = new Map<string, TurnTelemetryEvidence>();
+  for (let i = 0; i < 25; i += 1) {
+    const rec: TranscriptRecord = {
+      conversationId: 'ext-base',
+      timestampMs: baseTs - (700 - i) * 60_000,
+      model: 'gemini-4-neon-xhigh',
+      inputTokens: 2000,
+      cacheReadTokens: 45000,
+      outputTokens: 300,
+      thinkingTokens: 150,
+      ttftMs: 5000,
+      streamingMs: 1500,
+    };
+    selfHeavyRecords.push(rec);
+    extEv.set(turnEvidenceKey(rec), {
+      matchConfidence: 'exact_unique',
+      nominalModel: rec.model,
+      thinkingState: 'positive',
+    });
+  }
+  selfHeavyEv.set('ext-base', extEv);
+
+  const longSelfTurns: TranscriptRecord[] = [];
+  const longSelfEv = new Map<string, TurnTelemetryEvidence>();
+  for (let i = 0; i < 550; i += 1) {
+    const rec: TranscriptRecord = {
+      conversationId: 'long-self',
+      timestampMs: baseTs - (560 - i) * 30_000,
+      model: 'gemini-4-neon-xhigh',
+      inputTokens: 2000,
+      cacheReadTokens: 50000,
+      outputTokens: 300,
+      thinkingTokens: 150,
+      ttftMs: 5000,
+      streamingMs: 1500,
+    };
+    longSelfTurns.push(rec);
+    selfHeavyRecords.push(rec);
+    longSelfEv.set(turnEvidenceKey(rec), {
+      matchConfidence: 'exact_unique',
+      nominalModel: rec.model,
+      thinkingState: 'positive',
+    });
+  }
+  for (let i = 0; i < 3; i += 1) {
+    const rec: TranscriptRecord = {
+      conversationId: 'long-self',
+      timestampMs: baseTs + i * 30_000,
+      model: 'gemini-4-neon-xhigh',
+      inputTokens: 2000,
+      cacheReadTokens: 50000,
+      outputTokens: 360,
+      thinkingTokens: 24,
+      ttftMs: 1500,
+      streamingMs: 1000,
+    };
+    longSelfTurns.push(rec);
+    selfHeavyRecords.push(rec);
+    longSelfEv.set(turnEvidenceKey(rec), {
+      matchConfidence: 'exact_unique',
+      nominalModel: rec.model,
+      thinkingState: 'positive',
+    });
+  }
+  selfHeavyEv.set('long-self', longSelfEv);
+
+  const selfHeavyBaseline = buildModelBaselineIndex(
+    selfHeavyRecords,
+    baseTs + 120_000,
+    selfHeavyEv,
+    KNOWN_MODEL_ENUMS,
+  );
+  const selfHeavyAnalysis = analyzeSessionRouting({
+    conversationId: 'long-self',
+    records: longSelfTurns,
+    evidenceByKey: longSelfEv,
+    baselineIndex: selfHeavyBaseline,
+    knownEnums: KNOWN_MODEL_ENUMS,
+  });
+  assert.equal(selfHeavyAnalysis.health.status, 'suspected');
+  assert.equal(selfHeavyAnalysis.health.suspectedCount, 1);
+});
+
+test('T2 UsageMonitorEngine buildPayload and getSessionRequests share identical routing results', async () => {
+  const DatabaseSync = loadNodeSqliteSync();
+  assert.ok(DatabaseSync);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aum-t2-engine-'));
+  try {
+    const brainDir = path.join(tmp, 'brain');
+    const convDir = path.join(tmp, 'conversations');
+    const cid = 'conv-engine-parity';
+    const logsDir = path.join(brainDir, cid, '.system_generated', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(logsDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          created_at: '2026-12-13T09:00:00.000Z',
+          model: 'gemini-4-neon-xhigh',
+          input_tokens: 3000,
+          cache_read_tokens: 30000,
+          output_tokens: 300,
+        }),
+        JSON.stringify({
+          created_at: '2026-12-13T09:01:00.000Z',
+          model: 'gemini-4-neon-xhigh',
+          input_tokens: 3100,
+          cache_read_tokens: 31000,
+          output_tokens: 260,
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    writeConvDb(DatabaseSync, path.join(convDir, `${cid}.db`), [
+      syntheticGenBlob({
+        chatModelEnum: 1535,
+        usageModelEnum: 1535,
+        rawModelId: 'gemini-4-neon',
+        displayModelName: 'Gemini 4 Neon (XHigh)',
+        input: 3000,
+        cache: 30000,
+        output: 300,
+        thinking: 150,
+        reply: 150,
+      }),
+      syntheticGenBlob({
+        chatModelEnum: 1535,
+        usageModelEnum: 1535,
+        rawModelId: 'gemini-4-neon',
+        displayModelName: 'Gemini 4 Neon (XHigh)',
+        input: 3100,
+        cache: 31000,
+        output: 260,
+        reply: 260, // explicit_zero via proto3 omit (f10 == f3) on long output >= 200
+      }),
+    ]);
+
+    const engine = new UsageMonitorEngine({
+      homeDir: tmp,
+      env: {
+        AUM_BRAIN_DIR: brainDir,
+        AUM_CONVERSATIONS_DIR: convDir,
+        AUM_DATA_DIR: path.join(tmp, 'data'),
+      },
+      platform: 'darwin',
+    });
+
+    const now = new Date('2026-12-13T09:05:00.000Z');
+    const dash = await engine.buildPayload({ viewMode: 'dashboard', now });
+    const reqs = await engine.getSessionRequests({ conversationId: cid, now });
+
+    assert.equal(dash.routingSummary?.status, 'hard');
+    assert.equal(dash.routingSummary?.hardCount, 1);
+    assert.equal(dash.activeSession?.routingHealth?.status, 'hard');
+    assert.deepEqual(reqs.routingSummary, dash.activeSession?.routingHealth);
+    assert.equal(reqs.requests[0]?.routingEvent, undefined);
+    assert.equal(reqs.requests[1]?.routingEvent?.kind, 'thinking_dropped');
+    assert.equal(reqs.requests[1]?.routingEvent?.severity, 'hard');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -2421,3 +2421,240 @@ test('custom dropdown component renders safely, computes upward/downward placeme
   assert.equal(resolveNextSelectIndex(zhSpec.options, 5, 'PageUp'), 0);
   assert.equal(resolveNextSelectIndex([], 0, 'ArrowDown'), -1);
 });
+
+test('T4 routing anomaly UI: zero noise when ok, badges/filters/tips in wide & narrow, cache invalidation, and XSS escape', () => {
+  const base = makePayload();
+  const baseSession = base.sessions[0]!;
+
+  // 1. Healthy sessions render zero routing badges
+  const healthyHtml = renderDashboard(base, { ...createInitialUIState(1080), isLoading: false });
+  assert.doesNotMatch(healthyHtml, /routing-badge/);
+  assert.doesNotMatch(healthyHtml, /aux-routing-strip/);
+
+  // 2. Cache key invalidates cleanly when routingHealth evidenceRevision or status changes (DB-only update)
+  const k1 = computeSessionRequestsCacheKey({
+    ...baseSession,
+    routingHealth: {
+      status: 'ok',
+      hardCount: 0,
+      suspectedCount: 0,
+      switchCount: 0,
+      evidenceRevision: '1|v1:m1:s25',
+    },
+  });
+  const k2 = computeSessionRequestsCacheKey({
+    ...baseSession,
+    routingHealth: {
+      status: 'hard',
+      hardCount: 1,
+      suspectedCount: 0,
+      switchCount: 0,
+      evidenceRevision: '2|v1:m1:s25',
+    },
+  });
+  assert.notEqual(k1, k2);
+
+  // 3. Hard + suspected + switch events render cleanly across wide focus, narrow sidebar, table, request details, and hover tip
+  const hardEv = {
+    severity: 'hard' as const,
+    kind: 'model_field_mismatch' as const,
+    turnIndex: 2,
+    affectedTurns: [2],
+    anchorTimestampMs: Date.parse('2026-12-01T09:50:00Z'),
+    modelKey: 'gemini-4-neon:xhigh',
+    summaryZh: '同轮模型字段冲突：<script>alert(1)</script> ≠ Hydrogen',
+    summaryEn: 'Model field conflict: <script> ≠ Hydrogen',
+    detailZh: 'chatEnum 与 usageEnum 不一致',
+    detailEn: 'chatEnum disagrees with usageEnum',
+  };
+  const suspectedEv = {
+    severity: 'suspected' as const,
+    kind: 'telemetry_drift' as const,
+    turnIndex: 3,
+    affectedTurns: [3],
+    anchorTimestampMs: Date.parse('2026-12-01T09:55:00Z'),
+    modelKey: 'gemini-4-neon:xhigh',
+    summaryZh: '疑似暗路由漂移：连续 3 轮偏离基线',
+    summaryEn: 'Suspected drift: 3 turns diverged',
+    detailZh: '思考占比 7%（基线 50%）· 伴随短间隔缓存断层',
+    detailEn: 'thinking 7% (baseline 50%) · with short-gap cache cliff',
+    withCacheCliff: true,
+  };
+  const switchEv = {
+    severity: 'switch' as const,
+    kind: 'model_switch' as const,
+    turnIndex: 4,
+    affectedTurns: [4],
+    anchorTimestampMs: Date.parse('2026-12-01T09:58:00Z'),
+    modelKey: 'gemini-4-neon:xhigh->gemini-4-carbon:high',
+    summaryZh: '会中切模型：Neon → Carbon',
+    summaryEn: 'Mid-session switch: Neon → Carbon',
+  };
+
+  const anomalousSession = {
+    ...baseSession,
+    routingHealth: {
+      status: 'hard' as const,
+      hardCount: 1,
+      suspectedCount: 1,
+      switchCount: 1,
+      latestAnomaly: hardEv,
+      evidenceRevision: '5|v1:m1:s30',
+    },
+  };
+  const payload = makePayload({
+    activeSession: anomalousSession,
+    sessions: [anomalousSession, base.sessions[1]!],
+  });
+
+  const requestsPayload = {
+    schemaVersion: 1 as const,
+    conversationId: anomalousSession.conversationId,
+    shortId: anomalousSession.shortId,
+    title: anomalousSession.title,
+    totalCount: 4,
+    estimatedCostUSD: 4.5,
+    compactionCount: 0,
+    peakTurnIndex: 2,
+    routingSummary: anomalousSession.routingHealth,
+    requests: [
+      {
+        turnIndex: 1,
+        timestampMs: Date.parse('2026-12-01T09:45:00Z'),
+        model: 'gemini-4-neon-xhigh',
+        displayModel: 'Gemini 4 Neon XHigh',
+        uncachedInputTokens: 2000,
+        cacheReadTokens: 30000,
+        outputTokens: 300,
+        thinkingTokens: 150,
+        replyTokens: 150,
+        contextTokens: 32000,
+        cacheHitRate: 0.93,
+        estimatedCostUSD: 0.8,
+        cacheSavingsUSD: 1.0,
+        isUnpriced: false,
+        isPeakCost: false,
+      },
+      {
+        turnIndex: 2,
+        timestampMs: Date.parse('2026-12-01T09:50:00Z'),
+        model: 'gemini-4-neon-xhigh',
+        displayModel: 'Gemini 4 Neon XHigh',
+        uncachedInputTokens: 2000,
+        cacheReadTokens: 32000,
+        outputTokens: 400,
+        thinkingTokens: 200,
+        replyTokens: 200,
+        contextTokens: 34000,
+        cacheHitRate: 0.94,
+        estimatedCostUSD: 1.5,
+        cacheSavingsUSD: 1.1,
+        isUnpriced: false,
+        isPeakCost: true,
+        routingEvent: hardEv,
+      },
+      {
+        turnIndex: 3,
+        timestampMs: Date.parse('2026-12-01T09:55:00Z'),
+        model: 'gemini-4-neon-xhigh',
+        displayModel: 'Gemini 4 Neon XHigh',
+        uncachedInputTokens: 35000,
+        cacheReadTokens: 0,
+        outputTokens: 360,
+        thinkingTokens: 25,
+        replyTokens: 335,
+        contextTokens: 35000,
+        cacheHitRate: 0,
+        estimatedCostUSD: 1.2,
+        cacheSavingsUSD: 0,
+        isUnpriced: false,
+        isPeakCost: false,
+        routingEvent: suspectedEv,
+      },
+      {
+        turnIndex: 4,
+        timestampMs: Date.parse('2026-12-01T09:58:00Z'),
+        model: 'gemini-4-carbon-high',
+        displayModel: 'Gemini 4 Carbon High',
+        uncachedInputTokens: 36000,
+        cacheReadTokens: 0,
+        outputTokens: 300,
+        thinkingTokens: 120,
+        replyTokens: 180,
+        contextTokens: 36000,
+        cacheHitRate: 0,
+        estimatedCostUSD: 1.0,
+        cacheSavingsUSD: 0,
+        isUnpriced: false,
+        isPeakCost: false,
+        routingEvent: switchEv,
+      },
+    ],
+  };
+
+  const cacheEntry = {
+    cacheKey: computeSessionRequestsCacheKey(anomalousSession),
+    loading: false,
+    error: null,
+    data: requestsPayload,
+  };
+
+  const wideState = {
+    ...createInitialUIState(1080),
+    isLoading: false,
+    wideRequestsExpanded: true,
+    requestFilterMode: 'anomalies' as const,
+    selectedRequestTurn: 2,
+    requestsByConversationId: { [anomalousSession.conversationId]: cacheEntry },
+  };
+  const wideHtml = renderDashboard(payload, wideState);
+  assert.match(wideHtml, /routing-badge routing-hard is-interactive/);
+  assert.match(wideHtml, /data-action="wide-open-anomalies"/);
+  assert.match(wideHtml, /data-filter="anomalies"/);
+  assert.match(wideHtml, /路由异常 \(2\)/);
+  assert.match(wideHtml, /req-badge-routing-hard/);
+  assert.match(wideHtml, /路由冲突/);
+  assert.match(wideHtml, /req-badge-routing-suspected/);
+  assert.match(wideHtml, /疑似漂移/);
+  assert.match(wideHtml, /req-routing-detail is-hard/);
+  // XSS strictly escaped
+  assert.doesNotMatch(wideHtml, /<script>alert\(1\)<\/script>/);
+  assert.match(wideHtml, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+
+  // 'anomalies' filter hides normal turn #1 and neutral switch turn #4 when hard/suspected exist
+  const visibleAnomalies = getVisibleWideRequests(requestsPayload.requests, 'anomalies', 'turn', 'asc');
+  assert.deepEqual(
+    visibleAnomalies.map((r) => r.turnIndex),
+    [2, 3],
+  );
+  const visibleAuxAnomalies = getVisibleAuxRequests(requestsPayload.requests, 'anomalies');
+  assert.deepEqual(
+    visibleAuxAnomalies.map((r) => r.turnIndex),
+    [2, 3],
+  );
+
+  // Narrow sidebar renders routing strip + anomalies tab
+  const narrowState = {
+    ...createInitialUIState(420),
+    isLoading: false,
+    auxRequestsExpanded: true,
+    auxRequestListMode: 'anomalies' as const,
+    requestsByConversationId: { [anomalousSession.conversationId]: cacheEntry },
+  };
+  const narrowHtml = renderDashboard(payload, narrowState);
+  assert.match(narrowHtml, /aux-routing-strip/);
+  assert.match(narrowHtml, /data-action="aux-open-anomalies"/);
+  assert.match(narrowHtml, /data-mode="anomalies"/);
+  assert.match(narrowHtml, /aux-req-routing is-hard/);
+  assert.doesNotMatch(narrowHtml, /<script>alert\(1\)<\/script>/);
+
+  // Hover tip for focused routing badge
+  const routingTip = resolveHoverTip(payload, wideState, 'routing:focus');
+  assert.ok(routingTip);
+  assert.equal(routingTip.title, '模型路由检测');
+  const tipHtml = renderTipBubble(routingTip);
+  assert.match(tipHtml, /确认异常/);
+  assert.match(tipHtml, /疑似漂移/);
+  assert.match(tipHtml, /会中切模型/);
+  assert.doesNotMatch(tipHtml, /<script>/);
+});

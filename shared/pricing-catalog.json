@@ -38,10 +38,12 @@
     "1526": "Gemini 4 Hydrogen (Medium)",
     "1528": "Gemini 4 Hydrogen (XHigh)",
     "1530": "Gemini 4 Hydrogen (High)",
+    "1531": "Gemini 4 Hydrogen (XHigh)",
     "1532": "Gemini 4 Neon (High)",
     "1533": "Gemini 4 Neon (Medium)",
     "1535": "Gemini 4 Neon (XHigh)",
     "1537": "Orchestrator (Neon)",
+    "1667": "Orchestrator (Carbon)",
     "1668": "Orchestrator (Argon)",
     "1669": "Gemini 4 Hydrogen (Orchestrator)"
   },

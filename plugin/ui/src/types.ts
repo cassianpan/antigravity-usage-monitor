@@ -185,6 +185,48 @@ export interface SessionPeakRequestSummaryPayload {
   shareOfSessionCost: number;
 }
 
+export type RoutingEventSeverity = 'hard' | 'suspected' | 'switch';
+
+export type RoutingEventKind =
+  | 'model_field_mismatch'
+  | 'thinking_dropped'
+  | 'transient_downgrade_dip'
+  | 'telemetry_drift'
+  | 'model_switch';
+
+export interface RoutingEventPayload {
+  severity: RoutingEventSeverity;
+  kind: RoutingEventKind;
+  turnIndex: number;
+  affectedTurns: number[];
+  anchorTimestampMs: number;
+  modelKey: string;
+  summaryZh: string;
+  summaryEn: string;
+  detailZh?: string;
+  detailEn?: string;
+  withCacheCliff?: boolean;
+}
+
+export interface SessionRoutingHealthPayload {
+  status: 'ok' | 'suspected' | 'hard';
+  hardCount: number;
+  suspectedCount: number;
+  switchCount: number;
+  latestAnomaly?: RoutingEventPayload;
+  evidenceRevision: string;
+}
+
+export interface DashboardRoutingSummaryPayload {
+  status: 'ok' | 'suspected' | 'hard';
+  hardCount: number;
+  suspectedCount: number;
+  affectedSessionCount: number;
+  latestSessionId?: string;
+  latestSessionTitle?: string;
+  latestAnomaly?: RoutingEventPayload;
+}
+
 export interface SessionRequestItemPayload {
   turnIndex: number;
   timestampMs: number;
@@ -206,6 +248,7 @@ export interface SessionRequestItemPayload {
   isPeakCost: boolean;
   compactionFromTokens?: number;
   compactionToTokens?: number;
+  routingEvent?: RoutingEventPayload;
 }
 
 export interface SessionRequestsPayload {
@@ -218,6 +261,7 @@ export interface SessionRequestsPayload {
   compactionCount: number;
   peakTurnIndex: number | null;
   requests: SessionRequestItemPayload[];
+  routingSummary?: SessionRoutingHealthPayload;
 }
 
 export type SessionSource = 'desktop' | 'cli';
@@ -248,6 +292,7 @@ export interface SessionChildPayload {
   outputSpeed?: SessionOutputSpeedPayload | null;
   contextSummary?: SessionContextSummaryPayload | null;
   peakRequest?: SessionPeakRequestSummaryPayload | null;
+  routingHealth?: SessionRoutingHealthPayload;
 }
 
 export interface SessionUsagePayload {
@@ -289,6 +334,7 @@ export interface SessionUsagePayload {
   childPrimaryModel?: string;
   childPrimaryDisplayModel?: string;
   hasModelDrift?: boolean;
+  routingHealth?: SessionRoutingHealthPayload;
 }
 
 export interface RunningAgentsPayload {
@@ -316,11 +362,13 @@ export interface DashboardPayload {
   activeSession: SessionUsagePayload | null;
   sessions: SessionUsagePayload[];
   runningAgents: RunningAgentsPayload;
+  routingSummary?: DashboardRoutingSummaryPayload;
+  baselineRevision?: string;
 }
 
-export type RequestFilterMode = 'all' | 'top5' | 'compactions';
+export type RequestFilterMode = 'all' | 'top5' | 'compactions' | 'anomalies';
 
-export type AuxRequestListMode = 'top5' | 'compactions';
+export type AuxRequestListMode = 'top5' | 'compactions' | 'anomalies';
 
 export type RequestSortKey = 'turn' | 'input' | 'cache' | 'output' | 'cost';
 

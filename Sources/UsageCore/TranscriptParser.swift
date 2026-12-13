@@ -184,17 +184,20 @@ public final class TranscriptIndex: Sendable {
         var headFingerprint: UInt64
         var headFingerprintLength: Int
         var records: [TranscriptRecord]
+        var nominalModels: [String]
         var lastKnownModel: String?
         var dbSignature: String?
         var dbFailureCount: Int = 0
         var lastFailedDBSignature: String? = nil
         var recentToolEvents: [ToolCallEvent] = []
         var latestToolEvent: ToolCallEvent? = nil
+        var evidenceByKey: [TurnEvidenceKey: TurnTelemetryEvidence] = [:]
     }
 
     private struct State: Sendable {
         var cursors: [String: FileCursor] = [:]
         var hasSeededLedger = false
+        var evidenceRevision = 0
     }
 
     private let sources: [SourceEntry]
@@ -292,6 +295,7 @@ public final class TranscriptIndex: Sendable {
             let initialSnapshot = state.withLock { $0 }
             var cursors = initialSnapshot.cursors
             let hasSeededLedger = initialSnapshot.hasSeededLedger
+            var evidenceChanged = false
 
             let fm = FileManager.default
             var anyReadableSource = false
@@ -375,6 +379,7 @@ public final class TranscriptIndex: Sendable {
                             let upgradedLen = headData.count
 
                             if wasRewritten {
+                                let hadEvidence = !cursor.evidenceByKey.isEmpty
                                 var lastModel: String? = nil
                                 let fresh = readSlice(fd: fd, offset: 0, fileSize: fileSize, conversationId: conversationId, lastKnownModel: &lastModel)
                                 cursor = FileCursor(
@@ -386,11 +391,13 @@ public final class TranscriptIndex: Sendable {
                                     headFingerprint: upgradedHash,
                                     headFingerprintLength: upgradedLen,
                                     records: fresh.records,
+                                    nominalModels: fresh.records.map(\.model),
                                     lastKnownModel: lastModel,
                                     dbSignature: nil,
                                     recentToolEvents: Self.pruneToolEvents(fresh.toolEvents),
                                     latestToolEvent: fresh.toolEvents.last
                                 )
+                                if hadEvidence { evidenceChanged = true }
                                 fileChanged = true
                                 transcriptChanged = true
                             } else if fileSize > cursor.byteOffset {
@@ -421,8 +428,12 @@ public final class TranscriptIndex: Sendable {
                                         }
                                         return rec
                                     }
+                                    cursor.nominalModels = cursor.nominalModels.map { m in
+                                        m.lowercased() == "unknown" ? resolvedModel : m
+                                    }
                                 }
                                 cursor.records.append(contentsOf: delta.records)
+                                cursor.nominalModels.append(contentsOf: delta.records.map(\.model))
                                 if !delta.toolEvents.isEmpty {
                                     cursor.recentToolEvents.append(contentsOf: delta.toolEvents)
                                     cursor.recentToolEvents = Self.pruneToolEvents(cursor.recentToolEvents)
@@ -471,6 +482,7 @@ public final class TranscriptIndex: Sendable {
                             headFingerprint: VersionedJSONFileStore.fnv1a64(headData),
                             headFingerprintLength: headData.count,
                             records: fresh.records,
+                            nominalModels: fresh.records.map(\.model),
                             lastKnownModel: lastModel,
                             dbSignature: nil,
                             recentToolEvents: Self.pruneToolEvents(fresh.toolEvents),
@@ -495,7 +507,10 @@ public final class TranscriptIndex: Sendable {
             }
 
             if !anyReadableSource {
-                state.withLock { $0.cursors.removeAll() }
+                state.withLock { s in
+                    if !s.cursors.isEmpty { s.evidenceRevision += 1 }
+                    s.cursors.removeAll()
+                }
                 if let ledger {
                     return ledger.mergeAndPersist(liveByConversation: [:])
                 }
@@ -531,22 +546,34 @@ public final class TranscriptIndex: Sendable {
                         cursor.dbFailureCount = 0
                         cursor.lastFailedDBSignature = nil
                         if !rows.isEmpty {
-                            let enriched = ConversationTelemetryReader.enrichRecords(
+                            let enriched = ConversationTelemetryReader.enrichRecordsWithEvidence(
                                 cursor.records,
                                 with: rows,
                                 pricing: pricing,
-                                resolveModels: true
+                                resolveModels: true,
+                                nominalModels: cursor.nominalModels
                             )
+                            if enriched.evidenceByKey != cursor.evidenceByKey {
+                                cursor.evidenceByKey = enriched.evidenceByKey
+                                evidenceChanged = true
+                            }
                             if enriched.records != cursor.records {
                                 cursor.records = enriched.records
                                 changedPaths.insert(job.path)
                             }
+                        } else if !cursor.evidenceByKey.isEmpty {
+                            cursor.evidenceByKey = [:]
+                            evidenceChanged = true
                         }
                         cursors[job.path] = cursor
                     case .missing(let sig):
                         cursor.dbSignature = sig
                         cursor.dbFailureCount = 0
                         cursor.lastFailedDBSignature = nil
+                        if !cursor.evidenceByKey.isEmpty {
+                            cursor.evidenceByKey = [:]
+                            evidenceChanged = true
+                        }
                         cursors[job.path] = cursor
                     case .transientFailure:
                         // Bounded retry per signature: after N consecutive failures on the same signature,
@@ -567,7 +594,9 @@ public final class TranscriptIndex: Sendable {
 
             // Prune removed files from live cursor cache (persisted ledger retains their numeric history).
             for key in cursors.keys where !activePaths.contains(key) {
-                cursors.removeValue(forKey: key)
+                if let removed = cursors.removeValue(forKey: key), !removed.evidenceByKey.isEmpty {
+                    evidenceChanged = true
+                }
             }
 
             // Deterministic per-conversation winner selection when multiple sources ever hold the same ID.
@@ -602,6 +631,9 @@ public final class TranscriptIndex: Sendable {
             let forceInitialFlush = !hasSeededLedger
             state.withLock { s in
                 s.cursors = cursors
+                if evidenceChanged {
+                    s.evidenceRevision += 1
+                }
                 if ledger != nil {
                     s.hasSeededLedger = true
                 }
@@ -624,6 +656,27 @@ public final class TranscriptIndex: Sendable {
         let candLatest = candidate.last?.timestamp ?? .distantPast
         let existLatest = existing.last?.timestamp ?? .distantPast
         return candLatest > existLatest
+    }
+
+    /// Returns a non-persisted per-conversation snapshot of DB telemetry evidence keyed by stable turn identity.
+    public func telemetryEvidenceSnapshot() -> (byConversationId: [String: [TurnEvidenceKey: TurnTelemetryEvidence]], revision: Int) {
+        let snap = state.withLock { $0 }
+        var byConv: [String: FileCursor] = [:]
+        for cursor in snap.cursors.values where !cursor.records.isEmpty {
+            let cid = cursor.conversationId
+            if let existing = byConv[cid] {
+                if Self.shouldPreferRecords(cursor.records, over: existing.records) {
+                    byConv[cid] = cursor
+                }
+            } else {
+                byConv[cid] = cursor
+            }
+        }
+        var out: [String: [TurnEvidenceKey: TurnTelemetryEvidence]] = [:]
+        for (cid, cursor) in byConv where !cursor.evidenceByKey.isEmpty {
+            out[cid] = cursor.evidenceByKey
+        }
+        return (out, snap.evidenceRevision)
     }
 
     /// Returns a read-only per-conversation summary of enum tool names (latest tool and 1-hour coarse counts).

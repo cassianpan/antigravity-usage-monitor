@@ -2,8 +2,10 @@ import type {
   SessionContextSummary,
   SessionPeakRequestSummary,
   SessionRequestItem,
+  SessionRoutingHealth,
   TranscriptRecord,
 } from '../shared/types.ts';
+import type { SessionRoutingAnalysis } from './routingAnomaly.ts';
 import {
   cacheSavingsUSD,
   costUSD,
@@ -31,6 +33,7 @@ export interface SessionDetailsBuildResult {
   totalCostUSD: number;
   compactionCount: number;
   peakTurnIndex: number | null;
+  routingSummary?: SessionRoutingHealth;
 }
 
 function nonNegInt(value: number | undefined): number {
@@ -157,6 +160,7 @@ export function detectContextCompactions(
  */
 export function buildSessionRequestItems(
   records: TranscriptRecord[],
+  routingAnalysis?: SessionRoutingAnalysis,
 ): SessionDetailsBuildResult {
   if (records.length === 0) {
     return {
@@ -166,6 +170,7 @@ export function buildSessionRequestItems(
       totalCostUSD: 0,
       compactionCount: 0,
       peakTurnIndex: null,
+      ...(routingAnalysis ? { routingSummary: routingAnalysis.health } : {}),
     };
   }
 
@@ -249,6 +254,11 @@ export function buildSessionRequestItems(
       item.compactionToTokens = compaction.toTokens;
     }
 
+    const routingEvent = routingAnalysis?.eventsByTurn.get(turnIndex);
+    if (routingEvent) {
+      item.routingEvent = routingEvent;
+    }
+
     items.push(item);
   }
 
@@ -321,5 +331,6 @@ export function buildSessionRequestItems(
     totalCostUSD,
     compactionCount: compactions.size,
     peakTurnIndex,
+    ...(routingAnalysis ? { routingSummary: routingAnalysis.health } : {}),
   };
 }

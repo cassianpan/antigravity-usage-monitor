@@ -16,7 +16,11 @@ public struct UsageAggregator: Sendable {
         officialFiveHourResetTime: Date? = nil,
         officialWeeklyResetTime: Date? = nil,
         billingDay: Int? = nil,
-        topology: [String: ConversationTopologyNode] = [:]
+        topology: [String: ConversationTopologyNode] = [:],
+        evidenceByConversationId: [String: [TurnEvidenceKey: TurnTelemetryEvidence]] = [:],
+        evidenceRevision: Int = 0,
+        conversationTitles: [String: String] = [:],
+        includeRoutingAnalysis: Bool = true
     ) -> LocalUsageReport {
         let startOfToday = calendar.startOfDay(for: now)
         let fiveHoursAgo: Date
@@ -81,6 +85,73 @@ public struct UsageAggregator: Sendable {
         let dailyTrend = buildDailyTrend(records: records, now: now, days: 14)
         let outputSpeed = estimateOutputSpeed(records: records, now: now)
 
+        var sessionRoutingHealth: [String: SessionRoutingHealth] = [:]
+        var hardAlertCandidates: [RoutingAnomalyDetector.RoutingAlertCandidate] = []
+        var routingSummary: DashboardRoutingSummary? = nil
+
+        if includeRoutingAnalysis {
+            let nowMs = Int64((now.timeIntervalSince1970 * 1000.0).rounded())
+            let baselineIndex = RoutingAnomalyDetector.buildModelBaselineIndex(
+                allRecords: records,
+                nowMs: nowMs,
+                evidenceByConversationId: evidenceByConversationId
+            )
+            var recordsByConv: [String: [TranscriptRecord]] = [:]
+            var lastUpdatedMsByConv: [String: Int64] = [:]
+            for rec in records {
+                recordsByConv[rec.conversationId, default: []].append(rec)
+                let tsMs = Int64((rec.timestamp.timeIntervalSince1970 * 1000.0).rounded())
+                if let existing = lastUpdatedMsByConv[rec.conversationId] {
+                    if tsMs > existing { lastUpdatedMsByConv[rec.conversationId] = tsMs }
+                } else {
+                    lastUpdatedMsByConv[rec.conversationId] = tsMs
+                }
+            }
+
+            sessionRoutingHealth.reserveCapacity(recordsByConv.count)
+            var summaryInputs: [(conversationId: String, title: String, lastUpdatedMs: Int64, health: SessionRoutingHealth)] = []
+            summaryInputs.reserveCapacity(recordsByConv.count)
+
+            for (cid, convRecords) in recordsByConv {
+                let analysis = RoutingAnomalyDetector.analyzeSessionRouting(
+                    conversationId: cid,
+                    records: convRecords,
+                    evidenceByKey: evidenceByConversationId[cid],
+                    baselineIndex: baselineIndex,
+                    evidenceRevision: evidenceRevision
+                )
+                sessionRoutingHealth[cid] = analysis.health
+                let rawTitle = conversationTitles[cid]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let resolvedTitle = rawTitle.isEmpty ? String(cid.prefix(8)) : rawTitle
+                summaryInputs.append((
+                    conversationId: cid,
+                    title: resolvedTitle,
+                    lastUpdatedMs: lastUpdatedMsByConv[cid] ?? 0,
+                    health: analysis.health
+                ))
+                for ev in analysis.events where ev.severity == .hard {
+                    hardAlertCandidates.append(RoutingAnomalyDetector.RoutingAlertCandidate(
+                        conversationId: cid,
+                        title: resolvedTitle,
+                        event: ev
+                    ))
+                }
+            }
+            hardAlertCandidates.sort { lhs, rhs in
+                if lhs.event.anchorTimestampMs != rhs.event.anchorTimestampMs {
+                    return lhs.event.anchorTimestampMs < rhs.event.anchorTimestampMs
+                }
+                if lhs.conversationId != rhs.conversationId {
+                    return lhs.conversationId < rhs.conversationId
+                }
+                return lhs.event.turnIndex < rhs.event.turnIndex
+            }
+            routingSummary = RoutingAnomalyDetector.summarizeDashboardRouting(
+                sessions: summaryInputs,
+                nowMs: nowMs
+            )
+        }
+
         return LocalUsageReport(
             today: todaySummary,
             fiveHour: fiveHourSummary,
@@ -98,7 +169,10 @@ public struct UsageAggregator: Sendable {
             conversationCount: conversationCount,
             updatedAt: now,
             trailing7dCostUSD: trailing7dSummary.estimatedCostUSD,
-            trailing7dTokens: trailing7dSummary.totalTokens
+            trailing7dTokens: trailing7dSummary.totalTokens,
+            routingSummary: routingSummary,
+            sessionRoutingHealth: sessionRoutingHealth,
+            hardRoutingAlertCandidates: hardAlertCandidates
         )
     }
 
@@ -643,7 +717,8 @@ public struct UsageAggregator: Sendable {
         records: [TranscriptRecord],
         topology: [String: ConversationTopologyNode],
         toolActivityByConversation: [String: ConversationToolActivity],
-        now: Date = Date()
+        now: Date = Date(),
+        sessionRoutingHealth: [String: SessionRoutingHealth] = [:]
     ) -> [String: SessionActivitySnapshot] {
         let startOfToday = calendar.startOfDay(for: now)
 
@@ -744,7 +819,8 @@ public struct UsageAggregator: Sendable {
                 recent1hEditCount: tools?.recent1hEditCount ?? 0,
                 recent1hCommandCount: tools?.recent1hCommandCount ?? 0,
                 recent1hReadCount: tools?.recent1hReadCount ?? 0,
-                childSummary: childSummary
+                childSummary: childSummary,
+                routingHealth: sessionRoutingHealth[cid]
             )
         }
         return result

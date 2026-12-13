@@ -374,6 +374,7 @@ public struct SessionActivitySnapshot: Sendable, Equatable {
     public let recent1hCommandCount: Int
     public let recent1hReadCount: Int
     public let childSummary: ChildModelDriftSummary?
+    public let routingHealth: SessionRoutingHealth?
 
     public init(
         conversationId: String,
@@ -387,7 +388,8 @@ public struct SessionActivitySnapshot: Sendable, Equatable {
         recent1hEditCount: Int = 0,
         recent1hCommandCount: Int = 0,
         recent1hReadCount: Int = 0,
-        childSummary: ChildModelDriftSummary? = nil
+        childSummary: ChildModelDriftSummary? = nil,
+        routingHealth: SessionRoutingHealth? = nil
     ) {
         self.conversationId = conversationId
         self.latestModel = latestModel
@@ -401,6 +403,7 @@ public struct SessionActivitySnapshot: Sendable, Equatable {
         self.recent1hCommandCount = max(0, recent1hCommandCount)
         self.recent1hReadCount = max(0, recent1hReadCount)
         self.childSummary = childSummary
+        self.routingHealth = routingHealth
     }
 
     public var hasRecentToolCounts: Bool {
@@ -640,6 +643,9 @@ public struct LocalUsageReport: Sendable, Equatable {
     public let updatedAt: Date
     public let trailing7dCostUSD: Double
     public let trailing7dTokens: Int
+    public let routingSummary: DashboardRoutingSummary?
+    public let sessionRoutingHealth: [String: SessionRoutingHealth]
+    public let hardRoutingAlertCandidates: [RoutingAnomalyDetector.RoutingAlertCandidate]
 
     public init(
         today: UsageWindowSummary = .init(),
@@ -658,7 +664,10 @@ public struct LocalUsageReport: Sendable, Equatable {
         conversationCount: Int = 0,
         updatedAt: Date = Date(),
         trailing7dCostUSD: Double = 0,
-        trailing7dTokens: Int = 0
+        trailing7dTokens: Int = 0,
+        routingSummary: DashboardRoutingSummary? = nil,
+        sessionRoutingHealth: [String: SessionRoutingHealth] = [:],
+        hardRoutingAlertCandidates: [RoutingAnomalyDetector.RoutingAlertCandidate] = []
     ) {
         self.today = today
         self.fiveHour = fiveHour
@@ -677,6 +686,9 @@ public struct LocalUsageReport: Sendable, Equatable {
         self.updatedAt = updatedAt
         self.trailing7dCostUSD = trailing7dCostUSD
         self.trailing7dTokens = trailing7dTokens
+        self.routingSummary = routingSummary
+        self.sessionRoutingHealth = sessionRoutingHealth
+        self.hardRoutingAlertCandidates = hardRoutingAlertCandidates
     }
 }
 

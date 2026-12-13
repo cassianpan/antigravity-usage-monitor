@@ -32,10 +32,12 @@ import type {
   QuotaBucketPayload,
   RequestFilterMode,
   RequestSortKey,
+  RoutingEventPayload,
   SessionChildPayload,
   SessionContextSummaryPayload,
   SessionOutputSpeedPayload,
   SessionRequestItemPayload,
+  SessionRoutingHealthPayload,
   SessionSortKey,
   SessionUsagePayload,
   SortDirection,
@@ -345,6 +347,7 @@ function childToFlatSession(parent: SessionUsagePayload, child: SessionChildPayl
     ...(child.outputSpeed !== undefined ? { outputSpeed: child.outputSpeed } : {}),
     ...(child.contextSummary !== undefined ? { contextSummary: child.contextSummary } : {}),
     ...(child.peakRequest !== undefined ? { peakRequest: child.peakRequest } : {}),
+    ...(child.routingHealth !== undefined ? { routingHealth: child.routingHealth } : {}),
     collaborationMode: child.mode,
     agentName: child.agentName,
     parentConversationId: parent.conversationId,
@@ -1327,6 +1330,7 @@ function renderNarrowCurrentSessionSection(
         </div>
         ${renderGroupChevron(pickerOpen)}
       </button>
+      ${renderNarrowRoutingHealthBar(s.routingHealth, zh)}
       ${pickerHtml}
       <div class="aux-sess-amount-row">
         <span class="aux-amount mono">${escapeHtml(
@@ -1452,6 +1456,7 @@ export function renderWideFocusSession(
       <div class="focus-title-group">
         ${sel.isRunning ? `<span class="live-dot"></span>` : ''}
         <h2 class="focus-title truncate" title="${escapeHtml(title)}">${escapeHtml(title)}</h2>
+        ${renderRoutingHealthBadge(sel.routingHealth, zh, { action: 'wide-open-anomalies', tipKey: 'routing:focus' })}
         ${
           isManualLock
             ? `<button type="button" class="inline-link" data-action="follow-latest">${escapeHtml(
@@ -1558,6 +1563,10 @@ export function computeSessionRequestsCacheKey(session: SessionUsagePayload): st
   const compCount = Math.round(safeFinite(session.contextSummary?.compactionCount ?? 0));
   const curCtx = Math.round(safeFinite(session.contextSummary?.currentTokens ?? 0));
   const peakCtx = Math.round(safeFinite(session.contextSummary?.peakContextTokens ?? 0));
+  const rh = session.routingHealth;
+  const routingStatus = rh?.status ?? 'ok';
+  const routingCounts = `${rh?.hardCount ?? 0}/${rh?.suspectedCount ?? 0}/${rh?.switchCount ?? 0}`;
+  const routingRev = rh?.evidenceRevision ?? '';
   return [
     session.conversationId,
     turns,
@@ -1573,7 +1582,95 @@ export function computeSessionRequestsCacheKey(session: SessionUsagePayload): st
     compCount,
     curCtx,
     peakCtx,
+    routingStatus,
+    routingCounts,
+    routingRev,
   ].join(':');
+}
+
+function isRoutingEventRequest(item: SessionRequestItemPayload): boolean {
+  return Boolean(item.routingEvent);
+}
+
+function isRoutingAnomalyRequest(item: SessionRequestItemPayload): boolean {
+  const sev = item.routingEvent?.severity;
+  return sev === 'hard' || sev === 'suspected';
+}
+
+function routingEventBadgeLabel(ev: RoutingEventPayload, zh: boolean): string {
+  switch (ev.kind) {
+    case 'model_field_mismatch':
+      return zh ? '路由冲突' : 'Mismatch';
+    case 'thinking_dropped':
+      return zh ? '思考归零' : '0 Thinking';
+    case 'transient_downgrade_dip':
+      return zh ? '短时回落' : 'Dip';
+    case 'telemetry_drift':
+      return zh ? '疑似漂移' : 'Drift';
+    case 'model_switch':
+      return zh ? '切模型' : 'Switch';
+  }
+}
+
+function renderRoutingEventBadge(ev: RoutingEventPayload, zh: boolean): string {
+  const cls =
+    ev.severity === 'hard'
+      ? 'req-badge req-badge-routing-hard'
+      : ev.severity === 'suspected'
+        ? 'req-badge req-badge-routing-suspected'
+        : 'req-badge req-badge-routing-switch';
+  const summary = zh ? ev.summaryZh : ev.summaryEn;
+  const detail = zh ? ev.detailZh : ev.detailEn;
+  const tipTitle = detail ? `${summary} · ${detail}` : summary;
+  return `<span class="${cls}" title="${escapeHtml(tipTitle)}">${escapeHtml(
+    routingEventBadgeLabel(ev, zh),
+  )}</span>`;
+}
+
+function renderRoutingHealthBadge(
+  health: SessionRoutingHealthPayload | undefined,
+  zh: boolean,
+  opts?: { action?: 'wide-open-anomalies' | 'aux-open-anomalies'; tipKey?: string },
+): string {
+  if (!health || health.status === 'ok') {
+    return '';
+  }
+  const isHard = health.status === 'hard';
+  const count = isHard ? health.hardCount : health.suspectedCount;
+  const baseLabel = zh ? (isHard ? '路由异常' : '疑似漂移') : isHard ? 'Routing' : 'Drift';
+  const label = count > 1 ? `${baseLabel} ${count}` : baseLabel;
+  const cls = isHard ? 'routing-badge routing-hard' : 'routing-badge routing-suspected';
+  const latest = health.latestAnomaly;
+  const titleAttr = latest
+    ? escapeHtml(
+        `${zh ? latest.summaryZh : latest.summaryEn}${
+          (zh ? latest.detailZh : latest.detailEn) ? ` · ${zh ? latest.detailZh : latest.detailEn}` : ''
+        }`,
+      )
+    : escapeHtml(label);
+  const inner = `<span class="routing-dot"></span><span>${escapeHtml(label)}</span>`;
+  if (opts?.action) {
+    const tipAttrs = opts.tipKey
+      ? ` data-tip-key="${escapeHtml(opts.tipKey)}" data-tip-align="leading"`
+      : '';
+    return `<button type="button" class="${cls} is-interactive" data-action="${opts.action}"${tipAttrs} title="${titleAttr}">${inner}</button>`;
+  }
+  return `<span class="${cls}" title="${titleAttr}">${inner}</span>`;
+}
+
+function renderNarrowRoutingHealthBar(
+  health: SessionRoutingHealthPayload | undefined,
+  zh: boolean,
+): string {
+  if (!health || health.status === 'ok') {
+    return '';
+  }
+  const latest = health.latestAnomaly;
+  const summary = latest ? (zh ? latest.summaryZh : latest.summaryEn) : '';
+  return `<div class="aux-routing-strip">
+    ${renderRoutingHealthBadge(health, zh, { action: 'aux-open-anomalies', tipKey: 'routing:focus' })}
+    ${summary ? `<span class="aux-routing-note truncate" title="${escapeHtml(summary)}">${escapeHtml(summary)}</span>` : ''}
+  </div>`;
 }
 
 function isCompactionRequest(item: SessionRequestItemPayload): boolean {
@@ -1675,10 +1772,16 @@ export function getVisibleWideRequests(
     return requests.slice().sort(compareByCostDesc).slice(0, 5);
   }
   const hasCompactions = requests.some(isCompactionRequest);
+  const anomalies = requests.filter(isRoutingAnomalyRequest);
+  const routingEvents = requests.filter(isRoutingEventRequest);
   const list =
-    filterMode === 'compactions' && hasCompactions
-      ? requests.filter(isCompactionRequest)
-      : requests.slice();
+    filterMode === 'anomalies' && routingEvents.length > 0
+      ? anomalies.length > 0
+        ? anomalies
+        : routingEvents
+      : filterMode === 'compactions' && hasCompactions
+        ? requests.filter(isCompactionRequest)
+        : requests.slice();
   const dir = sortDir === 'asc' ? 1 : -1;
   return list.sort((a, b) => {
     let diff = 0;
@@ -1713,6 +1816,16 @@ export function getVisibleAuxRequests(
 ): SessionRequestItemPayload[] {
   if (requests.length === 0) {
     return [];
+  }
+  if (mode === 'anomalies') {
+    const anomalies = requests.filter(isRoutingAnomalyRequest);
+    if (anomalies.length > 0) {
+      return anomalies;
+    }
+    const events = requests.filter(isRoutingEventRequest);
+    if (events.length > 0) {
+      return events;
+    }
   }
   const compactions = requests.filter(isCompactionRequest);
   if (mode === 'compactions' && compactions.length > 0) {
@@ -1992,9 +2105,12 @@ export function renderWideSessionRequests(
     } else {
       const reqs = data.requests;
       const compCount = reqs.filter(isCompactionRequest).length;
+      const anomalyCount = reqs.filter(isRoutingAnomalyRequest).length;
+      const routingEventCount = reqs.filter(isRoutingEventRequest).length;
       const peakItem = findPeakRequestItem(reqs, data.peakTurnIndex);
       const effectiveFilter: RequestFilterMode =
-        state.requestFilterMode === 'compactions' && compCount === 0
+        (state.requestFilterMode === 'compactions' && compCount === 0) ||
+        (state.requestFilterMode === 'anomalies' && routingEventCount === 0)
           ? 'all'
           : state.requestFilterMode;
       const rows = getVisibleWideRequests(
@@ -2051,6 +2167,18 @@ export function renderWideSessionRequests(
           zh ? `压缩 (${compCount})` : `Compacted (${compCount})`,
         ]);
       }
+      if (routingEventCount > 0) {
+        filterDefs.push([
+          'anomalies',
+          anomalyCount > 0
+            ? zh
+              ? `路由异常 (${anomalyCount})`
+              : `Anomalies (${anomalyCount})`
+            : zh
+              ? `切模型 (${routingEventCount})`
+              : `Switches (${routingEventCount})`,
+        ]);
+      }
 
       const filtersHtml = `<div class="req-pills" role="group" aria-label="${escapeHtml(
         zh ? '请求筛选' : 'Filter requests',
@@ -2089,11 +2217,14 @@ export function renderWideSessionRequests(
           const turnIdx = Math.max(0, Math.round(safeFinite(r.turnIndex)));
           const isPeak = r.isPeakCost;
           const isComp = isCompactionRequest(r);
+          const routingEv = r.routingEvent;
           const isSel = selReq !== null && r.turnIndex === selReq.turnIndex;
           const rowClasses = [
             isSel ? 'is-selected' : '',
-            !isSel && isPeak ? 'is-peak' : '',
-            !isSel && !isPeak && isComp ? 'is-compact' : '',
+            !isSel && routingEv?.severity === 'hard' ? 'is-routing-hard' : '',
+            !isSel && routingEv?.severity === 'suspected' ? 'is-routing-suspected' : '',
+            !isSel && !routingEv && isPeak ? 'is-peak' : '',
+            !isSel && !routingEv && !isPeak && isComp ? 'is-compact' : '',
           ]
             .filter(Boolean)
             .join(' ');
@@ -2109,6 +2240,7 @@ export function renderWideSessionRequests(
               <span class="req-turn-cell">
                 <span class="req-turn-num">#${turnIdx}</span>
                 <span class="req-turn-time">${escapeHtml(formatClockHHMMSS(r.timestampMs, multiDay))}</span>
+                ${routingEv ? renderRoutingEventBadge(routingEv, zh) : ''}
                 ${isPeak ? `<span class="req-badge req-badge-peak">${escapeHtml(zh ? '最贵' : 'Peak')}</span>` : ''}
                 ${isComp ? `<span class="req-badge req-badge-compact">${escapeHtml(zh ? '压缩' : 'Compacted')}</span>` : ''}
               </span>
@@ -2179,7 +2311,21 @@ export function renderWideSessionRequests(
               : `Context ${formatRequestTokens(selReq.contextTokens)}`,
           );
         }
-        detailFooterHtml = `<div class="req-detail-footer" data-wide-request-detail>
+        const selRoutingEv = selReq.routingEvent;
+        const routingDetailHtml = selRoutingEv
+          ? `<div class="req-routing-detail is-${escapeHtml(selRoutingEv.severity)}">
+              ${renderRoutingEventBadge(selRoutingEv, zh)}
+              <span class="req-routing-summary">${escapeHtml(zh ? selRoutingEv.summaryZh : selRoutingEv.summaryEn)}</span>
+              ${
+                (zh ? selRoutingEv.detailZh : selRoutingEv.detailEn)
+                  ? `<span class="req-routing-meta mono">${escapeHtml(
+                      (zh ? selRoutingEv.detailZh : selRoutingEv.detailEn)!,
+                    )}</span>`
+                  : ''
+              }
+            </div>`
+          : '';
+        detailFooterHtml = `${routingDetailHtml}<div class="req-detail-footer" data-wide-request-detail>
           <span class="req-detail-left truncate">
             <strong class="mono">#${selTurnIdx}</strong>
             <span>·</span>
@@ -2285,9 +2431,15 @@ function renderNarrowSessionRequests(
     } else {
       const reqs = data.requests;
       const compCount = reqs.filter(isCompactionRequest).length;
+      const anomalyCount = reqs.filter(isRoutingAnomalyRequest).length;
+      const routingEventCount = reqs.filter(isRoutingEventRequest).length;
       const peakItem = findPeakRequestItem(reqs, data.peakTurnIndex);
       const effectiveMode: AuxRequestListMode =
-        state.auxRequestListMode === 'compactions' && compCount > 0 ? 'compactions' : 'top5';
+        state.auxRequestListMode === 'anomalies' && routingEventCount > 0
+          ? 'anomalies'
+          : state.auxRequestListMode === 'compactions' && compCount > 0
+            ? 'compactions'
+            : 'top5';
       const rows = getVisibleAuxRequests(reqs, effectiveMode);
       const multiDay = requestsSpanMultipleDays(reqs);
 
@@ -2345,6 +2497,19 @@ function renderNarrowSessionRequests(
                 )}</button>`
               : ''
           }
+          ${
+            routingEventCount > 0
+              ? `<button type="button" class="req-pill${effectiveMode === 'anomalies' ? ' active' : ''}" data-action="set-aux-request-mode" data-mode="anomalies" aria-pressed="${effectiveMode === 'anomalies'}">${escapeHtml(
+                  anomalyCount > 0
+                    ? zh
+                      ? `异常 (${anomalyCount})`
+                      : `Anomalies (${anomalyCount})`
+                    : zh
+                      ? `切模型 (${routingEventCount})`
+                      : `Switches (${routingEventCount})`,
+                )}</button>`
+              : ''
+          }
         </div>
       </div>`;
 
@@ -2353,17 +2518,37 @@ function renderNarrowSessionRequests(
           const turnIdx = Math.max(0, Math.round(safeFinite(r.turnIndex)));
           const isPeak = r.isPeakCost;
           const isComp = isCompactionRequest(r);
-          const rowCls = isPeak ? ' is-peak' : isComp ? ' is-compact' : '';
+          const routingEv = r.routingEvent;
+          const rowCls =
+            routingEv?.severity === 'hard'
+              ? ' is-routing-hard'
+              : routingEv?.severity === 'suspected'
+                ? ' is-routing-suspected'
+                : isPeak
+                  ? ' is-peak'
+                  : isComp
+                    ? ' is-compact'
+                    : '';
           const costHtml = r.isUnpriced
             ? `<span class="subtle">${escapeHtml(zh ? '未定价' : 'Unpriced')}</span>`
             : `<span class="aux-req-cost mono${isPeak ? ' req-cost-peak' : ''}">${escapeHtml(
                 formatMoney(r.estimatedCostUSD, currency, cnyRate),
               )}</span>`;
+          const routingSubHtml = routingEv
+            ? `<div class="aux-req-routing is-${escapeHtml(routingEv.severity)} truncate" title="${escapeHtml(
+                `${zh ? routingEv.summaryZh : routingEv.summaryEn}${
+                  (zh ? routingEv.detailZh : routingEv.detailEn)
+                    ? ` · ${zh ? routingEv.detailZh : routingEv.detailEn}`
+                    : ''
+                }`,
+              )}">${escapeHtml(zh ? routingEv.summaryZh : routingEv.summaryEn)}</div>`
+            : '';
           return `<div class="aux-req-row${rowCls}">
             <div class="aux-req-left">
               <div class="aux-req-head mono">
                 <strong>#${turnIdx}</strong>
                 <span class="subtle">${escapeHtml(formatClockHHMMSS(r.timestampMs, multiDay))}</span>
+                ${routingEv ? renderRoutingEventBadge(routingEv, zh) : ''}
                 ${isPeak ? `<span class="req-badge req-badge-peak">${escapeHtml(zh ? '最贵' : 'Peak')}</span>` : ''}
                 ${
                   isComp
@@ -2384,6 +2569,7 @@ function renderNarrowSessionRequests(
                       r.uncachedInputTokens,
                     )} · Output ${formatRequestTokens(r.outputTokens)}`,
               )}</div>
+              ${routingSubHtml}
             </div>
             ${costHtml}
           </div>`;
@@ -2585,6 +2771,7 @@ export function renderSessionsTableBody(
                 : `Root ${modelLabel} → Child ${s.childPrimaryDisplayModel}`,
             )}">${escapeHtml(zh ? '模型不一致' : 'Drift')}</span>`
           : '';
+      const routingBadgeHtml = renderRoutingHealthBadge(s.routingHealth, zh);
 
       const rootRow = `<tr class="${isSelected ? 'selected' : ''}" data-action="select-session" data-session-id="${escapeHtml(
         s.conversationId,
@@ -2598,6 +2785,7 @@ export function renderSessionsTableBody(
               ${isDefault ? `<span class="current-text-mark">${escapeHtml(zh ? '当前' : 'Active')}</span>` : ''}
               ${modeBadgeHtml}
               ${driftBadgeHtml}
+              ${routingBadgeHtml}
             </div>
             <span class="cell-sess-sub mono">
               ${renderSessionSourceTag(s.source, zh)}
@@ -2637,6 +2825,7 @@ export function renderSessionsTableBody(
                 <div class="cell-sess-top">
                   ${ch.agentName ? `<span class="child-agent-tag mono">${escapeHtml(ch.agentName)}</span>` : ''}
                   <span class="cell-sess-title truncate" title="${escapeHtml(chTitle)}">${escapeHtml(chTitle)}</span>
+                  ${renderRoutingHealthBadge(ch.routingHealth, zh)}
                 </div>
                 <span class="cell-sess-sub mono">
                   <span>${escapeHtml(ch.shortId)}</span>
@@ -3785,6 +3974,54 @@ export function resolveHoverTip(
         : zh
           ? '按当前会话相邻回复时间间隔估算。点击右侧图表可在「折线图」与「回复散点热力图」间切换。'
           : 'Estimated from inter-reply intervals in this session. Click the chart to toggle between sparkline and dot plot.',
+    };
+  }
+
+  // 6. Focused session routing anomaly hover summary
+  if (tipKey === 'routing:focus') {
+    const { session: sel } = resolveFocusedSession(payload, state.selectedSessionId);
+    const health = sel?.routingHealth;
+    if (!sel || !health || health.status === 'ok') {
+      return null;
+    }
+    const rows: HoverTipRow[] = [];
+    if (health.hardCount > 0) {
+      rows.push({
+        label: zh ? '确认异常' : 'Confirmed anomalies',
+        value: zh ? `${health.hardCount} 次` : `${health.hardCount}`,
+        tone: 'crit',
+      });
+    }
+    if (health.suspectedCount > 0) {
+      rows.push({
+        label: zh ? '疑似漂移' : 'Suspected drift',
+        value: zh ? `${health.suspectedCount} 次` : `${health.suspectedCount}`,
+        tone: 'warn',
+      });
+    }
+    if (health.switchCount > 0) {
+      rows.push({
+        label: zh ? '会中切模型' : 'Model switches',
+        value: zh ? `${health.switchCount} 次` : `${health.switchCount}`,
+      });
+    }
+    if (health.latestAnomaly) {
+      const ev = health.latestAnomaly;
+      const summary = zh ? ev.summaryZh : ev.summaryEn;
+      const detail = zh ? ev.detailZh : ev.detailEn;
+      rows.push({
+        label: zh ? `最近事件 (#${ev.turnIndex})` : `Latest (#${ev.turnIndex})`,
+        value: routingEventBadgeLabel(ev, zh),
+        tone: ev.severity === 'hard' ? 'crit' : 'warn',
+        separated: true,
+        subtitle: detail ? `${summary}\n${detail}` : summary,
+        subtitleTone: ev.severity === 'suspected' ? 'warn' : 'muted',
+      });
+    }
+    return {
+      title: zh ? '模型路由检测' : 'Model routing check',
+      rows,
+      note: zh ? '点击胶囊展开并筛选异常轮次' : 'Click badge to filter anomalous turns',
     };
   }
 

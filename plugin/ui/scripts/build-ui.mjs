@@ -84,10 +84,18 @@ async function build() {
     throw new Error('CSP violation: external @import detected in CSS');
   }
 
+  const MAX_BUNDLE_BYTES = 500 * 1024;
+  const bundleBytes = Buffer.byteLength(html, 'utf8');
+  if (bundleBytes >= MAX_BUNDLE_BYTES) {
+    throw new Error(
+      `Bundle size guard failed: app.html is ${(bundleBytes / 1024).toFixed(1)} KB (must stay < 500.0 KB)`,
+    );
+  }
+
   await mkdir(path.dirname(outHtmlPath), { recursive: true });
   await writeFile(outHtmlPath, html, 'utf8');
 
-  const sizeKB = (Buffer.byteLength(html, 'utf8') / 1024).toFixed(1);
+  const sizeKB = (bundleBytes / 1024).toFixed(1);
   console.log(`Built ${path.relative(uiRoot, outHtmlPath)} (${sizeKB} KB)`);
 }
 

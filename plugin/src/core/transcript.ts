@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { SessionSource, TranscriptRecord } from '../shared/types.ts';
+import type { SessionSource, TranscriptRecord, TurnTelemetryEvidence } from '../shared/types.ts';
 import {
   ConversationTelemetryReader,
   enrichRecordsWithGenRows,
@@ -134,16 +134,31 @@ export function parseTranscriptBuffer(
 }
 
 interface FileCursor {
+  conversationId: string;
   ino: number;
   byteOffset: number;
   mtimeMs: number;
   headFingerprint: bigint;
   headFingerprintLength: number;
   records: TranscriptRecord[];
+  nominalModels: string[];
   lastKnownModel: string | null;
   dbSignature: string | null;
   dbFailureCount: number;
   lastFailedDbSignature: string | null;
+  evidenceByKey: Map<string, TurnTelemetryEvidence>;
+  evidenceHash: string;
+}
+
+function serializeEvidenceSignature(map: ReadonlyMap<string, TurnTelemetryEvidence>): string {
+  if (map.size === 0) return '';
+  const parts: string[] = [];
+  for (const [k, ev] of map.entries()) {
+    parts.push(
+      `${k}:${ev.dbRowIdx ?? ''}:${ev.matchConfidence}:${ev.nominalModel}:${ev.thinkingState}:${ev.thinkingTokens ?? ''}:${ev.chatModelEnum ?? ''}:${ev.usageModelEnum ?? ''}:${ev.executionModelEnum ?? ''}:${ev.rawModelId ?? ''}:${ev.displayModelName ?? ''}`,
+    );
+  }
+  return parts.join(';');
 }
 
 export interface TranscriptSourceConfig {
@@ -163,6 +178,8 @@ export interface TranscriptScanResult {
   records: TranscriptRecord[];
   conversationCount: number;
   sourcesByConversationId?: Map<string, SessionSource>;
+  evidenceByConversationId?: Map<string, Map<string, TurnTelemetryEvidence>>;
+  evidenceRevision?: number;
 }
 
 function shouldPreferRecords(
@@ -182,6 +199,7 @@ export class TranscriptIndex {
   private readonly ledger: UsageLedger | null;
   private cursors = new Map<string, FileCursor>();
   private hasSeededLedger = false;
+  private evidenceRevision = 0;
 
   constructor(
     brainDirOrSources: string | TranscriptSourceConfig[],
@@ -247,6 +265,9 @@ export class TranscriptIndex {
   }
 
   public reset(): void {
+    if (this.cursors.size > 0) {
+      this.evidenceRevision += 1;
+    }
     this.cursors.clear();
     this.hasSeededLedger = false;
   }
@@ -254,6 +275,9 @@ export class TranscriptIndex {
   public refresh(options?: { forceRescan?: boolean; now?: Date }): TranscriptScanResult {
     const now = options?.now ?? new Date();
     if (options?.forceRescan) {
+      if (this.cursors.size > 0) {
+        this.evidenceRevision += 1;
+      }
       this.cursors.clear();
       this.hasSeededLedger = false;
     }
@@ -335,20 +359,28 @@ export class TranscriptIndex {
               const upgradedLen = headData.length;
 
               if (wasRewritten) {
+                const hadEvidence = cursor.evidenceByKey.size > 0;
                 const holder = { lastKnownModel: null as string | null };
                 const fresh = this.readSlice(fd, 0, fileSize, conversationId, holder);
                 cursor = {
+                  conversationId,
                   ino,
                   byteOffset: fresh.newOffset,
                   mtimeMs,
                   headFingerprint: upgradedHash,
                   headFingerprintLength: upgradedLen,
                   records: fresh.records,
+                  nominalModels: fresh.records.map((r) => r.model),
                   lastKnownModel: holder.lastKnownModel,
                   dbSignature: null,
                   dbFailureCount: 0,
                   lastFailedDbSignature: null,
+                  evidenceByKey: new Map(),
+                  evidenceHash: '',
                 };
+                if (hadEvidence) {
+                  this.evidenceRevision += 1;
+                }
                 fileChanged = true;
                 transcriptChanged = true;
               } else if (fileSize > cursor.byteOffset) {
@@ -372,9 +404,13 @@ export class TranscriptIndex {
                   cursor.records = cursor.records.map((rec) =>
                     rec.model.toLowerCase() === 'unknown' ? { ...rec, model: resolved } : rec,
                   );
+                  cursor.nominalModels = cursor.nominalModels.map((m) =>
+                    m.toLowerCase() === 'unknown' ? resolved : m,
+                  );
                 }
                 if (delta.records.length > 0) {
                   cursor.records.push(...delta.records);
+                  cursor.nominalModels.push(...delta.records.map((r) => r.model));
                 }
                 if (delta.records.length > 0 || (hadNoModelBefore && holder.lastKnownModel !== null)) {
                   fileChanged = true;
@@ -399,16 +435,20 @@ export class TranscriptIndex {
             const holder = { lastKnownModel: null as string | null };
             const fresh = this.readSlice(fd, 0, fileSize, conversationId, holder);
             cursor = {
+              conversationId,
               ino,
               byteOffset: fresh.newOffset,
               mtimeMs,
               headFingerprint: fnv1a64(headData),
               headFingerprintLength: headData.length,
               records: fresh.records,
+              nominalModels: fresh.records.map((r) => r.model),
               lastKnownModel: holder.lastKnownModel,
               dbSignature: null,
               dbFailureCount: 0,
               lastFailedDbSignature: null,
+              evidenceByKey: new Map(),
+              evidenceHash: '',
             };
             this.enrichCursorFromDb(src.telemetryReader, cursor, conversationId, true);
             this.cursors.set(transcriptPath, cursor);
@@ -427,23 +467,45 @@ export class TranscriptIndex {
     }
 
     if (!anyReadableSource) {
+      if (this.cursors.size > 0) {
+        this.evidenceRevision += 1;
+      }
       this.cursors.clear();
       if (this.ledger) {
         const merged = this.ledger.mergeAndPersist({}, { now, forceFlush: !this.hasSeededLedger });
-        return { ...merged, sourcesByConversationId: new Map() };
+        return {
+          ...merged,
+          sourcesByConversationId: new Map(),
+          evidenceByConversationId: new Map(),
+          evidenceRevision: this.evidenceRevision,
+        };
       }
-      return { records: [], conversationCount: 0, sourcesByConversationId: new Map() };
+      return {
+        records: [],
+        conversationCount: 0,
+        sourcesByConversationId: new Map(),
+        evidenceByConversationId: new Map(),
+        evidenceRevision: this.evidenceRevision,
+      };
     }
 
-    for (const key of this.cursors.keys()) {
+    for (const [key, staleCursor] of this.cursors.entries()) {
       if (!activePaths.has(key)) {
+        if (staleCursor.evidenceByKey.size > 0) {
+          this.evidenceRevision += 1;
+        }
         this.cursors.delete(key);
       }
     }
 
     const winnerByConversation = new Map<
       string,
-      { records: TranscriptRecord[]; source: SessionSource; anyChanged: boolean }
+      {
+        records: TranscriptRecord[];
+        source: SessionSource;
+        anyChanged: boolean;
+        evidenceByKey: Map<string, TurnTelemetryEvidence>;
+      }
     >();
     const winnerOrder: string[] = [];
 
@@ -459,6 +521,7 @@ export class TranscriptIndex {
             records: cursor.records,
             source: item.source,
             anyChanged: combinedChanged,
+            evidenceByKey: cursor.evidenceByKey,
           });
         } else {
           existing.anyChanged = combinedChanged;
@@ -468,6 +531,7 @@ export class TranscriptIndex {
           records: cursor.records,
           source: item.source,
           anyChanged: isChanged,
+          evidenceByKey: cursor.evidenceByKey,
         });
         winnerOrder.push(item.conversationId);
       }
@@ -477,12 +541,16 @@ export class TranscriptIndex {
     const changedByConversation: Record<string, TranscriptRecord[]> = {};
     const conversationIds = new Set<string>();
     const sourcesByConversationId = new Map<string, SessionSource>();
+    const evidenceByConversationId = new Map<string, Map<string, TurnTelemetryEvidence>>();
 
     for (const cid of winnerOrder) {
       const winner = winnerByConversation.get(cid);
       if (!winner) continue;
       conversationIds.add(cid);
       sourcesByConversationId.set(cid, winner.source);
+      if (winner.evidenceByKey.size > 0) {
+        evidenceByConversationId.set(cid, new Map(winner.evidenceByKey));
+      }
       if (winner.anyChanged) {
         changedByConversation[cid] = winner.records;
       }
@@ -496,14 +564,48 @@ export class TranscriptIndex {
         now,
         forceFlush: forceInitialFlush,
       });
-      return { ...merged, sourcesByConversationId };
+      return {
+        ...merged,
+        sourcesByConversationId,
+        evidenceByConversationId,
+        evidenceRevision: this.evidenceRevision,
+      };
     }
 
     return {
       records: allRecords,
       conversationCount: conversationIds.size,
       sourcesByConversationId,
+      evidenceByConversationId,
+      evidenceRevision: this.evidenceRevision,
     };
+  }
+
+  public telemetryEvidenceSnapshot(): {
+    byConversationId: Map<string, Map<string, TurnTelemetryEvidence>>;
+    revision: number;
+  } {
+    const winnerByConv = new Map<
+      string,
+      { records: TranscriptRecord[]; evidenceByKey: Map<string, TurnTelemetryEvidence> }
+    >();
+    for (const cursor of this.cursors.values()) {
+      if (cursor.records.length === 0) continue;
+      const existing = winnerByConv.get(cursor.conversationId);
+      if (!existing || shouldPreferRecords(cursor.records, existing.records)) {
+        winnerByConv.set(cursor.conversationId, {
+          records: cursor.records,
+          evidenceByKey: cursor.evidenceByKey,
+        });
+      }
+    }
+    const byConversationId = new Map<string, Map<string, TurnTelemetryEvidence>>();
+    for (const [cid, entry] of winnerByConv.entries()) {
+      if (entry.evidenceByKey.size > 0) {
+        byConversationId.set(cid, new Map(entry.evidenceByKey));
+      }
+    }
+    return { byConversationId, revision: this.evidenceRevision };
   }
 
   private readSlice(
@@ -573,9 +675,25 @@ export class TranscriptIndex {
     cursor.dbFailureCount = 0;
     cursor.lastFailedDbSignature = null;
     if (res.kind === 'missing' || res.rows.length === 0) {
+      if (cursor.evidenceByKey.size > 0) {
+        cursor.evidenceByKey = new Map();
+        cursor.evidenceHash = '';
+        this.evidenceRevision += 1;
+      }
       return false;
     }
-    const enriched = enrichRecordsWithGenRows(cursor.records, res.rows);
+    const enriched = enrichRecordsWithGenRows(
+      cursor.records,
+      res.rows,
+      8,
+      cursor.nominalModels,
+    );
+    const nextHash = serializeEvidenceSignature(enriched.evidenceByKey);
+    if (nextHash !== cursor.evidenceHash) {
+      cursor.evidenceByKey = enriched.evidenceByKey;
+      cursor.evidenceHash = nextHash;
+      this.evidenceRevision += 1;
+    }
     if (enriched.changed) {
       cursor.records = enriched.records;
       return true;

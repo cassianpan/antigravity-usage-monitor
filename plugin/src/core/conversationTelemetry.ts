@@ -2,8 +2,14 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import catalogData from '../../../shared/pricing-catalog.json' with { type: 'json' };
-import type { TranscriptRecord } from '../shared/types.ts';
+import type {
+  TelemetryMatchConfidence,
+  ThinkingAccountingState,
+  TranscriptRecord,
+  TurnTelemetryEvidence,
+} from '../shared/types.ts';
 import { priceFor } from './pricing.ts';
+import { parseStrictModelIdentity } from './routingAnomaly.ts';
 
 export interface SqliteStatementLike {
   all(...args: unknown[]): Array<Record<string, unknown>>;
@@ -22,14 +28,19 @@ export type SqliteDatabaseSyncCtor = new (
 ) => SqliteDatabaseLike;
 
 export interface ConversationGenMetadataRow {
+  idx?: number;
   inputTokens: number;
   cacheReadTokens: number;
   outputTokens: number;
   thinkingTokens?: number;
+  thinkingState: ThinkingAccountingState;
   ttftMs?: number;
   streamingMs?: number;
   modelEnum?: number;
+  usageModelEnum?: number;
   modelName?: string;
+  rawModelId?: string;
+  displayModelName?: string;
   executionModelEnum?: number;
 }
 
@@ -251,11 +262,14 @@ function decodeDurationMs(bytes: Uint8Array | null, depth: number): number | und
 }
 
 const CHAT_WANTED = new Set([3, 4, 11, 12, 19, 21]);
-const USAGE_WANTED = new Set([2, 3, 5, 9]);
+const USAGE_WANTED = new Set([1, 2, 3, 5, 9, 10]);
 const PLAN_EXEC_WANTED = new Set([1]);
 const DURATION_WANTED = new Set([1, 2]);
 
-export function decodeGenerationRow(raw: Uint8Array): ConversationGenMetadataRow | null {
+export function decodeGenerationRow(
+  raw: Uint8Array,
+  idx?: number,
+): ConversationGenMetadataRow | null {
   const chatSlice = findFirstBytesSlice(raw, 1);
   if (!chatSlice) return null;
   const chat = decodeProtobufFields(chatSlice, 1, CHAT_WANTED);
@@ -265,18 +279,35 @@ export function decodeGenerationRow(raw: Uint8Array): ConversationGenMetadataRow
   const usage = decodeProtobufFields(usageBytes, 2, USAGE_WANTED);
   if (!usage) return null;
 
+  const rawUsageEnum = firstInt(usage, 1);
+  const usageModelEnum = rawUsageEnum !== null && rawUsageEnum > 0 ? rawUsageEnum : undefined;
   const inputTokens = Math.max(0, firstInt(usage, 2) ?? 0);
   const outputTokens = Math.max(0, firstInt(usage, 3) ?? 0);
   const cacheReadTokens = Math.max(0, firstInt(usage, 5) ?? 0);
   const rawThinking = firstInt(usage, 9);
-  const thinkingTokens =
-    rawThinking !== null && rawThinking > 0 && rawThinking <= outputTokens
-      ? rawThinking
-      : undefined;
+  const rawReply = firstInt(usage, 10);
+
+  let thinkingTokens: number | undefined;
+  let thinkingState: ThinkingAccountingState = 'unknown';
+  if (rawThinking !== null) {
+    if (rawThinking > 0 && rawThinking <= outputTokens) {
+      thinkingTokens = rawThinking;
+      thinkingState = 'positive';
+    } else if (rawThinking === 0 && outputTokens > 0) {
+      thinkingState = 'explicit_zero';
+    } else {
+      thinkingState = 'unknown';
+    }
+  } else if (outputTokens > 0 && rawReply !== null && rawReply === outputTokens) {
+    // Wire-level proof: proto3 omits default 0 for field 9 while emitting reply field 10 == total output field 3.
+    thinkingState = 'explicit_zero';
+  }
 
   const rawEnum = firstInt(chat, 3);
   const modelEnum = rawEnum !== null && rawEnum > 0 ? rawEnum : undefined;
-  const modelName = firstUtf8(chat, 21) ?? firstUtf8(chat, 19) ?? undefined;
+  const rawModelId = firstUtf8(chat, 19) ?? undefined;
+  const displayModelName = firstUtf8(chat, 21) ?? undefined;
+  const modelName = displayModelName ?? rawModelId;
 
   const rawTtft = decodeDurationMs(firstBytes(chat, 11), 1);
   const ttftMs = rawTtft !== undefined && rawTtft >= 0 ? rawTtft : undefined;
@@ -297,14 +328,19 @@ export function decodeGenerationRow(raw: Uint8Array): ConversationGenMetadataRow
   }
 
   return {
+    ...(idx !== undefined ? { idx } : {}),
     inputTokens,
     cacheReadTokens,
     outputTokens,
     thinkingTokens,
+    thinkingState,
     ttftMs,
     streamingMs,
     modelEnum,
+    usageModelEnum,
     modelName,
+    rawModelId,
+    displayModelName,
     executionModelEnum,
   };
 }
@@ -339,7 +375,12 @@ export function isTrustedModelNameCandidate(raw: string, timestampMs: number): b
   const trimmed = raw.trim();
   if (!SAFE_MODEL_NAME_RE.test(trimmed)) return false;
   if (modelPriorityLevel(trimmed) !== 3) return false;
-  return KNOWN_MODEL_ENUM_VALUES.has(trimmed) || priceFor(trimmed, timestampMs) !== null;
+  if (KNOWN_MODEL_ENUM_VALUES.has(trimmed)) return true;
+  const parsed = parseStrictModelIdentity(trimmed);
+  if (parsed.family === 'unknown' || parsed.isOrchestratorWrapper) {
+    return false;
+  }
+  return priceFor(trimmed, timestampMs) !== null;
 }
 
 export function resolveEnrichedModel(
@@ -381,13 +422,31 @@ export function resolveEnrichedModel(
   return candidate;
 }
 
+export function turnEvidenceKey(rec: Pick<
+  TranscriptRecord,
+  'timestampMs' | 'inputTokens' | 'cacheReadTokens' | 'outputTokens'
+>): string {
+  const ts = Math.round(Number.isFinite(rec.timestampMs) ? rec.timestampMs : 0);
+  const i = Math.max(0, Math.trunc(rec.inputTokens));
+  const c = Math.max(0, Math.trunc(rec.cacheReadTokens));
+  const o = Math.max(0, Math.trunc(rec.outputTokens));
+  return `${ts}|${i}|${c}|${o}`;
+}
+
 export function enrichRecordsWithGenRows(
   records: TranscriptRecord[],
   genRows: ConversationGenMetadataRow[],
   lookahead = 8,
-): { records: TranscriptRecord[]; matchedCount: number; changed: boolean } {
+  nominalModels?: readonly string[],
+): {
+  records: TranscriptRecord[];
+  matchedCount: number;
+  changed: boolean;
+  evidenceByKey: Map<string, TurnTelemetryEvidence>;
+} {
+  const evidenceByKey = new Map<string, TurnTelemetryEvidence>();
   if (records.length === 0 || genRows.length === 0) {
-    return { records, matchedCount: 0, changed: false };
+    return { records, matchedCount: 0, changed: false, evidenceByKey };
   }
 
   const out = records.slice();
@@ -400,6 +459,7 @@ export function enrichRecordsWithGenRows(
     const rec = out[i];
     const upper = Math.min(genRows.length, genCursor + window);
     let found = -1;
+    let tripletMatches = 0;
     for (let j = genCursor; j < upper; j += 1) {
       const g = genRows[j];
       if (
@@ -407,14 +467,49 @@ export function enrichRecordsWithGenRows(
         g.cacheReadTokens === rec.cacheReadTokens &&
         g.outputTokens === rec.outputTokens
       ) {
-        found = j;
-        break;
+        if (found < 0) found = j;
+        tripletMatches += 1;
       }
     }
     if (found < 0) continue;
     const g = genRows[found];
     genCursor = found + 1;
     matchedCount += 1;
+
+    // Also check if another nearby transcript record shares the exact same triplet,
+    // making cross-source pairing ambiguous.
+    let duplicateRecTriplet = false;
+    const recUpper = Math.min(out.length, i + window);
+    for (let r = Math.max(0, i - window + 1); r < recUpper; r += 1) {
+      if (r === i) continue;
+      const other = out[r];
+      if (
+        other.inputTokens === rec.inputTokens &&
+        other.cacheReadTokens === rec.cacheReadTokens &&
+        other.outputTokens === rec.outputTokens
+      ) {
+        duplicateRecTriplet = true;
+        break;
+      }
+    }
+
+    const matchConfidence: TelemetryMatchConfidence =
+      tripletMatches === 1 && !duplicateRecTriplet ? 'exact_unique' : 'ambiguous';
+    const nominalModel = nominalModels?.[i] ?? rec.model;
+
+    const evidence: TurnTelemetryEvidence = {
+      ...(g.idx !== undefined ? { dbRowIdx: g.idx } : {}),
+      matchConfidence,
+      nominalModel,
+      thinkingState: g.thinkingState,
+      ...(g.thinkingTokens !== undefined ? { thinkingTokens: g.thinkingTokens } : {}),
+      ...(g.modelEnum !== undefined ? { chatModelEnum: g.modelEnum } : {}),
+      ...(g.usageModelEnum !== undefined ? { usageModelEnum: g.usageModelEnum } : {}),
+      ...(g.executionModelEnum !== undefined ? { executionModelEnum: g.executionModelEnum } : {}),
+      ...(g.rawModelId !== undefined ? { rawModelId: g.rawModelId } : {}),
+      ...(g.displayModelName !== undefined ? { displayModelName: g.displayModelName } : {}),
+    };
+    evidenceByKey.set(turnEvidenceKey(rec), evidence);
 
     const mergedModel = resolveEnrichedModel(rec.model, rec.timestampMs, g);
     const mergedThinking = g.thinkingTokens ?? rec.thinkingTokens;
@@ -442,7 +537,7 @@ export function enrichRecordsWithGenRows(
     }
   }
 
-  return { records: out, matchedCount, changed };
+  return { records: out, matchedCount, changed, evidenceByKey };
 }
 
 function statRegularFile(filePath: string): { sig: string; size: number } | null {
@@ -509,12 +604,13 @@ export class ConversationTelemetryReader {
     let db: SqliteDatabaseLike | null = null;
     try {
       db = new this.DatabaseSync(openTarget, { readOnly: true, timeout: 150 });
-      const rawRows = db.prepare('SELECT data FROM gen_metadata ORDER BY idx ASC').all();
+      const rawRows = db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx ASC').all();
       const rows: ConversationGenMetadataRow[] = [];
       for (const r of rawRows) {
         const blob = r.data;
+        const rowIdx = typeof r.idx === 'number' && Number.isFinite(r.idx) ? Math.trunc(r.idx) : undefined;
         if (blob instanceof Uint8Array && blob.length > 0) {
-          const decoded = decodeGenerationRow(blob);
+          const decoded = decodeGenerationRow(blob, rowIdx);
           if (decoded) rows.push(decoded);
         }
       }

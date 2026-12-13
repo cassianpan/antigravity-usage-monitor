@@ -78,11 +78,13 @@ const REQUEST_FILTER_MODES = new Set<RequestFilterMode>([
   'all',
   'top5',
   'compactions',
+  'anomalies',
 ]);
 
 const AUX_REQUEST_LIST_MODES = new Set<AuxRequestListMode>([
   'top5',
   'compactions',
+  'anomalies',
 ]);
 
 const REQUEST_SORT_KEYS = new Set<RequestSortKey>([
@@ -1624,6 +1626,22 @@ function mount(): void {
       case 'aux-open-compactions': {
         state.auxRequestsExpanded = true;
         state.auxRequestListMode = 'compactions';
+        render();
+        ensureFocusedSessionRequestsLoaded();
+        break;
+      }
+      case 'wide-open-anomalies': {
+        state.wideRequestsExpanded = true;
+        state.requestFilterMode = 'anomalies';
+        state.selectedRequestTurn = null;
+        pendingScrollToTurn = null;
+        render();
+        ensureFocusedSessionRequestsLoaded();
+        break;
+      }
+      case 'aux-open-anomalies': {
+        state.auxRequestsExpanded = true;
+        state.auxRequestListMode = 'anomalies';
         render();
         ensureFocusedSessionRequestsLoaded();
         break;

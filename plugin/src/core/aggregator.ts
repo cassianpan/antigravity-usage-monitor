@@ -2,6 +2,7 @@ import type {
   CollaborationMode,
   CollaborationModeSummary,
   DailyTrendPoint,
+  DashboardRoutingSummary,
   ModelBreakdownItem,
   ModelSourceShare,
   OutputSpeedSample,
@@ -12,7 +13,9 @@ import type {
   SessionSource,
   SessionUsageItem,
   TranscriptRecord,
+  TurnTelemetryEvidence,
 } from '../shared/types.ts';
+import { KNOWN_MODEL_ENUMS } from './conversationTelemetry.ts';
 import { formatDayKey, formatMonthDay, formatPeriodDateTime } from './formatting.ts';
 import {
   cacheSavingsUSD,
@@ -23,6 +26,13 @@ import {
   normalizePricingKey,
   priceFor,
 } from './pricing.ts';
+import {
+  analyzeSessionRouting,
+  buildModelBaselineIndex,
+  summarizeDashboardRouting,
+  type ModelBaselineIndex,
+  type SessionRoutingAnalysis,
+} from './routingAnomaly.ts';
 import type { ConversationMeta } from './runningAgents.ts';
 import { buildSessionRequestItems } from './sessionDetails.ts';
 
@@ -43,6 +53,8 @@ export interface AggregationInput {
   snapshotConversationTitle?: string | null;
   sessionLimit?: number;
   focusConversationId?: string | null;
+  evidenceByConversationId?: ReadonlyMap<string, ReadonlyMap<string, TurnTelemetryEvidence>>;
+  evidenceRevision?: number;
 }
 
 export interface AggregationResult {
@@ -52,6 +64,8 @@ export interface AggregationResult {
   dailyTrend: DailyTrendPoint[];
   sessions: SessionUsageItem[];
   activeSession: SessionUsageItem | null;
+  routingSummary: DashboardRoutingSummary;
+  baselineRevision: string;
 }
 
 function daysInMonth(year: number, monthIndex0: number): number {
@@ -663,7 +677,14 @@ function buildSessions(
   snapshotConversationTitle: string | null,
   sessionLimit: number,
   focusConversationId: string | null,
-): { sessions: SessionUsageItem[]; activeSession: SessionUsageItem | null } {
+  baselineIndex: ModelBaselineIndex,
+  evidenceByConversationId?: ReadonlyMap<string, ReadonlyMap<string, TurnTelemetryEvidence>>,
+  evidenceRevision?: number,
+): {
+  sessions: SessionUsageItem[];
+  activeSession: SessionUsageItem | null;
+  routingSummary: DashboardRoutingSummary;
+} {
   interface SessionAcc {
     records: TranscriptRecord[];
     uncached: number;
@@ -735,6 +756,7 @@ function buildSessions(
     acc.modelCostOrTokens.set(rec.model, (acc.modelCostOrTokens.get(rec.model) ?? 0) + weight);
   }
 
+  const routingByConv = new Map<string, SessionRoutingAnalysis>();
   const allSessions: SessionUsageItem[] = Array.from(byConv.entries()).map(([conversationId, acc]) => {
     let primaryModel = acc.latestModel;
     let bestWeight = -1;
@@ -755,6 +777,16 @@ function buildSessions(
 
     const totalInput = acc.uncached + acc.cacheRead;
     const totalTokens = totalInput + acc.output;
+
+    const analysis = analyzeSessionRouting({
+      conversationId,
+      records: acc.records,
+      evidenceByKey: evidenceByConversationId?.get(conversationId),
+      baselineIndex,
+      knownEnums: KNOWN_MODEL_ENUMS,
+      evidenceRevision,
+    });
+    routingByConv.set(conversationId, analysis);
 
     const source = sourcesByConversationId.get(conversationId) ?? meta?.source;
     const collaborationMode: CollaborationMode = meta?.collaborationMode ?? 'solo';
@@ -784,6 +816,7 @@ function buildSessions(
       ...(meta?.agentName ? { agentName: meta.agentName } : {}),
       ...(meta?.parentConversationId ? { parentConversationId: meta.parentConversationId } : {}),
       rootConversationId,
+      routingHealth: analysis.health,
     };
     if (acc.thinking > 0) {
       item.thinkingTokens = acc.thinking;
@@ -845,6 +878,7 @@ function buildSessions(
       turnCount: c.turnCount,
       lastUpdatedAt: c.lastUpdatedAt,
       isRunning: c.isRunning,
+      ...(c.routingHealth ? { routingHealth: c.routingHealth } : {}),
     }));
 
     const modeTokens = new Map<CollaborationMode, number>();
@@ -962,7 +996,7 @@ function buildSessions(
       if (speed) {
         session.outputSpeed = speed;
       }
-      const details = buildSessionRequestItems(convRecords);
+      const details = buildSessionRequestItems(convRecords, routingByConv.get(session.conversationId));
       if (details.contextSummary) {
         session.contextSummary = details.contextSummary;
       }
@@ -977,7 +1011,10 @@ function buildSessions(
         if (childSpeed) {
           child.outputSpeed = childSpeed;
         }
-        const childDetails = buildSessionRequestItems(childRecords);
+        const childDetails = buildSessionRequestItems(
+          childRecords,
+          routingByConv.get(child.conversationId),
+        );
         if (childDetails.contextSummary) {
           child.contextSummary = childDetails.contextSummary;
         }
@@ -988,7 +1025,17 @@ function buildSessions(
     }
   }
 
-  return { sessions: limited, activeSession };
+  const routingSummary = summarizeDashboardRouting(
+    allSessions.map((s) => ({
+      conversationId: s.conversationId,
+      title: s.title,
+      lastUpdatedMs: byConv.get(s.conversationId)?.lastUpdatedMs ?? 0,
+      health: s.routingHealth,
+    })),
+    nowMs,
+  );
+
+  return { sessions: limited, activeSession, routingSummary };
 }
 
 export function aggregateUsage(input: AggregationInput): AggregationResult {
@@ -1252,7 +1299,13 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
   };
 
   const dailyTrend = buildDailyTrend(input.records, now, 14);
-  const { sessions, activeSession } = buildSessions(
+  const baselineIndex = buildModelBaselineIndex(
+    input.records,
+    nowMs,
+    input.evidenceByConversationId,
+    KNOWN_MODEL_ENUMS,
+  );
+  const { sessions, activeSession, routingSummary } = buildSessions(
     input.records,
     nowMs,
     convMap,
@@ -1261,6 +1314,9 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
     input.snapshotConversationTitle ?? null,
     input.sessionLimit ?? 30,
     input.focusConversationId ?? null,
+    baselineIndex,
+    input.evidenceByConversationId,
+    input.evidenceRevision,
   );
 
   return {
@@ -1270,5 +1326,7 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
     dailyTrend,
     sessions,
     activeSession,
+    routingSummary,
+    baselineRevision: baselineIndex.revision,
   };
 }

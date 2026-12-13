@@ -9,6 +9,7 @@ import type {
 import { aggregateUsage } from './aggregator.ts';
 import {
   ConversationTelemetryReader,
+  KNOWN_MODEL_ENUMS,
   loadNodeSqliteAsync,
   loadNodeSqliteSync,
 } from './conversationTelemetry.ts';
@@ -18,6 +19,7 @@ import { UsageLedger } from './ledger.ts';
 import { resolvePaths, type PathResolverOptions, type ResolvedPaths } from './paths.ts';
 import { PreferencesStore, type PreferencesPatch } from './preferences.ts';
 import { QuotaEvaluator } from './quota.ts';
+import { analyzeSessionRouting, buildModelBaselineIndex } from './routingAnomaly.ts';
 import { inspectRunningAgents } from './runningAgents.ts';
 import { buildSessionRequestItems } from './sessionDetails.ts';
 import { TranscriptIndex } from './transcript.ts';
@@ -174,6 +176,8 @@ export class UsageMonitorEngine {
       snapshotConversationTitle: quotaCtx.snapshotConversationTitle,
       sessionLimit: options.sessionLimit ?? 30,
       focusConversationId: options.conversationId ?? null,
+      evidenceByConversationId: scanResult.evidenceByConversationId,
+      evidenceRevision: scanResult.evidenceRevision,
     });
 
     return {
@@ -192,6 +196,8 @@ export class UsageMonitorEngine {
       activeSession: agg.activeSession,
       sessions: agg.sessions,
       runningAgents: agentInfo.runningAgents,
+      routingSummary: agg.routingSummary,
+      baselineRevision: agg.baselineRevision,
     };
   }
 
@@ -280,7 +286,21 @@ export class UsageMonitorEngine {
     }
 
     const convRecords = recordsByConv.get(resolvedId) ?? [];
-    const details = buildSessionRequestItems(convRecords);
+    const baselineIndex = buildModelBaselineIndex(
+      scanResult.records,
+      now.getTime(),
+      scanResult.evidenceByConversationId,
+      KNOWN_MODEL_ENUMS,
+    );
+    const routingAnalysis = analyzeSessionRouting({
+      conversationId: resolvedId,
+      records: convRecords,
+      evidenceByKey: scanResult.evidenceByConversationId?.get(resolvedId),
+      baselineIndex,
+      knownEnums: KNOWN_MODEL_ENUMS,
+      evidenceRevision: scanResult.evidenceRevision,
+    });
+    const details = buildSessionRequestItems(convRecords, routingAnalysis);
 
     return {
       schemaVersion: 1,
@@ -292,6 +312,7 @@ export class UsageMonitorEngine {
       compactionCount: details.compactionCount,
       peakTurnIndex: details.peakTurnIndex,
       requests: details.items,
+      ...(details.routingSummary ? { routingSummary: details.routingSummary } : {}),
     };
   }
 }

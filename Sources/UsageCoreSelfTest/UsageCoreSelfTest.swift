@@ -2212,6 +2212,619 @@ struct UsageCoreSelfTest {
                   "Neon root with Neon swarm worker must have hasModelDrift == false")
         }
 
+        runCase("Routing Anomaly T1: shared parity fixtures, wire thinkingState, and ledger-surviving evidence overlay") {
+            struct RoutingFixtures: Decodable {
+                struct IdentityCase: Decodable {
+                    let input: String
+                    let family: String
+                    let effort: String
+                    let isOrchestratorWrapper: Bool
+                    let isReasoningModel: Bool
+                    let tierGroup: String?
+                }
+                struct TierCompareCase: Decodable {
+                    let from: String
+                    let to: String
+                    let expected: Int
+                }
+                struct FieldMismatchCase: Decodable {
+                    let name: String
+                    let nominalModel: String
+                    let matchConfidence: String
+                    let chatModelEnum: Int?
+                    let usageModelEnum: Int?
+                    let executionModelEnum: Int?
+                    let rawModelId: String?
+                    let displayModelName: String?
+                    let expectConflict: Bool
+                }
+                let version: Int
+                let identityCases: [IdentityCase]
+                let tierCompareCases: [TierCompareCase]
+                let fieldMismatchCases: [FieldMismatchCase]
+            }
+
+            let fileBased = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("shared/routing-anomaly-fixtures.json", isDirectory: false)
+            let fixtureURL = FileManager.default.fileExists(atPath: fileBased.path)
+                ? fileBased
+                : URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+                    .appendingPathComponent("shared/routing-anomaly-fixtures.json", isDirectory: false)
+            let data = try Data(contentsOf: fixtureURL)
+            let fixtures = try JSONDecoder().decode(RoutingFixtures.self, from: data)
+            check(fixtures.version == 1 && !fixtures.identityCases.isEmpty, "Loaded shared routing-anomaly-fixtures.json")
+
+            for c in fixtures.identityCases {
+                let id = RoutingAnomalyDetector.parseStrictModelIdentity(c.input)
+                check(id.family == c.family, "Swift identity family mismatch for \(c.input): got \(id.family)")
+                check(id.effort.rawValue == c.effort, "Swift identity effort mismatch for \(c.input): got \(id.effort.rawValue)")
+                check(id.isOrchestratorWrapper == c.isOrchestratorWrapper, "Swift orch mismatch for \(c.input)")
+                check(id.isReasoningModel == c.isReasoningModel, "Swift reasoning mismatch for \(c.input)")
+                check(id.tierGroup == c.tierGroup, "Swift tierGroup mismatch for \(c.input)")
+            }
+
+            for c in fixtures.tierCompareCases {
+                let got = RoutingAnomalyDetector.compareModelTier(
+                    from: RoutingAnomalyDetector.parseStrictModelIdentity(c.from),
+                    to: RoutingAnomalyDetector.parseStrictModelIdentity(c.to)
+                )
+                check(got == c.expected, "Swift tierCompare \(c.from) vs \(c.to): got \(got), expected \(c.expected)")
+            }
+
+            for c in fixtures.fieldMismatchCases {
+                let conf = TelemetryMatchConfidence(rawValue: c.matchConfidence) ?? .unmatched
+                let ev = TurnTelemetryEvidence(
+                    matchConfidence: conf,
+                    nominalModel: c.nominalModel,
+                    thinkingState: .positive,
+                    chatModelEnum: c.chatModelEnum,
+                    usageModelEnum: c.usageModelEnum,
+                    executionModelEnum: c.executionModelEnum,
+                    rawModelId: c.rawModelId,
+                    displayModelName: c.displayModelName
+                )
+                let match = RoutingAnomalyDetector.detectFieldMismatch(evidence: ev)
+                check((match != nil) == c.expectConflict, "Swift fieldMismatch failed: \(c.name)")
+            }
+
+            // Strict privacy guard rejects prose sentence containing model name
+            let ts = ISO8601DateParser.parse("2026-12-13T08:00:00Z")!
+            check(!ConversationTelemetryReader.isTrustedModelNameCandidate("Please use Gemini 4 Neon today", at: ts),
+                  "Prose sentence containing model name must be rejected")
+            check(ConversationTelemetryReader.isTrustedModelNameCandidate("Gemini 4 Neon (XHigh)", at: ts),
+                  "Valid canonical model name must be accepted")
+
+            // Local protobuf helper for wire thinkingState & synthetic DB test
+            func encVarint(_ val: Int) -> Data {
+                var v = UInt64(bitPattern: Int64(val))
+                var out = Data()
+                while true {
+                    let b = UInt8(v & 0x7F)
+                    v >>= 7
+                    if v != 0 { out.append(b | 0x80) } else { out.append(b); break }
+                }
+                return out
+            }
+            func pbV(_ field: Int, _ val: Int) -> Data { encVarint((field << 3) | 0) + encVarint(val) }
+            func pbB(_ field: Int, _ payload: Data) -> Data { encVarint((field << 3) | 2) + encVarint(payload.count) + payload }
+            func synthBlob(
+                chatEnum: Int? = nil,
+                usageEnum: Int? = nil,
+                rawId: String? = nil,
+                dispName: String? = nil,
+                input: Int,
+                cache: Int,
+                output: Int,
+                thinking: Int? = nil,
+                reply: Int? = nil
+            ) -> Data {
+                var u = Data()
+                if let usageEnum { u += pbV(1, usageEnum) }
+                if input > 0 { u += pbV(2, input) }
+                if output > 0 { u += pbV(3, output) }
+                if cache > 0 { u += pbV(5, cache) }
+                if let thinking { u += pbV(9, thinking) }
+                if let reply { u += pbV(10, reply) }
+                var c = Data()
+                if let chatEnum { c += pbV(3, chatEnum) }
+                c += pbB(4, u)
+                if let rawId { c += pbB(19, Data(rawId.utf8)) }
+                if let dispName { c += pbB(21, Data(dispName.utf8)) }
+                return pbB(1, c)
+            }
+
+            let posRow = ConversationTelemetryReader.decodeGenerationRow(
+                synthBlob(chatEnum: 1535, usageEnum: 1535, input: 1000, cache: 5000, output: 300, thinking: 120, reply: 180),
+                idx: 0
+            )
+            check(posRow?.thinkingState == .positive && posRow?.thinkingTokens == 120 && posRow?.usageModelEnum == 1535 && posRow?.idx == 0,
+                  "Swift positive thinkingState decode")
+            let zeroF9 = ConversationTelemetryReader.decodeGenerationRow(
+                synthBlob(chatEnum: 1535, usageEnum: 1535, input: 1000, cache: 5000, output: 300, thinking: 0, reply: 300),
+                idx: 1
+            )
+            check(zeroF9?.thinkingState == .explicitZero && zeroF9?.thinkingTokens == nil, "Swift explicitZero via f9=0")
+            let zeroOmit = ConversationTelemetryReader.decodeGenerationRow(
+                synthBlob(chatEnum: 1535, usageEnum: 1535, input: 1000, cache: 5000, output: 300, reply: 300),
+                idx: 2
+            )
+            check(zeroOmit?.thinkingState == .explicitZero, "Swift explicitZero via proto3 omit + f10==f3")
+            let unknownRow = ConversationTelemetryReader.decodeGenerationRow(
+                synthBlob(chatEnum: 1535, usageEnum: 1535, input: 1000, cache: 5000, output: 300),
+                idx: 3
+            )
+            check(unknownRow?.thinkingState == .unknown, "Swift unknown thinkingState when f9/f10 absent")
+
+            // End-to-end TranscriptIndex + UsageLedger v1 overlay + DB-only update + DB removal
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory.appendingPathComponent("aum-swift-t1-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tmp) }
+
+            let brainDir = tmp.appendingPathComponent("brain", isDirectory: true)
+            let convDir = tmp.appendingPathComponent("conversations", isDirectory: true)
+            let ledgerURL = tmp.appendingPathComponent("ledger.json")
+            let cid = "conv-swift-t1"
+            let logsDir = brainDir.appendingPathComponent("\(cid)/.system_generated/logs", isDirectory: true)
+            try fm.createDirectory(at: logsDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: convDir, withIntermediateDirectories: true)
+            let line = "{\"created_at\":\"2026-12-13T08:00:00.000Z\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":4000,\"cache_read_tokens\":40000,\"output_tokens\":500}\n"
+            try line.write(to: logsDir.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+
+            func writeDB(_ blobs: [Data]) {
+                let dbPath = convDir.appendingPathComponent("\(cid).db").path
+                var db: OpaquePointer?
+                sqlite3_open(dbPath, &db)
+                sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER); DELETE FROM gen_metadata;", nil, nil, nil)
+                var stmt: OpaquePointer?
+                sqlite3_prepare_v2(db, "INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?);", -1, &stmt, nil)
+                for (i, blob) in blobs.enumerated() {
+                    sqlite3_reset(stmt)
+                    sqlite3_bind_int64(stmt, 1, Int64(i))
+                    blob.withUnsafeBytes { raw in
+                        _ = sqlite3_bind_blob(stmt, 2, raw.baseAddress, Int32(blob.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+                    }
+                    sqlite3_bind_int64(stmt, 3, Int64(blob.count))
+                    sqlite3_step(stmt)
+                }
+                sqlite3_finalize(stmt)
+                sqlite3_close(db)
+            }
+
+            writeDB([synthBlob(chatEnum: 1535, usageEnum: 1535, rawId: "gemini-4-neon", dispName: "Gemini 4 Neon (XHigh)", input: 4000, cache: 40000, output: 500, thinking: 250, reply: 250)])
+            let index = TranscriptIndex(
+                sources: [TranscriptSource(brainDirectory: brainDir, conversationsDirectory: convDir)],
+                ledgerURL: ledgerURL
+            )
+            let (recs1, _) = index.refresh()
+            check(recs1.count == 1, "Swift T1 scan1 returned 1 record")
+            let key = TurnEvidenceKey(record: recs1[0])
+            let snap1 = index.telemetryEvidenceSnapshot()
+            let ev1 = snap1.byConversationId[cid]?[key]
+            check(ev1 != nil && ev1?.matchConfidence == .exactUnique && RoutingAnomalyDetector.detectFieldMismatch(evidence: ev1!) == nil,
+                  "Swift T1 evidence survives UsageLedger v1 rebuild cleanly")
+
+            // Verify persisted UsageLedger JSON strictly keeps v1 fields only
+            let ledgerJSON = try JSONSerialization.jsonObject(with: Data(contentsOf: ledgerURL)) as? [String: Any]
+            let convArr = (ledgerJSON?["conversations"] as? [String: [[String: Any]]])?[cid]
+            let entryKeys = Set(convArr?.first?.keys.map { $0 } ?? [])
+            check(entryKeys.isSubset(of: ["t", "m", "i", "c", "o", "k", "f", "s"]),
+                  "Swift UsageLedger v1 JSON must not persist extra evidence fields")
+
+            // DB-only update introducing chatEnum 1535 vs usageEnum 1533 mismatch
+            writeDB([synthBlob(chatEnum: 1535, usageEnum: 1533, rawId: "gemini-4-neon", dispName: "Gemini 4 Neon (XHigh)", input: 4000, cache: 40000, output: 500, thinking: 250, reply: 250)])
+            let future = Date().addingTimeInterval(2.0)
+            try fm.setAttributes([.modificationDate: future], ofItemAtPath: convDir.appendingPathComponent("\(cid).db").path)
+            _ = index.refresh()
+            let snap2 = index.telemetryEvidenceSnapshot()
+            check(snap2.revision > snap1.revision, "Swift DB-only update must bump evidenceRevision")
+            let ev2 = snap2.byConversationId[cid]?[key]
+            let conflict = ev2.flatMap { RoutingAnomalyDetector.detectFieldMismatch(evidence: $0) }
+            check(conflict?.leftSource == "chatEnum" && conflict?.rightSource == "usageEnum",
+                  "Swift DB-only mismatch detected after ledger rebuild")
+
+            // DB deletion clears evidence
+            try fm.removeItem(at: convDir.appendingPathComponent("\(cid).db"))
+            _ = index.refresh()
+            let snap3 = index.telemetryEvidenceSnapshot()
+            check(snap3.revision > snap2.revision && snap3.byConversationId[cid] == nil,
+                  "Swift DB removal must clear evidence and bump revision")
+        }
+
+        runCase("Routing Anomaly T2: shared 14 sessionCases parity, negative boundaries, and UsageAggregator wiring") {
+            struct SessionFixtures: Decodable {
+                struct TurnInput: Decodable {
+                    let offsetSec: Double
+                    let model: String
+                    let input: Int
+                    let cache: Int
+                    let output: Int
+                    let thinking: Int?
+                    let ttftMs: Int?
+                    let streamingMs: Int?
+                    let thinkingState: String?
+                    let matchConfidence: String?
+                }
+                struct SessionCase: Decodable {
+                    let name: String
+                    let baselineCount: Int
+                    let baselineInFuture: Bool?
+                    let turns: [TurnInput]
+                    let expectStatus: String
+                    let expectKinds: [String]
+                    let expectHardCount: Int
+                    let expectSuspectedCount: Int
+                    let expectSwitchCount: Int
+                    let expectWithCacheCliff: Bool?
+                    let expectAnchorOffsetSec: Double?
+                }
+                let sessionCases: [SessionCase]
+            }
+
+            let fileBased = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("shared/routing-anomaly-fixtures.json", isDirectory: false)
+            let fixtureURL = FileManager.default.fileExists(atPath: fileBased.path)
+                ? fileBased
+                : URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+                    .appendingPathComponent("shared/routing-anomaly-fixtures.json", isDirectory: false)
+            let fixtures = try JSONDecoder().decode(SessionFixtures.self, from: Data(contentsOf: fixtureURL))
+            check(fixtures.sessionCases.count >= 14, "Loaded all 14 T2 sessionCases from shared fixtures")
+
+            let baseDate = ISO8601DateParser.parse("2026-12-13T10:00:00.000Z")!
+            let baseMs = Int64((baseDate.timeIntervalSince1970 * 1000.0).rounded())
+            let nowMs = baseMs + 3600 * 1000
+
+            for c in fixtures.sessionCases {
+                var allRecords: [TranscriptRecord] = []
+                var allEv: [String: [TurnEvidenceKey: TurnTelemetryEvidence]] = [:]
+
+                if c.baselineCount > 0 {
+                    var baseEv: [TurnEvidenceKey: TurnTelemetryEvidence] = [:]
+                    let inFuture = c.baselineInFuture ?? false
+                    for i in 0..<c.baselineCount {
+                        let offsetSec: Double = inFuture
+                            ? Double((i + 1) * 60 + 300)
+                            : -Double((c.baselineCount - i + 5) * 60)
+                        let rec = TranscriptRecord(
+                            timestamp: baseDate.addingTimeInterval(offsetSec),
+                            model: "gemini-4-neon-xhigh",
+                            inputTokens: 2000,
+                            cacheReadTokens: 45000,
+                            outputTokens: 300,
+                            conversationId: "baseline-conv",
+                            thinkingTokens: 150,
+                            ttftMs: 5000,
+                            streamingMs: 1500
+                        )
+                        allRecords.append(rec)
+                        baseEv[TurnEvidenceKey(record: rec)] = TurnTelemetryEvidence(
+                            matchConfidence: .exactUnique,
+                            nominalModel: rec.model,
+                            thinkingState: .positive
+                        )
+                    }
+                    allEv["baseline-conv"] = baseEv
+                }
+
+                var sessionRecs: [TranscriptRecord] = []
+                var sessionEv: [TurnEvidenceKey: TurnTelemetryEvidence] = [:]
+                for t in c.turns {
+                    let rec = TranscriptRecord(
+                        timestamp: baseDate.addingTimeInterval(t.offsetSec),
+                        model: t.model,
+                        inputTokens: t.input,
+                        cacheReadTokens: t.cache,
+                        outputTokens: t.output,
+                        conversationId: "target-conv",
+                        thinkingTokens: t.thinking,
+                        ttftMs: t.ttftMs,
+                        streamingMs: t.streamingMs
+                    )
+                    sessionRecs.append(rec)
+                    allRecords.append(rec)
+                    sessionEv[TurnEvidenceKey(record: rec)] = TurnTelemetryEvidence(
+                        matchConfidence: TelemetryMatchConfidence(rawValue: t.matchConfidence ?? "exact_unique") ?? .exactUnique,
+                        nominalModel: rec.model,
+                        thinkingState: ThinkingAccountingState(rawValue: t.thinkingState ?? "unknown") ?? .unknown
+                    )
+                }
+                allEv["target-conv"] = sessionEv
+
+                let queryNowMs = (c.baselineInFuture ?? false) ? (nowMs + 10 * 3600 * 1000) : nowMs
+                let baselineIndex = RoutingAnomalyDetector.buildModelBaselineIndex(
+                    allRecords: allRecords,
+                    nowMs: queryNowMs,
+                    evidenceByConversationId: allEv
+                )
+                let analysis = RoutingAnomalyDetector.analyzeSessionRouting(
+                    conversationId: "target-conv",
+                    records: sessionRecs,
+                    evidenceByKey: sessionEv,
+                    baselineIndex: baselineIndex,
+                    evidenceRevision: 1
+                )
+
+                check(analysis.health.status.rawValue == c.expectStatus,
+                      "Swift T2 status mismatch [\(c.name)]: got \(analysis.health.status.rawValue), expected \(c.expectStatus)")
+                check(analysis.health.hardCount == c.expectHardCount,
+                      "Swift T2 hardCount mismatch [\(c.name)]: got \(analysis.health.hardCount), expected \(c.expectHardCount)")
+                check(analysis.health.suspectedCount == c.expectSuspectedCount,
+                      "Swift T2 suspectedCount mismatch [\(c.name)]: got \(analysis.health.suspectedCount), expected \(c.expectSuspectedCount)")
+                check(analysis.health.switchCount == c.expectSwitchCount,
+                      "Swift T2 switchCount mismatch [\(c.name)]: got \(analysis.health.switchCount), expected \(c.expectSwitchCount)")
+                let gotKinds = analysis.events.map(\.kind.rawValue)
+                check(gotKinds == c.expectKinds,
+                      "Swift T2 kinds mismatch [\(c.name)]: got \(gotKinds), expected \(c.expectKinds)")
+                if let expectCliff = c.expectWithCacheCliff {
+                    check((analysis.events.first?.withCacheCliff ?? false) == expectCliff,
+                          "Swift T2 withCacheCliff mismatch [\(c.name)]")
+                }
+                if let expectAnchorOffset = c.expectAnchorOffsetSec {
+                    let expectedMs = baseMs + Int64((expectAnchorOffset * 1000.0).rounded())
+                    check(analysis.events.first?.anchorTimestampMs == expectedMs,
+                          "Swift T2 anchorTimestampMs mismatch [\(c.name)]: got \(String(describing: analysis.events.first?.anchorTimestampMs)), expected \(expectedMs)")
+                }
+            }
+
+            // >500 recent samples from the current conversation must NOT evict external baseline samples
+            var selfHeavyRecords: [TranscriptRecord] = []
+            var selfHeavyEv: [String: [TurnEvidenceKey: TurnTelemetryEvidence]] = [:]
+            var extEv: [TurnEvidenceKey: TurnTelemetryEvidence] = [:]
+            for i in 0..<25 {
+                let rec = TranscriptRecord(
+                    timestamp: baseDate.addingTimeInterval(-Double((700 - i) * 60)),
+                    model: "gemini-4-neon-xhigh",
+                    inputTokens: 2000,
+                    cacheReadTokens: 45000,
+                    outputTokens: 300,
+                    conversationId: "ext-base",
+                    thinkingTokens: 150,
+                    ttftMs: 5000,
+                    streamingMs: 1500
+                )
+                selfHeavyRecords.append(rec)
+                extEv[TurnEvidenceKey(record: rec)] = TurnTelemetryEvidence(
+                    matchConfidence: .exactUnique,
+                    nominalModel: rec.model,
+                    thinkingState: .positive
+                )
+            }
+            selfHeavyEv["ext-base"] = extEv
+
+            var longSelfTurns: [TranscriptRecord] = []
+            var longSelfEv: [TurnEvidenceKey: TurnTelemetryEvidence] = [:]
+            for i in 0..<550 {
+                let rec = TranscriptRecord(
+                    timestamp: baseDate.addingTimeInterval(-Double((560 - i) * 30)),
+                    model: "gemini-4-neon-xhigh",
+                    inputTokens: 2000,
+                    cacheReadTokens: 50000,
+                    outputTokens: 300,
+                    conversationId: "long-self",
+                    thinkingTokens: 150,
+                    ttftMs: 5000,
+                    streamingMs: 1500
+                )
+                longSelfTurns.append(rec)
+                selfHeavyRecords.append(rec)
+                longSelfEv[TurnEvidenceKey(record: rec)] = TurnTelemetryEvidence(
+                    matchConfidence: .exactUnique,
+                    nominalModel: rec.model,
+                    thinkingState: .positive
+                )
+            }
+            for i in 0..<3 {
+                let rec = TranscriptRecord(
+                    timestamp: baseDate.addingTimeInterval(Double(i * 30)),
+                    model: "gemini-4-neon-xhigh",
+                    inputTokens: 2000,
+                    cacheReadTokens: 50000,
+                    outputTokens: 360,
+                    conversationId: "long-self",
+                    thinkingTokens: 24,
+                    ttftMs: 1500,
+                    streamingMs: 1000
+                )
+                longSelfTurns.append(rec)
+                selfHeavyRecords.append(rec)
+                longSelfEv[TurnEvidenceKey(record: rec)] = TurnTelemetryEvidence(
+                    matchConfidence: .exactUnique,
+                    nominalModel: rec.model,
+                    thinkingState: .positive
+                )
+            }
+            selfHeavyEv["long-self"] = longSelfEv
+
+            let selfHeavyBaseline = RoutingAnomalyDetector.buildModelBaselineIndex(
+                allRecords: selfHeavyRecords,
+                nowMs: baseMs + 120_000,
+                evidenceByConversationId: selfHeavyEv
+            )
+            let selfHeavyAnalysis = RoutingAnomalyDetector.analyzeSessionRouting(
+                conversationId: "long-self",
+                records: longSelfTurns,
+                evidenceByKey: longSelfEv,
+                baselineIndex: selfHeavyBaseline
+            )
+            check(selfHeavyAnalysis.health.status == .suspected && selfHeavyAnalysis.health.suspectedCount == 1,
+                  "Swift baseline cap after eligibility filter preserves drift detection in >500-turn sessions")
+
+            // UsageAggregator wiring: routingSummary + sessionRoutingHealth + hardRoutingAlertCandidates + SessionActivitySnapshot
+            let agg = UsageAggregator()
+            let r1 = TranscriptRecord(
+                timestamp: baseDate,
+                model: "gemini-4-neon-xhigh",
+                inputTokens: 3000,
+                cacheReadTokens: 30000,
+                outputTokens: 300,
+                conversationId: "agg-conv",
+                thinkingTokens: 150
+            )
+            let r2 = TranscriptRecord(
+                timestamp: baseDate.addingTimeInterval(60),
+                model: "gemini-4-neon-xhigh",
+                inputTokens: 3100,
+                cacheReadTokens: 31000,
+                outputTokens: 260,
+                conversationId: "agg-conv"
+            )
+            let evMap: [String: [TurnEvidenceKey: TurnTelemetryEvidence]] = [
+                "agg-conv": [
+                    TurnEvidenceKey(record: r1): TurnTelemetryEvidence(
+                        matchConfidence: .exactUnique,
+                        nominalModel: r1.model,
+                        thinkingState: .positive
+                    ),
+                    TurnEvidenceKey(record: r2): TurnTelemetryEvidence(
+                        matchConfidence: .exactUnique,
+                        nominalModel: r2.model,
+                        thinkingState: .explicitZero
+                    ),
+                ],
+            ]
+            let report = agg.aggregate(
+                records: [r1, r2],
+                conversationCount: 1,
+                now: baseDate.addingTimeInterval(300),
+                evidenceByConversationId: evMap,
+                evidenceRevision: 7,
+                conversationTitles: ["agg-conv": "Routing Probe"]
+            )
+            check(report.routingSummary?.status == .hard && report.routingSummary?.hardCount == 1,
+                  "Swift UsageAggregator populates routingSummary with hardCount == 1")
+            check(report.routingSummary?.latestSessionTitle == "Routing Probe",
+                  "Swift UsageAggregator propagates conversation title to routingSummary")
+            check(report.hardRoutingAlertCandidates.count == 1 && report.hardRoutingAlertCandidates[0].event.kind == .thinkingDropped,
+                  "Swift UsageAggregator exposes hardRoutingAlertCandidates for notifications")
+            let activities = agg.buildSessionActivities(
+                records: [r1, r2],
+                topology: [:],
+                toolActivityByConversation: [:],
+                now: baseDate.addingTimeInterval(300),
+                sessionRoutingHealth: report.sessionRoutingHealth
+            )
+            check(activities["agg-conv"]?.routingHealth?.status == .hard,
+                  "Swift buildSessionActivities attaches routingHealth to SessionActivitySnapshot")
+        }
+
+        runCase("Routing Anomaly T3: RoutingAlertEvaluator TTL dedup (>120 burst, watermark, 15m window, rewrite stability)") {
+            let now = ISO8601DateParser.parse("2026-12-13T12:00:00.000Z")!
+            let nowEpoch = now.timeIntervalSince1970
+            let nowMs = Int64((nowEpoch * 1000.0).rounded())
+            let watermark = nowEpoch - 600 // enabled 10 minutes ago
+
+            func makeCandidate(
+                cid: String,
+                severity: RoutingEventSeverity,
+                kind: RoutingEventKind,
+                turnIndex: Int,
+                ageSec: Double,
+                modelKey: String = "gemini-4-neon:xhigh"
+            ) -> RoutingAnomalyDetector.RoutingAlertCandidate {
+                let tsMs = nowMs - Int64((ageSec * 1000.0).rounded())
+                return RoutingAnomalyDetector.RoutingAlertCandidate(
+                    conversationId: cid,
+                    title: "Session \(cid)",
+                    event: RoutingEvent(
+                        severity: severity,
+                        kind: kind,
+                        turnIndex: turnIndex,
+                        affectedTurns: [turnIndex],
+                        anchorTimestampMs: tsMs,
+                        modelKey: modelKey,
+                        summaryZh: "摘要",
+                        summaryEn: "Summary"
+                    )
+                )
+            }
+
+            // 1. Fresh hard anomaly fires once; suspected & switch NEVER fire; >15m & pre-watermark suppressed
+            let freshHard = makeCandidate(cid: "c1", severity: .hard, kind: .thinkingDropped, turnIndex: 5, ageSec: 60)
+            let preWatermarkHard = makeCandidate(cid: "c2", severity: .hard, kind: .thinkingDropped, turnIndex: 2, ageSec: 700)
+            let staleHard = makeCandidate(cid: "c3", severity: .hard, kind: .modelFieldMismatch, turnIndex: 1, ageSec: 1200)
+            let suspected = makeCandidate(cid: "c4", severity: .suspected, kind: .telemetryDrift, turnIndex: 3, ageSec: 30)
+            let switchEv = makeCandidate(cid: "c5", severity: .switch, kind: .modelSwitch, turnIndex: 4, ageSec: 20)
+
+            let r1 = RoutingAlertEvaluator.evaluate(
+                candidates: [freshHard, preWatermarkHard, staleHard, suspected, switchEv],
+                sentAtByKey: [:],
+                enabled: true,
+                enabledWatermarkEpoch: watermark,
+                now: now
+            )
+            check(r1.toSend.count == 1 && r1.toSend[0].conversationId == "c1",
+                  "Only fresh post-watermark hard anomaly triggers notification")
+
+            // 2. Transcript rewrite shifts turnIndex (5 -> 12) but anchorTimestampMs/modelKey stay same -> deduped!
+            let rewrittenHard = makeCandidate(cid: "c1", severity: .hard, kind: .thinkingDropped, turnIndex: 12, ageSec: 60)
+            let r2 = RoutingAlertEvaluator.evaluate(
+                candidates: [rewrittenHard],
+                sentAtByKey: r1.updatedSentAtByKey,
+                enabled: true,
+                enabledWatermarkEpoch: watermark,
+                now: now.addingTimeInterval(5)
+            )
+            check(r2.toSend.isEmpty, "Transcript rewrite shifting turnIndex must NOT re-fire deduped alert")
+
+            // 3. >120 burst events within 48h must NOT evict earlier keys (no 120-key FIFO eviction)
+            var burstMap = r1.updatedSentAtByKey
+            for i in 0..<150 {
+                let c = makeCandidate(cid: "burst-\(i)", severity: .hard, kind: .modelFieldMismatch, turnIndex: 1, ageSec: Double(10 + (i % 100)))
+                let key = RoutingAlertEvaluator.dedupKey(conversationId: c.conversationId, event: c.event)
+                burstMap[key] = nowEpoch - 120
+            }
+            let r3 = RoutingAlertEvaluator.evaluate(
+                candidates: [freshHard],
+                sentAtByKey: burstMap,
+                enabled: true,
+                enabledWatermarkEpoch: watermark,
+                now: now.addingTimeInterval(10)
+            )
+            check(r3.toSend.isEmpty && r3.updatedSentAtByKey.count == 151,
+                  ">120 burst entries within 48h must NOT evict earlier routing alert keys")
+
+            // 4. Entries older than 48h are pruned cleanly
+            var expiredMap = burstMap
+            expiredMap["expired-old-key"] = nowEpoch - (49 * 3600)
+            let r4 = RoutingAlertEvaluator.evaluate(
+                candidates: [],
+                sentAtByKey: expiredMap,
+                enabled: true,
+                enabledWatermarkEpoch: watermark,
+                now: now
+            )
+            check(r4.updatedSentAtByKey["expired-old-key"] == nil && r4.updatedSentAtByKey.count == 151,
+                  "Keys older than 48h TTL must be pruned while keeping recent entries")
+
+            // 5. Disabled toggle suppresses all notifications while still pruning expired keys
+            let r5 = RoutingAlertEvaluator.evaluate(
+                candidates: [freshHard],
+                sentAtByKey: ["expired-old-key": nowEpoch - (50 * 3600)],
+                enabled: false,
+                enabledWatermarkEpoch: watermark,
+                now: now
+            )
+            check(r5.toSend.isEmpty && r5.updatedSentAtByKey.isEmpty,
+                  "Disabled routing alerts must suppress notifications and still prune expired keys")
+
+            // 6. Toggle off -> on advances watermark so earlier anomalies do not replay
+            let newWatermark = nowEpoch
+            let r6 = RoutingAlertEvaluator.evaluate(
+                candidates: [freshHard],
+                sentAtByKey: [:],
+                enabled: true,
+                enabledWatermarkEpoch: newWatermark,
+                now: now.addingTimeInterval(5)
+            )
+            check(r6.toSend.isEmpty, "Re-enabling routing alerts advances watermark and suppresses prior anomalies")
+        }
+
         print("Summary: \(runner.passed) assertions passed, \(runner.failed) failed.")
         if runner.failed > 0 {
             exit(1)

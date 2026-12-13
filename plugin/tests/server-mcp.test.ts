@@ -111,8 +111,8 @@ test('MCP server exposes required tools, _meta entrypoints/visibility, resource,
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
 
-    // 1. Resources (v11 primary + legacy v10..v1 compatibility)
-    assert.equal(DASHBOARD_RESOURCE_URI, 'ui://antigravity-usage-monitor/dashboard-v11.html');
+    // 1. Resources (v12 primary + legacy v11..v1 compatibility)
+    assert.equal(DASHBOARD_RESOURCE_URI, 'ui://antigravity-usage-monitor/dashboard-v12.html');
     const resources = await client.listResources();
     assert.equal(resources.resources.length, 1);
     assert.equal(resources.resources[0].uri, DASHBOARD_RESOURCE_URI);
@@ -122,6 +122,12 @@ test('MCP server exposes required tools, _meta entrypoints/visibility, resource,
     assert.equal(readRes.contents.length, 1);
     assert.equal(readRes.contents[0].mimeType, MCP_APP_MIME_TYPE);
     assert.ok('text' in readRes.contents[0] && readRes.contents[0].text.includes('<!doctype html>'));
+
+    const legacyV11Res = await client.readResource({
+      uri: 'ui://antigravity-usage-monitor/dashboard-v11.html',
+    });
+    assert.equal(legacyV11Res.contents.length, 1);
+    assert.ok('text' in legacyV11Res.contents[0] && legacyV11Res.contents[0].text.includes('<!doctype html>'));
 
     const legacyV8Res = await client.readResource({
       uri: 'ui://antigravity-usage-monitor/dashboard-v8.html',

@@ -618,7 +618,26 @@ struct SettingsView: View {
                     }
             }
 
-            if (preferences.enableUsageAlerts || preferences.enableBillingReminders) && notifStatus == .denied {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(zh ? "模型路由异常提醒" : "Routing anomaly alerts")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Palette.text)
+                    Text(zh ? "检测到模型路由冲突、思考归零或短时回落时发送通知（疑似漂移仅在界面提示）" : "Notify on confirmed model mismatch, zero thinking, or transient dip (suspected drift stays in UI)")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Palette.tertiary)
+                }
+                Spacer()
+                Toggle(zh ? "模型路由异常提醒" : "Routing anomaly alerts", isOn: $preferences.enableRoutingAlerts)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .tint(Palette.accent)
+                    .onChange(of: preferences.enableRoutingAlerts) { _, on in
+                        if on { NotificationManager.shared.requestPermissionIfNeeded() }
+                    }
+            }
+
+            if (preferences.enableUsageAlerts || preferences.enableBillingReminders || preferences.enableRoutingAlerts) && notifStatus == .denied {
                 HStack(spacing: 8) {
                     Image(systemName: "bell.slash.fill")
                         .font(.system(size: 11))
