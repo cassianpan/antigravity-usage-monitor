@@ -94,6 +94,13 @@ struct ProcessesSectionView: View {
             return store.runningAgents.desktopAgents
         }
         if proc.name == "agy CLI" {
+            if let isolatedRoot = proc.isolatedDataRoot,
+               let matched = store.externalSources.first(where: { $0.status == .enabled && $0.rootPath == isolatedRoot }) {
+                return store.runningAgents.externalAgents.filter { $0.sourceId == matched.id }
+            }
+            if proc.isolatedDataRoot != nil {
+                return []
+            }
             return store.runningAgents.cliAgents
         }
         return []
@@ -122,6 +129,16 @@ private struct ProcessRowView: View {
             Text(proc.name)
                 .font(.system(size: 11))
                 .foregroundStyle(Palette.text)
+            if let sourceLabel = proc.isolatedSourceLabel, !sourceLabel.isEmpty {
+                Text(sourceLabel)
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(Palette.accent)
+                    .padding(.horizontal, 4.5)
+                    .padding(.vertical, 1)
+                    .background(
+                        Capsule().fill(Palette.accent.opacity(0.14))
+                    )
+            }
             if !rowAgents.isEmpty {
                 runningAgentBadge(count: rowAgents.count, l10n: l10n)
                     .panelTip("proc.agents.row.\(proc.id)", center: tipCenter, alignment: .leading) {
@@ -243,6 +260,9 @@ private func runningAgentsTip(
         let rightColor: Color = isLongSilent ? Palette.warning : Palette.secondary
 
         var subLines: [String] = []
+        if agent.source == .external, let sourceLabel = agent.sourceLabel, !sourceLabel.isEmpty {
+            subLines.append(l10n.zh ? "来源：\(sourceLabel)" : "Source: \(sourceLabel)")
+        }
         if let act = activity {
             var line1: [String] = []
             if let modelName = act.latestModelDisplayName, !modelName.isEmpty {

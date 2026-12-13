@@ -1096,3 +1096,305 @@ test('aggregateUsage advances elapsed officialWeeklyResetMs by integer multiples
     `${formatPeriodDateTime(new Date(expectedWeekStartMs), true)} – ${formatPeriodDateTime(new Date(expectedWeekStartMs + WEEK_MS - 1000), true)}`,
   );
 });
+
+test('Swift+Plugin parity: shared usage-monitor-sources-v1.json, attribution store, and calibration exclusion match Swift totals & weekly remaining', async () => {
+  const root = makeTempDir('aum-parity-ext-');
+  try {
+    const homeDir = path.join(root, 'home');
+    const dataDir = path.join(root, 'plugin-data');
+    const appSupport = path.join(homeDir, 'Library', 'Application Support', 'AntigravityUsageMonitor');
+    const desktopBrain = path.join(homeDir, '.gemini', 'antigravity', 'brain');
+    const t3Root = path.join(homeDir, '.t3', 'userdata', 'providers', 'antigravity', 'h-parity', 'antigravity-acp');
+    const t3Brain = path.join(t3Root, 'brain');
+    const snapshotPath = path.join(homeDir, '.gemini', 'antigravity', 'statusline-snapshot.json');
+
+    fs.mkdirSync(path.join(desktopBrain, 'desk-parity', '.system_generated', 'logs'), { recursive: true });
+    fs.mkdirSync(path.join(t3Brain, 't3-parity', '.system_generated', 'logs'), { recursive: true });
+    fs.mkdirSync(appSupport, { recursive: true });
+    fs.mkdirSync(dataDir, { recursive: true });
+
+    const now = new Date('2026-12-13T10:00:00Z');
+    // Stale official snapshot so weekly fallback uses savedFullWeekCostUSD - calibrationWeekGeminiCostUSD
+    fs.writeFileSync(
+      snapshotPath,
+      JSON.stringify({
+        updatedAt: '2026-12-13T07:00:00Z',
+        email: 'dev@example.com',
+        planTier: 'Pro',
+        buckets: [
+          {
+            bucketId: 'gemini-weekly',
+            windowKind: 'weekly',
+            usedFraction: 0.1,
+            resetTime: '2026-12-18T10:00:00Z',
+          },
+        ],
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(appSupport, 'usage-monitor-quota-calibration-v1.json'),
+      JSON.stringify({
+        version: 1,
+        windows: {
+          'dev@example.com|weekly': {
+            priorCostUSD: 2000,
+            updatedAt: '2026-12-13T07:00:00Z',
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    // Desktop spend = $150 (50M input tokens on gemini-4-neon-high)
+    fs.writeFileSync(
+      path.join(desktopBrain, 'desk-parity', '.system_generated', 'logs', 'transcript.jsonl'),
+      JSON.stringify({
+        created_at: '2026-12-13T09:00:00Z',
+        model: 'gemini-4-neon-high',
+        input_tokens: 50_000_000,
+        cache_read_tokens: 0,
+        output_tokens: 0,
+      }) + '\n',
+      'utf8',
+    );
+    // T3 Code spend = $90 (30M input tokens on gemini-4-neon-high)
+    fs.writeFileSync(
+      path.join(t3Brain, 't3-parity', '.system_generated', 'logs', 'transcript.jsonl'),
+      JSON.stringify({
+        created_at: '2026-12-13T09:30:00Z',
+        model: 'gemini-4-neon-high',
+        input_tokens: 30_000_000,
+        cache_read_tokens: 0,
+        output_tokens: 0,
+      }) + '\n',
+      'utf8',
+    );
+
+    // Swift-written archived attribution for an already-deleted external conversation in Swift ledger
+    const archivedTs = Math.floor(Date.parse('2026-12-13T08:00:00Z') / 1000);
+    fs.writeFileSync(
+      path.join(appSupport, 'usage-monitor-ledger-v1.json'),
+      JSON.stringify({
+        version: 1,
+        updatedAt: '2026-12-13T08:05:00Z',
+        conversations: {
+          't3-archived-swift': [
+            { t: archivedTs, m: 'gemini-4-neon-high', i: 10_000_000, c: 0, o: 0 }, // $30
+          ],
+        },
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(appSupport, 'usage-monitor-attribution-v1.json'),
+      JSON.stringify({
+        version: 1,
+        updatedAt: '2026-12-13T08:05:00Z',
+        conversations: {
+          't3-archived-swift': {
+            sourceId: 'ext-t3-parity',
+            kind: 'external',
+            label: 'T3 Code',
+            updatedAt: '2026-12-13T08:05:00Z',
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    const sourcesPath = path.join(appSupport, 'usage-monitor-sources-v1.json');
+    fs.writeFileSync(
+      sourcesPath,
+      JSON.stringify({
+        version: 1,
+        updatedAt: '2026-12-13T09:35:00Z',
+        sources: [
+          {
+            id: 'ext-t3-parity',
+            label: 'T3 Code',
+            rootPath: t3Root,
+            status: 'enabled',
+            origin: 'discovered',
+            discoveredBy: 't3code',
+            includeInQuotaCalibration: false,
+            createdAt: '2026-12-13T09:35:00Z',
+            updatedAt: '2026-12-13T09:35:00Z',
+          },
+        ],
+        ignoredPaths: [],
+      }),
+      'utf8',
+    );
+
+    const engine = new UsageMonitorEngine({
+      platform: 'darwin',
+      homeDir,
+      dataDir,
+      env: { AUM_STATUSLINE_SNAPSHOT: snapshotPath },
+    });
+
+    // 1. Calibration excluded for external source: total week spend = $150 + $90 + $30 = $270,
+    //    while calibration remaining = $2000 - $150 (desktop only) = $1850
+    const p1 = await engine.buildPayload({ viewMode: 'dashboard', now });
+    assert.ok(Math.abs(p1.periods.week.estimatedCostUSD - 270) < 1e-6);
+    assert.ok(Math.abs((p1.periods.week.projectedRemainingCostUSD ?? 0) - 1850) < 1e-6);
+
+    const liveT3 = p1.sessions.find((s) => s.conversationId === 't3-parity');
+    assert.equal(liveT3?.source, 'external');
+    assert.equal(liveT3?.sourceLabel, 'T3 Code');
+
+    const archivedT3 = p1.sessions.find((s) => s.conversationId === 't3-archived-swift');
+    assert.equal(archivedT3?.source, 'external');
+    assert.equal(archivedT3?.sourceLabel, 'T3 Code');
+
+    // 2. Enable quota calibration on ext-t3-parity -> live remaining drops by $90 + $30 = $120 -> $1730
+    fs.writeFileSync(
+      sourcesPath,
+      JSON.stringify({
+        version: 1,
+        updatedAt: '2026-12-13T09:40:00Z',
+        sources: [
+          {
+            id: 'ext-t3-parity',
+            label: 'T3 Code',
+            rootPath: t3Root,
+            status: 'enabled',
+            origin: 'discovered',
+            discoveredBy: 't3code',
+            includeInQuotaCalibration: true,
+            createdAt: '2026-12-13T09:35:00Z',
+            updatedAt: '2026-12-13T09:40:00Z',
+          },
+        ],
+        ignoredPaths: [],
+      }),
+      'utf8',
+    );
+
+    const p2 = await engine.buildPayload({ viewMode: 'dashboard', now });
+    assert.ok(Math.abs(p2.periods.week.estimatedCostUSD - 270) < 1e-6);
+    assert.ok(Math.abs((p2.periods.week.projectedRemainingCostUSD ?? 0) - 1730) < 1e-6);
+
+    // 3. Disable ext-t3-parity -> immediately excludes external live + archived spend ($270 -> $150)
+    //    while ledger preserves records so re-enabling recovers $270 cleanly
+    fs.writeFileSync(
+      sourcesPath,
+      JSON.stringify({
+        version: 1,
+        updatedAt: '2026-12-13T09:45:00Z',
+        sources: [
+          {
+            id: 'ext-t3-parity',
+            label: 'T3 Code',
+            rootPath: t3Root,
+            status: 'disabled',
+            origin: 'discovered',
+            discoveredBy: 't3code',
+            includeInQuotaCalibration: false,
+            createdAt: '2026-12-13T09:35:00Z',
+            updatedAt: '2026-12-13T09:45:00Z',
+          },
+        ],
+        ignoredPaths: [],
+      }),
+      'utf8',
+    );
+    const p3 = await engine.buildPayload({ viewMode: 'dashboard', now });
+    assert.ok(Math.abs(p3.periods.week.estimatedCostUSD - 150) < 1e-6);
+    assert.equal(p3.sessions.some((s) => s.conversationId === 't3-parity' || s.conversationId === 't3-archived-swift'), false);
+    assert.ok(Math.abs((p3.periods.week.projectedRemainingCostUSD ?? 0) - 1850) < 1e-6);
+
+    fs.writeFileSync(
+      sourcesPath,
+      JSON.stringify({
+        version: 1,
+        updatedAt: '2026-12-13T09:50:00Z',
+        sources: [
+          {
+            id: 'ext-t3-parity',
+            label: 'T3 Code',
+            rootPath: t3Root,
+            status: 'enabled',
+            origin: 'discovered',
+            discoveredBy: 't3code',
+            includeInQuotaCalibration: false,
+            createdAt: '2026-12-13T09:35:00Z',
+            updatedAt: '2026-12-13T09:50:00Z',
+          },
+        ],
+        ignoredPaths: [],
+      }),
+      'utf8',
+    );
+    const p4 = await engine.buildPayload({ viewMode: 'dashboard', now });
+    assert.ok(Math.abs(p4.periods.week.estimatedCostUSD - 270) < 1e-6);
+    assert.ok(Math.abs((p4.periods.week.projectedRemainingCostUSD ?? 0) - 1850) < 1e-6);
+
+    // 4. Darwin prefix alias parity: AUM_EXTRA_DATA_DIRS with `/var/...` spelling -> Swift canonical `/private/var/...` config
+    if (process.platform === 'darwin') {
+      const rawVarRoot = path.join(root, 'darwin-alias-acp');
+      const canonicalPrivateRoot = rawVarRoot.startsWith('/private/')
+        ? rawVarRoot
+        : `/private${rawVarRoot}`;
+      const rawAliasRoot = canonicalPrivateRoot.slice('/private'.length);
+      assert.ok(canonicalPrivateRoot.startsWith('/private/'), 'Canonical root must carry /private prefix');
+      assert.ok(rawAliasRoot.startsWith('/var/') || rawAliasRoot.startsWith('/tmp/'), 'Raw alias must strip /private prefix');
+      fs.mkdirSync(path.join(rawVarRoot, 'brain', 'alias-conv', '.system_generated', 'logs'), { recursive: true });
+      fs.writeFileSync(
+        path.join(rawVarRoot, 'brain', 'alias-conv', '.system_generated', 'logs', 'transcript.jsonl'),
+        JSON.stringify({
+          created_at: '2026-12-13T09:15:00Z',
+          model: 'gemini-4-neon-high',
+          input_tokens: 1000000,
+          cache_read_tokens: 0,
+          output_tokens: 1000000,
+        }) + '\n',
+        'utf8',
+      );
+      const aliasEnvEngine = new UsageMonitorEngine({
+        platform: 'darwin',
+        homeDir,
+        dataDir: path.join(root, 'plugin-alias-data'),
+        env: { AUM_STATUSLINE_SNAPSHOT: snapshotPath, AUM_EXTRA_DATA_DIRS: rawAliasRoot },
+      });
+      const aliasBefore = await aliasEnvEngine.buildPayload({ viewMode: 'dashboard', now });
+      assert.ok(aliasBefore.sessions.some((s) => s.conversationId === 'alias-conv'));
+      fs.rmSync(rawVarRoot, { recursive: true, force: true });
+
+      fs.writeFileSync(
+        sourcesPath,
+        JSON.stringify({
+          version: 1,
+          updatedAt: '2026-12-13T09:55:00Z',
+          sources: [
+            {
+              id: 'ext-darwin-canon',
+              label: 'Darwin Canon ACP',
+              rootPath: canonicalPrivateRoot,
+              status: 'enabled',
+              origin: 'discovered',
+              discoveredBy: 't3code',
+              includeInQuotaCalibration: false,
+              createdAt: '2026-12-13T09:55:00Z',
+              updatedAt: '2026-12-13T09:55:00Z',
+            },
+          ],
+          ignoredPaths: [],
+        }),
+        'utf8',
+      );
+      const aliasAfterEngine = new UsageMonitorEngine({
+        platform: 'darwin',
+        homeDir,
+        dataDir: path.join(root, 'plugin-alias-data'),
+        env: { AUM_STATUSLINE_SNAPSHOT: snapshotPath },
+      });
+      const aliasAfter = await aliasAfterEngine.buildPayload({ viewMode: 'dashboard', now });
+      const migratedAlias = aliasAfter.sessions.find((s) => s.conversationId === 'alias-conv');
+      assert.equal(migratedAlias?.sourceLabel, 'Darwin Canon ACP');
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

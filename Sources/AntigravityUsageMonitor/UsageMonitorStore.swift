@@ -33,10 +33,12 @@ enum UpdateInstallPhase: Equatable {
 private struct RefreshPayload: Sendable {
     let refreshGeneration: UInt64
     let agentGeneration: UInt64
+    let sourceConfigGeneration: UInt64
     let bridgeStatus: BridgeStatus
     let cliBinaryPath: String?
     let officialReport: OfficialQuotaReport
     let localReport: LocalUsageReport
+    let calibrationWeekGeminiCostUSD: Double?
     let weeklyCapacityEstimate: QuotaCapacityEstimate?
     let runningProcesses: [RunningProcessInfo]
     let runningAgents: RunningAgentSummary
@@ -46,9 +48,11 @@ private struct RefreshPayload: Sendable {
 
 private struct AgentPollPayload: Sendable {
     let generation: UInt64
+    let sourceConfigGeneration: UInt64
     let dbSignature: String
     let procs: [RunningProcessInfo]?
     let agents: RunningAgentSummary?
+    let didDiscoverSources: Bool
 }
 
 @MainActor
@@ -61,6 +65,7 @@ final class UsageMonitorStore {
     private let runningAgentDetector: RunningAgentDetector
     private let silentSyncer: SilentCLISyncer
     private let updateChecker: UpdateChecker
+    let externalSourceStore: ExternalSourceStore
     let bridgeInstaller: StatusLineBridgeInstaller
     let pluginInstaller: AntigravityPluginInstaller
     let preferences: AppPreferences
@@ -68,11 +73,19 @@ final class UsageMonitorStore {
     var localReport: LocalUsageReport = LocalUsageReport()
     var officialReport: OfficialQuotaReport = OfficialQuotaReport()
     var weeklyCapacityEstimate: QuotaCapacityEstimate? = nil
+    var calibrationWeekGeminiCostUSD: Double? = nil
     var bridgeStatus: BridgeStatus = .notInstalled(existingCommand: nil)
     var pluginStatus: AntigravityPluginStatus
     var isManagingPlugin: Bool = false
     var pluginFeedback: String? = nil
     var pluginFeedbackIsError: Bool = false
+    var externalSources: [ExternalSourceEntry] = []
+    var isScanningExternalSources: Bool = false
+    var externalScanFeedback: String? = nil
+    var externalScanFeedbackIsError: Bool = false
+    var manualInspectionResult: DirectoryInspectionResult? = nil
+    var manualPickedPath: String? = nil
+    var isInspectingManualDirectory: Bool = false
     var runningProcesses: [RunningProcessInfo] = []
     var runningAgents: RunningAgentSummary = .empty
     var sessionActivities: [String: SessionActivitySnapshot] = [:]
@@ -153,6 +166,10 @@ final class UsageMonitorStore {
     @ObservationIgnored private var appliedRefreshGeneration: UInt64 = 0
     @ObservationIgnored private var agentStateGeneration: UInt64 = 0
     @ObservationIgnored private var appliedAgentStateGeneration: UInt64 = 0
+    @ObservationIgnored private var sourceConfigGeneration: UInt64 = 1
+    @ObservationIgnored private var lastProcessDiscoveryAt: Date = .distantPast
+    @ObservationIgnored private var externalScanTask: Task<Void, Never>?
+    @ObservationIgnored private var manualInspectTask: Task<Void, Never>?
     @ObservationIgnored private var retrySyncTask: Task<Void, Never>?
     @ObservationIgnored private var startupSyncTask: Task<Void, Never>?
     @ObservationIgnored private var startupUpdateCheckTask: Task<Void, Never>?
@@ -172,9 +189,22 @@ final class UsageMonitorStore {
         preferences: AppPreferences,
         brainDirectory: URL? = nil,
         cliConfigDirectory: URL = StatusLineBridgeInstaller.defaultCLIConfigDirectory,
-        pluginInstaller: AntigravityPluginInstaller = AntigravityPluginInstaller()
+        pluginInstaller: AntigravityPluginInstaller = AntigravityPluginInstaller(),
+        externalSourcesURL: URL? = nil
     ) {
         self.preferences = preferences
+        let resolvedSourcesURL: URL
+        if let externalSourcesURL {
+            resolvedSourcesURL = externalSourcesURL
+        } else if let brainDirectory {
+            resolvedSourcesURL = brainDirectory.appendingPathComponent(".usage-monitor-sources-v1.json")
+        } else {
+            resolvedSourcesURL = ExternalSourceStore.defaultSourcesURL
+        }
+        let sourceStore = ExternalSourceStore(fileURL: resolvedSourcesURL)
+        self.externalSourceStore = sourceStore
+        let initialSnapshot = sourceStore.snapshot()
+        self.externalSources = initialSnapshot.sources
         // Store durable ledger & quota calibration under ~/Library/Application Support/AntigravityUsageMonitor/
         // so writes never wake the cliConfigDirectory snapshot watcher.
         if let brainDirectory {
@@ -183,11 +213,15 @@ final class UsageMonitorStore {
                 ledgerURL: UsageLedger.defaultLedgerURL
             )
         } else {
+            let enabledExternal = initialSnapshot.sources
+                .filter { $0.status == .enabled }
+                .map { $0.toTranscriptSource() }
             self.transcriptIndex = TranscriptIndex(
-                sources: TranscriptIndex.defaultSources,
+                sources: TranscriptIndex.defaultSources + enabledExternal,
                 ledgerURL: UsageLedger.defaultLedgerURL
             )
         }
+        self.sourceConfigGeneration = self.transcriptIndex.sourceGeneration
         self.aggregator = UsageAggregator()
         self.quotaEvaluator = QuotaEvaluator()
         self.quotaEstimator = QuotaEstimator(fileURL: QuotaEstimator.defaultCalibrationURL)
@@ -213,6 +247,10 @@ final class UsageMonitorStore {
         startAgentPollTimer()
         startSnapshotWatcher()
         startWakeObserver()
+
+        if brainDirectory == nil {
+            scanExternalSourcesSilentlyOnStartup()
+        }
 
         startupSyncTask = Task { [weak self] in
             await self?.syncOfficialInBackground(force: true)
@@ -392,6 +430,7 @@ final class UsageMonitorStore {
         agentStateGeneration &+= 1
         let targetRefreshGen = refreshGeneration
         let targetAgentGen = agentStateGeneration
+        let targetSourceGen = sourceConfigGeneration
 
         let index = transcriptIndex
         let agg = aggregator
@@ -399,30 +438,52 @@ final class UsageMonitorStore {
         let estimator = quotaEstimator
         let agentDetector = runningAgentDetector
         let installer = bridgeInstaller
+        let sourceStore = externalSourceStore
         let billingDay = preferences.billingDay > 0 ? preferences.billingDay : nil
         let savedPriorCost = preferences.savedFullWeekCostUSD > 0 ? preferences.savedFullWeekCostUSD : nil
         let savedPriorTokens = preferences.savedFullWeekTokens > 0 ? preferences.savedFullWeekTokens : nil
         let selfPid = Int32(ProcessInfo.processInfo.processIdentifier)
 
         refreshTask = Task { [weak self] in
-            let payload: RefreshPayload = await Task.detached(priority: .utility) {
+            let payload: RefreshPayload? = await Task.detached(priority: .utility) {
                 let now = Date()
+                let enabledExternal = sourceStore.enabledSources(now: now)
+                let externalDBURLs = enabledExternal.map(\.summaryDatabaseURL)
+
                 // Capture DB signature BEFORE scanning so writes arriving mid-scan are detected next tick.
-                let preAgentDBSig = ProcessMonitor.agentDatabaseSignature(detector: agentDetector)
+                let preAgentDBSig = ProcessMonitor.agentDatabaseSignature(
+                    detector: agentDetector,
+                    additionalDatabaseURLs: externalDBURLs
+                )
 
                 let status = installer.status()
                 let cliPath = SilentCLISyncer.locateAgyBinary()?.path
                 let snapshot = evaluator.loadSnapshot(from: installer.snapshotURL)
                 let official = evaluator.evaluate(snapshot: snapshot, now: now)
-                let scan = index.refresh()
+                guard let scan = index.refreshDetailed(expectedSourceGeneration: targetSourceGen, now: now) else {
+                    return nil
+                }
                 let evidenceSnap = index.telemetryEvidenceSnapshot()
-                let topology = agentDetector.loadTopology(brainDirectories: index.brainDirectories)
+                let topology = agentDetector.loadTopology(
+                    brainDirectories: index.brainDirectories,
+                    additionalDatabaseURLs: externalDBURLs
+                )
                 let procs = ProcessMonitor.detectRunningProcesses(excluding: selfPid)
                 let desktopAlive = procs.contains { $0.name == "Antigravity" }
-                let cliAlive = procs.contains { $0.name == "agy CLI" }
+                let cliAlive = procs.contains { $0.name == "agy CLI" && $0.isolatedDataRoot == nil }
+                let externalSpecs: [ExternalAgentDatabaseSpec] = enabledExternal.map { entry in
+                    let alive = procs.contains { $0.kind == "CLI" && $0.isolatedDataRoot == entry.rootPath }
+                    return ExternalAgentDatabaseSpec(
+                        sourceId: entry.id,
+                        label: entry.label,
+                        databaseURL: entry.summaryDatabaseURL,
+                        processAlive: alive
+                    )
+                }
                 let agents = agentDetector.detect(
                     desktopProcessAlive: desktopAlive,
                     cliProcessAlive: cliAlive,
+                    externalSources: externalSpecs,
                     now: now
                 )
                 var conversationTitles: [String: String] = [:]
@@ -449,16 +510,30 @@ final class UsageMonitorStore {
                     now: now,
                     sessionRoutingHealth: local.sessionRoutingHealth
                 )
+                let calibrationWeekGeminiCostUSD: Double = {
+                    if scan.calibrationEligibleRecords.count == scan.records.count {
+                        return local.week.geminiCostUSD
+                    }
+                    return agg.aggregate(
+                        records: scan.calibrationEligibleRecords,
+                        conversationCount: scan.conversationCount,
+                        now: now,
+                        officialFiveHourResetTime: official.primaryFiveHour?.resetTime,
+                        officialWeeklyResetTime: official.primaryWeekly?.resetTime,
+                        billingDay: billingDay,
+                        includeRoutingAnalysis: false
+                    ).week.geminiCostUSD
+                }()
                 let weeklyEstimate: QuotaCapacityEstimate? = {
                     guard let weekly = official.primaryWeekly, !weekly.isResetElapsed else {
                         return nil
                     }
-                    // Align local spend strictly to the official snapshot timestamp and quota model family
-                    // so stale snapshots or 3P Claude/GPT usage never distort Gemini weekly capacity calibration.
+                    // Align local spend strictly to official snapshot timestamp, quota model family,
+                    // and calibration-eligible sources (excluding cross-account external sources).
                     let cutoff = official.snapshotCapturedAt ?? now
                     let weekStart = local.weekPeriod?.start ?? now.addingTimeInterval(-7 * 24 * 3600)
                     let isGeminiBucket = weekly.bucketId.lowercased().hasPrefix("gemini")
-                    let alignedRecords = scan.records.filter { rec in
+                    let alignedRecords = scan.calibrationEligibleRecords.filter { rec in
                         guard rec.timestamp >= weekStart && rec.timestamp <= cutoff else { return false }
                         if isGeminiBucket {
                             return PricingCatalog.isGeminiQuotaFamily(rec.model)
@@ -490,10 +565,12 @@ final class UsageMonitorStore {
                 return RefreshPayload(
                     refreshGeneration: targetRefreshGen,
                     agentGeneration: targetAgentGen,
+                    sourceConfigGeneration: scan.sourceGeneration,
                     bridgeStatus: status,
                     cliBinaryPath: cliPath,
                     officialReport: official,
                     localReport: local,
+                    calibrationWeekGeminiCostUSD: calibrationWeekGeminiCostUSD,
                     weeklyCapacityEstimate: weeklyEstimate,
                     runningProcesses: procs,
                     runningAgents: agents,
@@ -508,6 +585,11 @@ final class UsageMonitorStore {
                 self.isRefreshing = false
                 return
             }
+            guard let payload, payload.sourceConfigGeneration == self.sourceConfigGeneration else {
+                // Sources changed while refresh was in flight: immediately rerun with latest sources.
+                self.refreshNow()
+                return
+            }
 
             let now = Date()
             let previousPlanTier = self.officialReport.planTier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -519,6 +601,7 @@ final class UsageMonitorStore {
                 let applyCoreReports = {
                     self.officialReport = payload.officialReport
                     self.localReport = payload.localReport
+                    self.calibrationWeekGeminiCostUSD = payload.calibrationWeekGeminiCostUSD
                     self.weeklyCapacityEstimate = payload.weeklyCapacityEstimate
                     self.sessionActivities = payload.sessionActivities
                 }
@@ -677,6 +760,10 @@ final class UsageMonitorStore {
         pluginActionTask = nil
         pluginStatusTask?.cancel()
         pluginStatusTask = nil
+        externalScanTask?.cancel()
+        externalScanTask = nil
+        manualInspectTask?.cancel()
+        manualInspectTask = nil
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil
@@ -1295,33 +1382,84 @@ final class UsageMonitorStore {
         isAgentPollInFlight = true
         agentStateGeneration &+= 1
         let targetGen = agentStateGeneration
+        let targetSourceGen = sourceConfigGeneration
 
         let detector = runningAgentDetector
+        let sourceStore = externalSourceStore
         let previousSig = lastAgentDBSignature
         let periodicLiveness = runningAgents.totalCount > 0 && (agentPollTick % 5 == 0)
+        let now = Date()
+        let shouldDiscoverProcesses = now.timeIntervalSince(lastProcessDiscoveryAt) >= 15.0
+        if shouldDiscoverProcesses {
+            lastProcessDiscoveryAt = now
+        }
         let selfPid = Int32(ProcessInfo.processInfo.processIdentifier)
 
         agentPollTask = Task { [weak self] in
             let payload: AgentPollPayload = await Task.detached(priority: .utility) {
-                let currentSig = ProcessMonitor.agentDatabaseSignature(detector: detector)
+                let enabledExternal = sourceStore.enabledSources(now: now)
+                let currentSig = ProcessMonitor.agentDatabaseSignature(
+                    detector: detector,
+                    additionalDatabaseURLs: enabledExternal.map(\.summaryDatabaseURL)
+                )
                 let dbChanged = currentSig != previousSig
-                guard dbChanged || periodicLiveness else {
-                    return AgentPollPayload(generation: targetGen, dbSignature: currentSig, procs: nil, agents: nil)
+                guard dbChanged || periodicLiveness || shouldDiscoverProcesses else {
+                    return AgentPollPayload(
+                        generation: targetGen,
+                        sourceConfigGeneration: targetSourceGen,
+                        dbSignature: currentSig,
+                        procs: nil,
+                        agents: nil,
+                        didDiscoverSources: false
+                    )
                 }
                 let procs = ProcessMonitor.detectRunningProcesses(excluding: selfPid)
                 let desktopAlive = procs.contains { $0.name == "Antigravity" }
-                let cliAlive = procs.contains { $0.name == "agy CLI" }
+                let cliAlive = procs.contains { $0.name == "agy CLI" && $0.isolatedDataRoot == nil }
+                let externalSpecs: [ExternalAgentDatabaseSpec] = enabledExternal.map { entry in
+                    let alive = procs.contains { $0.kind == "CLI" && $0.isolatedDataRoot == entry.rootPath }
+                    return ExternalAgentDatabaseSpec(
+                        sourceId: entry.id,
+                        label: entry.label,
+                        databaseURL: entry.summaryDatabaseURL,
+                        processAlive: alive
+                    )
+                }
                 let agents = detector.detect(
                     desktopProcessAlive: desktopAlive,
                     cliProcessAlive: cliAlive,
-                    now: Date()
+                    externalSources: externalSpecs,
+                    now: now
                 )
-                return AgentPollPayload(generation: targetGen, dbSignature: currentSig, procs: procs, agents: agents)
+
+                var discoveredAny = false
+                if shouldDiscoverProcesses {
+                    discoveredAny = Self.registerDiscoveredSourcesFromProcsAndKnownPaths(
+                        procs: procs,
+                        sourceStore: sourceStore,
+                        now: now
+                    )
+                }
+                return AgentPollPayload(
+                    generation: targetGen,
+                    sourceConfigGeneration: targetSourceGen,
+                    dbSignature: currentSig,
+                    procs: procs,
+                    agents: agents,
+                    didDiscoverSources: discoveredAny
+                )
             }.value
 
             guard let self else { return }
             self.isAgentPollInFlight = false
             guard !Task.isCancelled else { return }
+
+            if payload.didDiscoverSources {
+                self.applyExternalSourceStoreUpdate()
+                return
+            }
+
+            guard payload.sourceConfigGeneration == self.sourceConfigGeneration else { return }
             guard payload.generation >= self.appliedAgentStateGeneration else { return }
             self.appliedAgentStateGeneration = payload.generation
             self.lastAgentDBSignature = payload.dbSignature
@@ -1337,6 +1475,217 @@ final class UsageMonitorStore {
             if countChanged {
                 self.onMenuBarUpdate?()
             }
+        }
+    }
+
+    // MARK: - External Scan Sources Management
+
+    private nonisolated static func registerDiscoveredSourcesFromProcsAndKnownPaths(
+        procs: [RunningProcessInfo],
+        sourceStore: ExternalSourceStore,
+        now: Date
+    ) -> Bool {
+        var added = false
+        for proc in procs where proc.kind == "CLI" {
+            if let root = proc.isolatedDataRoot,
+               let label = proc.isolatedSourceLabel {
+                if sourceStore.registerDiscovered(
+                    rootPath: root,
+                    label: label,
+                    discoveredBy: "agy-process",
+                    now: now
+                ) != nil {
+                    added = true
+                }
+            }
+        }
+        for candidate in ExternalSourceDiscovery.discoverKnownSources() {
+            if sourceStore.registerDiscovered(
+                rootPath: candidate.rootPath,
+                label: candidate.label,
+                discoveredBy: candidate.discoveredBy,
+                now: now
+            ) != nil {
+                added = true
+            }
+        }
+        return added
+    }
+
+    private func scanExternalSourcesSilentlyOnStartup() {
+        let storeRef = externalSourceStore
+        let selfPid = Int32(ProcessInfo.processInfo.processIdentifier)
+        lastProcessDiscoveryAt = Date()
+        Task.detached(priority: .utility) { [weak self] in
+            let now = Date()
+            let procs = ProcessMonitor.detectRunningProcesses(excluding: selfPid)
+            let added = Self.registerDiscoveredSourcesFromProcsAndKnownPaths(
+                procs: procs,
+                sourceStore: storeRef,
+                now: now
+            )
+            if added {
+                await MainActor.run { [weak self] in
+                    self?.applyExternalSourceStoreUpdate()
+                }
+            }
+        }
+    }
+
+    func scanExternalSourcesNow() {
+        guard !isScanningExternalSources else { return }
+        isScanningExternalSources = true
+        externalScanFeedback = nil
+        externalScanFeedbackIsError = false
+        let storeRef = externalSourceStore
+        let selfPid = Int32(ProcessInfo.processInfo.processIdentifier)
+        let zh = preferences.language.isChinese
+        lastProcessDiscoveryAt = Date()
+
+        externalScanTask?.cancel()
+        externalScanTask = Task { [weak self] in
+            let result: (addedCount: Int, ignoredCount: Int) = await Task.detached(priority: .userInitiated) {
+                let now = Date()
+                let beforeIds = Set(storeRef.snapshot(now: now).sources.map(\.id))
+                let procs = ProcessMonitor.detectRunningProcesses(excluding: selfPid)
+                _ = Self.registerDiscoveredSourcesFromProcsAndKnownPaths(
+                    procs: procs,
+                    sourceStore: storeRef,
+                    now: now
+                )
+                let snap = storeRef.snapshot(now: now)
+                let afterIds = Set(snap.sources.map(\.id))
+                let newlyAdded = afterIds.subtracting(beforeIds).count
+                return (newlyAdded, snap.ignoredPaths.count)
+            }.value
+
+            guard !Task.isCancelled, let self else { return }
+            self.isScanningExternalSources = false
+            self.externalScanFeedbackIsError = false
+
+            if result.addedCount > 0 {
+                self.applyExternalSourceStoreUpdate()
+                self.externalScanFeedback = zh
+                    ? "已自动加入 \(result.addedCount) 个外部工具数据目录，可在下方单独关闭或移除。"
+                    : "Added \(result.addedCount) external data directory(s). Disable or remove individually below."
+            } else {
+                self.syncExternalSourceSnapshotsOnly()
+                if result.ignoredCount > 0 {
+                    self.externalScanFeedback = zh
+                        ? "暂未发现新的第三方目录（已移除的 \(result.ignoredCount) 处目录需通过「添加目录…」重新加入）。"
+                        : "No new folders found (\(result.ignoredCount) previously removed path(s) require Add folder… to restore)."
+                } else {
+                    self.externalScanFeedback = zh
+                        ? "暂未发现新的第三方数据目录。不确定路径时，可先在外部工具里发起一次对话，再点击此处重扫。"
+                        : "No new external directories found. Tip: start a conversation in your external tool first, then scan again."
+                }
+            }
+        }
+    }
+
+    func inspectManualDirectory(atPath path: String) {
+        manualPickedPath = path
+        isInspectingManualDirectory = true
+        manualInspectionResult = nil
+        externalScanFeedback = nil
+        externalScanFeedbackIsError = false
+
+        manualInspectTask?.cancel()
+        manualInspectTask = Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) {
+                ExternalSourceDiscovery.inspectDirectory(atPath: path)
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.isInspectingManualDirectory = false
+            self.manualInspectionResult = result
+        }
+    }
+
+    func clearManualInspection() {
+        manualInspectTask?.cancel()
+        manualInspectTask = nil
+        isInspectingManualDirectory = false
+        manualInspectionResult = nil
+        manualPickedPath = nil
+    }
+
+    @discardableResult
+    func addManualExternalSource(
+        rootPath: String,
+        label: String,
+        includeInQuotaCalibration: Bool = false
+    ) -> ExternalSourceMutationResult {
+        let zh = preferences.language.isChinese
+        let res = externalSourceStore.addOrUpdateManual(
+            rootPath: rootPath,
+            label: label,
+            includeInQuotaCalibration: includeInQuotaCalibration
+        )
+        switch res {
+        case .added(let entry):
+            externalScanFeedbackIsError = false
+            externalScanFeedback = zh
+                ? "已添加「\(entry.label)」并纳入本地统计。"
+                : "Added \"\(entry.label)\" to local usage tracking."
+            applyExternalSourceStoreUpdate()
+        case .reactivated(let entry):
+            externalScanFeedbackIsError = false
+            externalScanFeedback = zh
+                ? "已更新并重新启用「\(entry.label)」。"
+                : "Updated and re-enabled \"\(entry.label)\"."
+            applyExternalSourceStoreUpdate()
+        case .rejected(let reason):
+            externalScanFeedbackIsError = true
+            externalScanFeedback = reason
+        }
+        return res
+    }
+
+    func setExternalSourceEnabled(id: String, enabled: Bool) {
+        if externalSourceStore.setEnabled(id: id, enabled: enabled) {
+            applyExternalSourceStoreUpdate()
+        }
+    }
+
+    func setExternalSourceQuotaCalibration(id: String, included: Bool) {
+        if externalSourceStore.setQuotaCalibration(id: id, included: included) {
+            applyExternalSourceStoreUpdate()
+        }
+    }
+
+    func renameExternalSource(id: String, label: String) {
+        if externalSourceStore.rename(id: id, label: label) {
+            applyExternalSourceStoreUpdate()
+        }
+    }
+
+    func removeExternalSource(id: String) {
+        if externalSourceStore.remove(id: id, suppressRediscovery: true) {
+            applyExternalSourceStoreUpdate()
+        }
+    }
+
+    private func syncExternalSourceSnapshotsOnly() {
+        let snap = externalSourceStore.snapshot()
+        externalSources = snap.sources
+    }
+
+    private func applyExternalSourceStoreUpdate() {
+        let snap = externalSourceStore.snapshot()
+        externalSources = snap.sources
+
+        let activeSources = TranscriptIndex.defaultSources + snap.sources
+            .filter { $0.status == .enabled }
+            .map { $0.toTranscriptSource() }
+
+        let newGen = transcriptIndex.updateSources(activeSources)
+        sourceConfigGeneration = newGen
+        lastAgentDBSignature = ""
+
+        if isRefreshInFlight {
+            hasPendingRefresh = true
+        } else {
+            refreshNow()
         }
     }
 

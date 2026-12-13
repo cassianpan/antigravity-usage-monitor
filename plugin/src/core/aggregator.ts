@@ -49,12 +49,14 @@ export interface AggregationInput {
   savedFullWeekTokens?: number | null;
   conversationsById?: Map<string, ConversationMeta>;
   sourcesByConversationId?: Map<string, SessionSource>;
+  sourceLabelsByConversationId?: Map<string, string>;
   snapshotConversationId?: string | null;
   snapshotConversationTitle?: string | null;
   sessionLimit?: number;
   focusConversationId?: string | null;
   evidenceByConversationId?: ReadonlyMap<string, ReadonlyMap<string, TurnTelemetryEvidence>>;
   evidenceRevision?: number;
+  calibrationExcludedConversationIds?: ReadonlySet<string>;
 }
 
 export interface AggregationResult {
@@ -673,6 +675,7 @@ function buildSessions(
   nowMs: number,
   conversationsById: Map<string, ConversationMeta>,
   sourcesByConversationId: Map<string, SessionSource>,
+  sourceLabelsByConversationId: Map<string, string>,
   snapshotConversationId: string | null,
   snapshotConversationTitle: string | null,
   sessionLimit: number,
@@ -789,6 +792,7 @@ function buildSessions(
     routingByConv.set(conversationId, analysis);
 
     const source = sourcesByConversationId.get(conversationId) ?? meta?.source;
+    const sourceLabel = sourceLabelsByConversationId.get(conversationId) ?? meta?.sourceLabel;
     const collaborationMode: CollaborationMode = meta?.collaborationMode ?? 'solo';
     const rootConversationId = meta?.rootConversationId ?? conversationId;
     const item: SessionUsageItem = {
@@ -796,6 +800,7 @@ function buildSessions(
       shortId,
       title,
       ...(source ? { source } : {}),
+      ...(source === 'external' && sourceLabel ? { sourceLabel } : {}),
       primaryModel,
       displayModel: displayName(primaryModel),
       estimatedCostUSD: acc.costUSD,
@@ -1148,6 +1153,18 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
     !input.officialQuotaIsStale &&
     !input.officialWeeklyResetElapsed;
 
+  const calibrationWeekGeminiCostUSD =
+    input.calibrationExcludedConversationIds && input.calibrationExcludedConversationIds.size > 0
+      ? recordsWeek.reduce((acc, rec) => {
+          if (input.calibrationExcludedConversationIds!.has(rec.conversationId)) return acc;
+          if (!isGeminiQuotaFamily(rec.model)) return acc;
+          const price = priceFor(rec.model, rec.timestampMs);
+          return price
+            ? acc + costUSD(price, rec.inputTokens, rec.cacheReadTokens, rec.outputTokens)
+            : acc;
+        }, 0)
+      : null;
+
   const periods: Record<PeriodKey, PeriodSummary> = {
     '5h': summarizeRecords('5h', records5h, {
       labelZh: '5 小时',
@@ -1192,9 +1209,10 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
       totalDays: weekDays.totalDays,
       computeProjection: (cost, tok, weekGeminiCostUSD) => {
         if (fullWeekCostUSD !== null) {
+          const calWeekGeminiCost = calibrationWeekGeminiCostUSD ?? weekGeminiCostUSD;
           const remainingCostUSD = hasFreshOfficialWeekly
             ? Math.max(0, (1 - (input.officialWeeklyUsedFraction as number)) * fullWeekCostUSD)
-            : Math.max(0, fullWeekCostUSD - weekGeminiCostUSD);
+            : Math.max(0, fullWeekCostUSD - calWeekGeminiCost);
           return {
             costUSD: fullWeekCostUSD,
             tokens: fullWeekTokens,
@@ -1310,6 +1328,7 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
     nowMs,
     convMap,
     input.sourcesByConversationId ?? new Map(),
+    input.sourceLabelsByConversationId ?? new Map(),
     input.snapshotConversationId ?? null,
     input.snapshotConversationTitle ?? null,
     input.sessionLimit ?? 30,

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import UsageCore
 import UserNotifications
@@ -8,7 +9,15 @@ struct SettingsView: View {
 
     @LocalState private var isUpdateStatusHovered: Bool = false
     @LocalState private var isUpdateBrowserLinkHovered: Bool = false
+    @LocalState private var editingSourceId: String? = nil
+    @LocalState private var editingSourceName: String = ""
+    @LocalState private var manualCandidateDrafts: [String: ManualSourceDraft] = [:]
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private struct ManualSourceDraft: Equatable {
+        var label: String
+        var includeInQuotaCalibration: Bool
+    }
 
     var body: some View {
         let l10n = preferences.l10n
@@ -505,17 +514,7 @@ struct SettingsView: View {
 
             Hairline()
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text(zh ? "本地数据路径（纯只读）" : "Local data paths (read-only)")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Palette.secondary)
-                Text("~/.gemini/antigravity/brain/**/transcript.jsonl")
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(Palette.tertiary)
-                Text(store.bridgeInstaller.snapshotURL.path)
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(Palette.tertiary)
-            }
+            externalDataSourcesSection(zh: zh)
         }
     }
 
@@ -1143,5 +1142,479 @@ struct SettingsView: View {
                 .foregroundStyle(Palette.text)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    // MARK: - Guided Data Sources Management
+
+    private func externalDataSourcesSection(zh: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(alignment: .center, spacing: 8) {
+                Text(zh ? "数据来源" : "Data sources")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(Palette.text)
+                Spacer()
+                Button {
+                    store.scanExternalSourcesNow()
+                } label: {
+                    HStack(spacing: 4.5) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 10))
+                        Text(store.isScanningExternalSources
+                             ? (zh ? "扫描中…" : "Scanning…")
+                             : (zh ? "扫描外部工具" : "Scan tools"))
+                    }
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Palette.text)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.white.opacity(0.085), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(PressableStyle())
+                .disabled(store.isScanningExternalSources)
+
+                Button {
+                    openExternalSourceDirectoryPicker(zh: zh)
+                } label: {
+                    HStack(spacing: 4.5) {
+                        Image(systemName: "folder.badge.plus")
+                            .font(.system(size: 10))
+                        Text(zh ? "添加目录…" : "Add folder…")
+                    }
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Palette.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Palette.controlSurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75)
+                    )
+                }
+                .buttonStyle(PressableStyle())
+                .disabled(store.isInspectingManualDirectory)
+                .help(zh ? "选择文件夹时默认显示隐藏目录（如 ~/.t3）" : "Hidden folders such as ~/.t3 are visible in the picker")
+            }
+
+            Text(zh
+                 ? "默认统计 Antigravity 桌面端与默认 CLI；发现 T3 Code 等隔离目录时自动静默加入，可在此单独关闭或移除。"
+                 : "Tracks Antigravity Desktop and default CLI; newly detected folders such as T3 Code are added automatically and can be excluded here.")
+                .font(.system(size: 10.5))
+                .foregroundStyle(Palette.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let feedback = store.externalScanFeedback, !feedback.isEmpty {
+                Text(feedback)
+                    .font(.system(size: 11))
+                    .foregroundStyle(store.externalScanFeedbackIsError ? Palette.critical : Palette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if store.isInspectingManualDirectory || store.manualInspectionResult != nil {
+                manualInspectionWizardCard(zh: zh)
+            }
+
+            VStack(spacing: 0) {
+                defaultSourceRow(
+                    title: zh ? "Antigravity 桌面端" : "Antigravity Desktop",
+                    path: "~/.gemini/antigravity",
+                    zh: zh
+                )
+                Hairline()
+                defaultSourceRow(
+                    title: zh ? "agy 默认 CLI" : "Default agy CLI",
+                    path: "~/.gemini/antigravity-cli",
+                    zh: zh
+                )
+                ForEach(store.externalSources) { entry in
+                    Hairline()
+                    configuredExternalSourceRow(entry, zh: zh)
+                }
+            }
+            .background(Palette.controlSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75)
+            )
+
+            Text(zh
+                 ? "关闭或移除后会立即从统计与会话中剔除（底层账本保留，重新加入可恢复）。官方额度快照：\(shortenHomePath(store.bridgeInstaller.snapshotURL.path))"
+                 : "Disabling or removing immediately excludes a source from stats and sessions while keeping its ledger backup. Official snapshot: \(shortenHomePath(store.bridgeInstaller.snapshotURL.path))")
+                .font(.system(size: 10))
+                .foregroundStyle(Palette.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder
+    private func manualInspectionWizardCard(zh: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text(zh ? "目录预检" : "Folder check")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Palette.text)
+                if let picked = store.manualPickedPath {
+                    Text(shortenHomePath(picked))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(Palette.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer()
+                Button {
+                    store.clearManualInspection()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Palette.tertiary)
+                        .padding(3)
+                }
+                .buttonStyle(.plain)
+            }
+
+            if store.isInspectingManualDirectory {
+                Text(zh ? "正在识别 Antigravity 数据结构…" : "Inspecting Antigravity layout…")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Palette.secondary)
+            } else if let result = store.manualInspectionResult {
+                switch result {
+                case .foundWithData(let candidates, let hitLimit):
+                    HStack(spacing: 6) {
+                        Circle().fill(Palette.safeGreen).frame(width: 5.5, height: 5.5)
+                        Text(zh
+                             ? "识别到 \(candidates.count) 个包含对话记录的数据目录\(hitLimit ? "（更深层未展开）" : "")"
+                             : "Found \(candidates.count) data folder(s) with transcripts\(hitLimit ? " (deepest skipped)" : "")")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Palette.safeGreen)
+                    }
+                    ForEach(Array(candidates.enumerated()), id: \.element.rootPath) { idx, cand in
+                        if idx > 0 { Hairline() }
+                        manualCandidateJoinRow(cand, isEmptyData: false, zh: zh)
+                    }
+
+                case .foundEmptyStructure(let candidates, _):
+                    HStack(alignment: .top, spacing: 6) {
+                        Circle().fill(Palette.warning).frame(width: 5.5, height: 5.5).padding(.top, 4)
+                        Text(zh
+                             ? "目录结构有效，暂无历史对话；加入后新增对话将自动统计"
+                             : "Valid Antigravity layout with no transcripts yet; future chats will be tracked automatically")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Palette.warning)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    ForEach(Array(candidates.enumerated()), id: \.element.rootPath) { idx, cand in
+                        if idx > 0 { Hairline() }
+                        manualCandidateJoinRow(cand, isEmptyData: true, zh: zh)
+                    }
+
+                case .scanLimitReached(let visited, let maxDepth):
+                    Text(zh
+                         ? "已在最多 \(maxDepth) 层内检查 \(visited) 个目录未找到目标，建议选更靠近工具的子目录（如 antigravity-acp）。"
+                         : "Checked \(visited) folders within depth \(maxDepth) without match. Choose a more specific subfolder.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Palette.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                    retryPickerButton(zh: zh)
+
+                case .notDataDirectory:
+                    Text(zh
+                         ? "未识别到 Antigravity 数据目录（需含 brain 与对话记录/数据库）。不确定位置时，可先在外部工具跑一次对话后点「扫描外部工具」。"
+                         : "Not an Antigravity data folder. Run one chat in the tool and click Scan tools above.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Palette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    retryPickerButton(zh: zh)
+
+                case .symlinkRejected:
+                    Text(zh
+                         ? "安全限制：不允许添加包含符号链接的目录路径。"
+                         : "Security check: paths containing symbolic links cannot be added.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Palette.critical)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .padding(12)
+        .background(Palette.controlSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.75)
+        )
+    }
+
+    private func manualCandidateJoinRow(_ cand: DiscoveredExternalSource, isEmptyData: Bool, zh: Bool) -> some View {
+        let draftBinding = Binding<ManualSourceDraft>(
+            get: {
+                manualCandidateDrafts[cand.rootPath]
+                    ?? ManualSourceDraft(label: cand.label, includeInQuotaCalibration: false)
+            },
+            set: { newVal in
+                manualCandidateDrafts[cand.rootPath] = newVal
+            }
+        )
+        let statusNote = cand.transcriptCount > 0
+            ? (zh ? "已有 \(cand.transcriptCount) 条对话" : "\(cand.transcriptCount) chats")
+            : (zh ? "暂无对话" : "Empty")
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                TextField(zh ? "来源名称" : "Source label", text: draftBinding.label)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Palette.text)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.75)
+                    )
+                    .frame(maxWidth: 190)
+
+                Text(statusNote)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(cand.transcriptCount > 0 ? Palette.safeGreen : Palette.warning)
+
+                Spacer()
+
+                Button {
+                    let draft = manualCandidateDrafts[cand.rootPath]
+                        ?? ManualSourceDraft(label: cand.label, includeInQuotaCalibration: false)
+                    let res = store.addManualExternalSource(
+                        rootPath: cand.rootPath,
+                        label: draft.label,
+                        includeInQuotaCalibration: draft.includeInQuotaCalibration
+                    )
+                    if case .added = res {
+                        manualCandidateDrafts.removeValue(forKey: cand.rootPath)
+                        store.clearManualInspection()
+                    } else if case .reactivated = res {
+                        manualCandidateDrafts.removeValue(forKey: cand.rootPath)
+                        store.clearManualInspection()
+                    }
+                } label: {
+                    Text(isEmptyData ? (zh ? "仍然加入" : "Add anyway") : (zh ? "确认加入" : "Add source"))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Color(hex: 0x7AB8FF))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Palette.accent.opacity(0.18), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(PressableStyle())
+            }
+
+            HStack(spacing: 8) {
+                Text(shortenHomePath(cand.rootPath))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(Palette.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 6)
+                calibrationPillToggle(isOn: draftBinding.includeInQuotaCalibration, zh: zh)
+            }
+        }
+        .padding(.top, 2)
+    }
+
+    private func retryPickerButton(zh: Bool) -> some View {
+        Button {
+            openExternalSourceDirectoryPicker(zh: zh)
+        } label: {
+            Text(zh ? "重新选择目录…" : "Choose another folder…")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Color(hex: 0x7AB8FF))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4.5)
+                .background(Palette.accent.opacity(0.16), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func defaultSourceRow(title: String, path: String, zh: Bool) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Palette.text)
+                Text(path)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(Palette.tertiary)
+            }
+            Spacer()
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(Palette.safeGreen)
+                    .frame(width: 5, height: 5)
+                Text(zh ? "默认开启" : "Always on")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Palette.secondary)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+    }
+
+    private func configuredExternalSourceRow(_ entry: ExternalSourceEntry, zh: Bool) -> some View {
+        let isEditing = (editingSourceId == entry.id)
+        let originTag = entry.origin == .discovered
+            ? (zh ? "自动发现" : "Auto")
+            : (zh ? "手动添加" : "Manual")
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 7) {
+                if isEditing {
+                    TextField(zh ? "来源名称" : "Label", text: $editingSourceName)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Palette.text)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.75)
+                        )
+                        .frame(maxWidth: 165)
+
+                    Button(zh ? "保存" : "Save") {
+                        store.renameExternalSource(id: entry.id, label: editingSourceName)
+                        editingSourceId = nil
+                    }
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Palette.accent)
+                    .buttonStyle(.plain)
+
+                    Button(zh ? "取消" : "Cancel") {
+                        editingSourceId = nil
+                    }
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Palette.tertiary)
+                    .buttonStyle(.plain)
+                } else {
+                    Text(entry.label)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(entry.status == .enabled ? Palette.text : Palette.secondary)
+                    Text(originTag)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(Palette.tertiary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(Color.white.opacity(0.06)))
+                    Button {
+                        editingSourceId = entry.id
+                        editingSourceName = entry.label
+                    } label: {
+                        Image(systemName: "pencil")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Palette.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(zh ? "重命名来源标签" : "Rename source label")
+                }
+
+                Spacer()
+
+                Toggle(
+                    zh ? "启用统计" : "Enable source",
+                    isOn: Binding(
+                        get: { entry.status == .enabled },
+                        set: { store.setExternalSourceEnabled(id: entry.id, enabled: $0) }
+                    )
+                )
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .tint(Palette.accent)
+
+                Button {
+                    store.removeExternalSource(id: entry.id)
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Palette.tertiary)
+                }
+                .buttonStyle(.plain)
+                .help(zh ? "移除此来源" : "Remove source")
+            }
+
+            HStack(spacing: 8) {
+                Text(shortenHomePath(entry.rootPath))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(Palette.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 6)
+                if entry.status == .enabled {
+                    calibrationPillToggle(
+                        isOn: Binding(
+                            get: { entry.includeInQuotaCalibration },
+                            set: { store.setExternalSourceQuotaCalibration(id: entry.id, included: $0) }
+                        ),
+                        zh: zh
+                    )
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+    }
+
+    private func calibrationPillToggle(isOn: Binding<Bool>, zh: Bool) -> some View {
+        Button {
+            isOn.wrappedValue.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: isOn.wrappedValue ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 9.5))
+                Text(isOn.wrappedValue ? (zh ? "已计入周校准" : "In calibration") : (zh ? "不计入周校准" : "Exclude calibration"))
+                    .font(.system(size: 10, weight: isOn.wrappedValue ? .medium : .regular))
+            }
+            .foregroundStyle(isOn.wrappedValue ? Color(hex: 0x7AB8FF) : Palette.tertiary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(
+                isOn.wrappedValue ? Palette.accent.opacity(0.16) : Color.white.opacity(0.05),
+                in: Capsule()
+            )
+        }
+        .buttonStyle(.plain)
+        .help(
+            zh
+                ? "与当前桌面端/CLI 为同一 Google 账号时开启，以纳入本周限额校准计算"
+                : "Enable only if this directory shares the same Google account as your primary quota"
+        )
+    }
+
+    private func openExternalSourceDirectoryPicker(zh: Bool) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        panel.canCreateDirectories = false
+        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser
+        panel.prompt = zh ? "选择并识别" : "Inspect Folder"
+        panel.message = zh
+            ? "请选择外部工具的数据目录（如 ~/.t3/userdata/providers/antigravity/...，已显示隐藏文件夹）"
+            : "Select an external tool data directory (hidden folders are shown)"
+
+        NSApp.activate()
+        let handleSelection: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK, let url = panel.url else { return }
+            store.inspectManualDirectory(atPath: url.path)
+        }
+        if let window = NSApp.keyWindow {
+            panel.beginSheetModal(for: window, completionHandler: handleSelection)
+        } else {
+            panel.begin(completionHandler: handleSelection)
+        }
+    }
+
+    private func shortenHomePath(_ path: String) -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if path.hasPrefix(home) {
+            return "~" + String(path.dropFirst(home.count))
+        }
+        return path
     }
 }

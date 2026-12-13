@@ -268,10 +268,16 @@ function renderCopySessionIdButton(
   )}" title="${escapeHtml(tip)}">${label}</button>`;
 }
 
-function renderSessionSourceTag(
+export function renderSessionSourceTag(
   source: SessionUsagePayload['source'],
   zh: boolean,
+  sourceLabel?: string,
 ): string {
+  if (source === 'external') {
+    const cleanLabel = sourceLabel?.trim() || (zh ? '外部' : 'External');
+    const tip = zh ? `来源：${cleanLabel}` : `Source: ${cleanLabel}`;
+    return `<span class="source-tag source-external" title="${escapeHtml(tip)}">${escapeHtml(cleanLabel)}</span>`;
+  }
   if (source === 'cli') {
     const tip = zh ? '来源：agy CLI' : 'Source: agy CLI';
     return `<span class="source-tag source-cli mono" title="${escapeHtml(tip)}">CLI</span>`;
@@ -326,6 +332,7 @@ function childToFlatSession(parent: SessionUsagePayload, child: SessionChildPayl
     shortId: child.shortId,
     title: child.title,
     source: parent.source,
+    ...(parent.sourceLabel ? { sourceLabel: parent.sourceLabel } : {}),
     primaryModel: child.primaryModel,
     displayModel: child.displayModel,
     estimatedCostUSD: child.estimatedCostUSD,
@@ -409,7 +416,13 @@ export function filterSessions(
       return true;
     }
     const sourceKeywords =
-      s.source === 'cli' ? 'cli agy' : s.source === 'desktop' ? 'desktop 桌面' : '';
+      s.source === 'cli'
+        ? 'cli agy'
+        : s.source === 'desktop'
+          ? 'desktop 桌面'
+          : s.source === 'external'
+            ? ['external', '外部', s.sourceLabel ?? ''].filter(Boolean).join(' ')
+            : '';
     const haystack = [
       s.title,
       s.displayModel,
@@ -1197,7 +1210,7 @@ export function renderAuxPickerList(
         <div class="aux-picker-left">
           ${dot}
           <span class="aux-picker-name truncate" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
-          ${renderSessionSourceTag(item.source, zh)}
+          ${renderSessionSourceTag(item.source, zh, item.sourceLabel)}
           ${isDefault ? `<span class="current-text-mark">${escapeHtml(zh ? '当前' : 'Active')}</span>` : ''}
         </div>
         <div class="aux-picker-right mono">
@@ -1340,7 +1353,7 @@ function renderNarrowCurrentSessionSection(
           <span class="aux-model-text truncate" title="${escapeHtml(s.primaryModel)}">${escapeHtml(
             s.displayModel || s.primaryModel,
           )}</span>
-          <span class="aux-sub-meta mono">${renderSessionSourceTag(s.source, zh)}<span>${escapeHtml(subMetaText)}</span></span>
+          <span class="aux-sub-meta mono">${renderSessionSourceTag(s.source, zh, s.sourceLabel)}<span>${escapeHtml(subMetaText)}</span></span>
         </div>
       </div>
       <div class="token-dots-grid">
@@ -1466,7 +1479,7 @@ export function renderWideFocusSession(
         }
       </div>
       <div class="focus-meta-right mono">
-        ${renderSessionSourceTag(sel.source, zh)}
+        ${renderSessionSourceTag(sel.source, zh, sel.sourceLabel)}
         ${renderCopySessionIdButton(sel, state.copiedSessionId, zh)}
         <span>·</span>
         <span>${escapeHtml(formatRelativeTime(sel.lastUpdatedAt, lang))}</span>
@@ -2663,7 +2676,13 @@ export function renderSessionsTableBody(
     if (onlyRunning && !s.isRunning) return false;
     if (!needle && !rawQ) return true;
     const sourceKeywords =
-      s.source === 'cli' ? 'cli agy' : s.source === 'desktop' ? 'desktop 桌面' : '';
+      s.source === 'cli'
+        ? 'cli agy'
+        : s.source === 'desktop'
+          ? 'desktop 桌面'
+          : s.source === 'external'
+            ? ['external', '外部', s.sourceLabel ?? ''].filter(Boolean).join(' ')
+            : '';
     const childHaystack =
       groupingMode === 'grouped'
         ? (s.childSessions ?? [])
@@ -2788,7 +2807,7 @@ export function renderSessionsTableBody(
               ${routingBadgeHtml}
             </div>
             <span class="cell-sess-sub mono">
-              ${renderSessionSourceTag(s.source, zh)}
+              ${renderSessionSourceTag(s.source, zh, s.sourceLabel)}
               ${renderCopySessionIdButton(s, copiedSessionId, zh)}
               ${s.agentName ? `<span class="child-agent-tag">${escapeHtml(s.agentName)}</span>` : ''}
               <span class="cell-sess-suffix truncate">${escapeHtml(subSuffix)}</span>
@@ -3325,15 +3344,25 @@ function renderTopBar(payload: DashboardPayload, state: UIState, isWide: boolean
 
   const planHtml = renderPlanTag(quota.planTier);
 
+  const externalCount = Math.max(0, Math.round(safeFinite(agents.externalCount ?? 0)));
+  const externalLabels = Array.isArray(agents.externalLabels)
+    ? agents.externalLabels.map((l) => l.trim()).filter(Boolean)
+    : [];
+  const extSegment =
+    externalCount > 0
+      ? externalLabels.length > 0
+        ? ` · ${externalLabels.join('/')} ${externalCount}`
+        : ` · ${zh ? '外部' : 'External'} ${externalCount}`
+      : '';
   const agentTip = zh
     ? `桌面端 ${Math.max(0, Math.round(safeFinite(agents.desktopCount)))} · CLI ${Math.max(
         0,
         Math.round(safeFinite(agents.cliCount)),
-      )}`
+      )}${extSegment}`
     : `Desktop ${Math.max(0, Math.round(safeFinite(agents.desktopCount)))} · CLI ${Math.max(
         0,
         Math.round(safeFinite(agents.cliCount)),
-      )}`;
+      )}${extSegment}`;
   const agentHtml =
     agents.available && safeFinite(agents.totalCount) > 0
       ? `<span class="agent-badge tabular" title="${escapeHtml(

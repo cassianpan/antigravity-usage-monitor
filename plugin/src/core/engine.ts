@@ -3,6 +3,7 @@ import type {
   PeriodKey,
   Preferences,
   SessionRequestsPayload,
+  SessionSource,
   TranscriptRecord,
   ViewMode,
 } from '../shared/types.ts';
@@ -12,17 +13,29 @@ import {
   KNOWN_MODEL_ENUMS,
   loadNodeSqliteAsync,
   loadNodeSqliteSync,
+  type SqliteDatabaseSyncCtor,
 } from './conversationTelemetry.ts';
 import { compactTokens, formatMoney, formatPercentage } from './formatting.ts';
 import { readRegularFileLimited } from './fsSafe.ts';
 import { UsageLedger } from './ledger.ts';
-import { resolvePaths, type PathResolverOptions, type ResolvedPaths } from './paths.ts';
+import {
+  computeSourcesWatchSignature,
+  resolveExtraSources,
+  resolvePaths,
+  type PathResolverOptions,
+  type ResolvedExternalSource,
+  type ResolvedPaths,
+} from './paths.ts';
 import { PreferencesStore, type PreferencesPatch } from './preferences.ts';
 import { QuotaEvaluator } from './quota.ts';
 import { analyzeSessionRouting, buildModelBaselineIndex } from './routingAnomaly.ts';
 import { inspectRunningAgents } from './runningAgents.ts';
 import { buildSessionRequestItems } from './sessionDetails.ts';
-import { TranscriptIndex } from './transcript.ts';
+import {
+  SourceAttributionStore,
+  type ConversationAttributionEntry,
+} from './sourceAttribution.ts';
+import { TranscriptIndex, type TranscriptSourceConfig } from './transcript.ts';
 
 export const PLUGIN_VERSION = '0.5.1';
 
@@ -67,10 +80,14 @@ export interface BuildDashboardOptions {
 export class UsageMonitorEngine {
   public readonly paths: ResolvedPaths;
   private readonly ledger: UsageLedger;
+  private readonly attributionStore: SourceAttributionStore;
   private readonly transcriptIndex: TranscriptIndex;
   private readonly quotaEvaluator: QuotaEvaluator;
   private readonly preferencesStore: PreferencesStore;
+  private sqliteCtor: SqliteDatabaseSyncCtor | null = null;
   private telemetryReaderInitialized = false;
+  private lastSourcesSignature: string | null = null;
+  private activeExtraSources: ResolvedExternalSource[] = [];
 
   constructor(options?: PathResolverOptions) {
     this.paths = resolvePaths(options);
@@ -78,22 +95,16 @@ export class UsageMonitorEngine {
       this.paths.pluginLedgerPath,
       this.paths.legacyMacLedgerPath,
     );
-    const hasAnyConversationsDir = this.paths.transcriptSources.some(
-      (s) => s.conversationsDir !== null,
+    this.attributionStore = new SourceAttributionStore(
+      this.paths.pluginAttributionPath,
+      this.paths.legacyMacAttributionPath,
     );
-    const syncSqlite = hasAnyConversationsDir ? loadNodeSqliteSync() : null;
-    if (!hasAnyConversationsDir || syncSqlite) {
+    this.sqliteCtor = loadNodeSqliteSync();
+    if (this.sqliteCtor) {
       this.telemetryReaderInitialized = true;
     }
     this.transcriptIndex = new TranscriptIndex(
-      this.paths.transcriptSources.map((src) => ({
-        source: src.source,
-        brainDir: src.brainDir,
-        telemetryReader:
-          src.conversationsDir && syncSqlite
-            ? new ConversationTelemetryReader(src.conversationsDir, syncSqlite)
-            : null,
-      })),
+      this.buildTranscriptSourceConfigs([]),
       this.ledger,
     );
     this.quotaEvaluator = new QuotaEvaluator({ platform: this.paths.platform });
@@ -111,23 +122,167 @@ export class UsageMonitorEngine {
     return this.preferencesStore.update(patch, now);
   }
 
-  private async ensureTelemetryReadersInitialized(): Promise<void> {
-    if (this.telemetryReaderInitialized) return;
-    this.telemetryReaderInitialized = true;
-    const sqliteCtor = await loadNodeSqliteAsync();
-    if (!sqliteCtor) return;
-    const readersByBrainDir = new Map<string, ConversationTelemetryReader | null>();
-    for (const src of this.paths.transcriptSources) {
-      if (src.conversationsDir) {
-        readersByBrainDir.set(
-          src.brainDir,
-          new ConversationTelemetryReader(src.conversationsDir, sqliteCtor),
-        );
+  private buildTranscriptSourceConfigs(
+    extraSources: ResolvedExternalSource[],
+  ): TranscriptSourceConfig[] {
+    const configs: TranscriptSourceConfig[] = this.paths.transcriptSources.map((src) => ({
+      source: src.source,
+      sourceId: src.sourceId,
+      ...(src.sourceLabel ? { sourceLabel: src.sourceLabel } : {}),
+      brainDir: src.brainDir,
+      telemetryReader:
+        src.conversationsDir && this.sqliteCtor
+          ? new ConversationTelemetryReader(src.conversationsDir, this.sqliteCtor)
+          : null,
+    }));
+    for (const ext of extraSources) {
+      if (ext.canScanFilesystem === false) continue;
+      configs.push({
+        source: 'external',
+        sourceId: ext.id,
+        sourceLabel: ext.label,
+        brainDir: ext.brainDir,
+        telemetryReader:
+          ext.conversationsDir && this.sqliteCtor
+            ? new ConversationTelemetryReader(ext.conversationsDir, this.sqliteCtor)
+            : null,
+      });
+    }
+    return configs;
+  }
+
+  private async syncExternalSourcesAndTelemetryReaders(
+    force = false,
+  ): Promise<ResolvedExternalSource[]> {
+    let readerNewlyLoaded = false;
+    if (!this.telemetryReaderInitialized) {
+      this.telemetryReaderInitialized = true;
+      const loaded = await loadNodeSqliteAsync();
+      if (loaded) {
+        this.sqliteCtor = loaded;
+        readerNewlyLoaded = true;
       }
     }
-    if (readersByBrainDir.size > 0) {
-      this.transcriptIndex.setTelemetryReaders(readersByBrainDir);
+
+    const sig = computeSourcesWatchSignature(this.paths);
+    if (force || sig !== this.lastSourcesSignature || readerNewlyLoaded) {
+      this.lastSourcesSignature = sig;
+      this.activeExtraSources = resolveExtraSources({ paths: this.paths });
+      this.transcriptIndex.updateSources(this.buildTranscriptSourceConfigs(this.activeExtraSources));
     }
+    return this.activeExtraSources;
+  }
+
+  private buildActiveExternalLookup(
+    extraSources: ResolvedExternalSource[],
+  ): Map<string, ResolvedExternalSource> {
+    const lookup = new Map<string, ResolvedExternalSource>();
+    for (const src of extraSources) {
+      lookup.set(src.id, src);
+    }
+    for (const src of extraSources) {
+      for (const aliasId of src.aliasIds ?? []) {
+        if (!lookup.has(aliasId)) {
+          lookup.set(aliasId, src);
+        }
+      }
+    }
+    return lookup;
+  }
+
+  private reconcileAttributionAndVisibility(
+    scanResult: ReturnType<TranscriptIndex['refresh']>,
+    extraSources: ResolvedExternalSource[],
+    now: Date,
+  ) {
+    const liveUpdates: Record<string, ConversationAttributionEntry> = {};
+    if (scanResult.sourcesByConversationId) {
+      for (const [cid, kind] of scanResult.sourcesByConversationId.entries()) {
+        const sourceId = scanResult.sourceIdsByConversationId?.get(cid) ?? kind;
+        const label = scanResult.sourceLabelsByConversationId?.get(cid);
+        liveUpdates[cid] = {
+          sourceId,
+          kind,
+          ...(label ? { label } : {}),
+        };
+      }
+    }
+    let persistedAttribution = this.attributionStore.mergeAndPersist(liveUpdates, now);
+
+    const activeSourceById = this.buildActiveExternalLookup(extraSources);
+    const aliasMigrations: Record<string, ConversationAttributionEntry> = {};
+    for (const [cid, attr] of persistedAttribution.entries()) {
+      if (attr.kind !== 'external') continue;
+      const matched = activeSourceById.get(attr.sourceId);
+      if (matched && matched.id !== attr.sourceId && !liveUpdates[cid]) {
+        aliasMigrations[cid] = {
+          sourceId: matched.id,
+          kind: 'external',
+          label: matched.label,
+        };
+      }
+    }
+    if (Object.keys(aliasMigrations).length > 0) {
+      persistedAttribution = this.attributionStore.mergeAndPersist(aliasMigrations, now);
+    }
+
+    const mergedSourcesById = new Map<string, SessionSource>();
+    const mergedLabelsById = new Map<string, string>();
+    const excludedExternalConversationIds = new Set<string>();
+    const calibrationExcludedConversationIds = new Set<string>();
+
+    for (const [cid, attr] of persistedAttribution.entries()) {
+      if (attr.kind === 'external') {
+        const matched = activeSourceById.get(attr.sourceId);
+        if (!matched) {
+          excludedExternalConversationIds.add(cid);
+          continue;
+        }
+        mergedSourcesById.set(cid, 'external');
+        mergedLabelsById.set(cid, matched.label || attr.label || 'External');
+        if (!matched.includeInQuotaCalibration) {
+          calibrationExcludedConversationIds.add(cid);
+        }
+      } else {
+        mergedSourcesById.set(cid, attr.kind);
+        if (attr.label) {
+          mergedLabelsById.set(cid, attr.label);
+        }
+      }
+    }
+
+    if (scanResult.sourcesByConversationId) {
+      for (const [cid, kind] of scanResult.sourcesByConversationId.entries()) {
+        if (excludedExternalConversationIds.has(cid)) continue;
+        mergedSourcesById.set(cid, kind);
+        if (kind === 'external') {
+          const sourceId = scanResult.sourceIdsByConversationId?.get(cid) ?? kind;
+          const matched = activeSourceById.get(sourceId);
+          if (!matched || !matched.includeInQuotaCalibration) {
+            calibrationExcludedConversationIds.add(cid);
+          }
+        }
+      }
+    }
+    if (scanResult.sourceLabelsByConversationId) {
+      for (const [cid, label] of scanResult.sourceLabelsByConversationId.entries()) {
+        if (!excludedExternalConversationIds.has(cid)) {
+          mergedLabelsById.set(cid, label);
+        }
+      }
+    }
+
+    const visibleRecords =
+      excludedExternalConversationIds.size > 0
+        ? scanResult.records.filter((r) => !excludedExternalConversationIds.has(r.conversationId))
+        : scanResult.records;
+
+    return {
+      visibleRecords,
+      mergedSourcesById,
+      mergedLabelsById,
+      calibrationExcludedConversationIds,
+    };
   }
 
   public async buildPayload(options: BuildDashboardOptions): Promise<DashboardPayload> {
@@ -138,17 +293,33 @@ export class UsageMonitorEngine {
       options.viewMode === 'dashboard' ? (macDefaults?.spendTab ?? 'month') : 'today';
     const selectedPeriod: PeriodKey = options.selectedPeriod ?? defaultPeriod;
 
-    await this.ensureTelemetryReadersInitialized();
+    const extraSources = await this.syncExternalSourcesAndTelemetryReaders(Boolean(options.forceRescan));
 
     const quotaCtx = this.quotaEvaluator.loadAndEvaluate(this.paths.snapshotPath, now);
     const scanResult = this.transcriptIndex.refresh({
       forceRescan: options.forceRescan,
       now,
     });
+
+    const {
+      visibleRecords,
+      mergedSourcesById,
+      mergedLabelsById,
+      calibrationExcludedConversationIds,
+    } = this.reconcileAttributionAndVisibility(scanResult, extraSources, now);
+
     const agentInfo = await inspectRunningAgents({
       desktopDbCandidates: this.paths.desktopDbCandidates,
       cliDbPath: this.paths.cliDbPath,
-      brainDirs: this.paths.transcriptSources.map((s) => s.brainDir),
+      externalSources: extraSources
+        .filter((s) => s.canScanFilesystem !== false)
+        .map((s) => ({
+          sourceId: s.id,
+          label: s.label,
+          dbPath: s.summaryDbPath,
+          brainDir: s.brainDir,
+        })),
+      brainDirs: this.transcriptIndex.getBrainDirs(),
       now,
     });
 
@@ -160,7 +331,7 @@ export class UsageMonitorEngine {
       );
 
     const agg = aggregateUsage({
-      records: scanResult.records,
+      records: visibleRecords,
       now,
       officialFiveHourResetMs: quotaCtx.primaryFiveHourResetMs,
       officialWeeklyResetMs: quotaCtx.primaryWeeklyResetMs,
@@ -171,13 +342,15 @@ export class UsageMonitorEngine {
       savedFullWeekCostUSD,
       savedFullWeekTokens: macDefaults?.savedFullWeekTokens ?? null,
       conversationsById: agentInfo.conversationsById,
-      sourcesByConversationId: scanResult.sourcesByConversationId,
+      sourcesByConversationId: mergedSourcesById,
+      sourceLabelsByConversationId: mergedLabelsById,
       snapshotConversationId: quotaCtx.snapshotConversationId,
       snapshotConversationTitle: quotaCtx.snapshotConversationTitle,
       sessionLimit: options.sessionLimit ?? 30,
       focusConversationId: options.conversationId ?? null,
       evidenceByConversationId: scanResult.evidenceByConversationId,
       evidenceRevision: scanResult.evidenceRevision,
+      calibrationExcludedConversationIds,
     });
 
     return {
@@ -207,17 +380,26 @@ export class UsageMonitorEngine {
     now?: Date;
   }): Promise<SessionRequestsPayload> {
     const now = options.now ?? new Date();
-    await this.ensureTelemetryReadersInitialized();
+    const extraSources = await this.syncExternalSourcesAndTelemetryReaders(Boolean(options.forceRescan));
 
     const quotaCtx = this.quotaEvaluator.loadAndEvaluate(this.paths.snapshotPath, now);
     const scanResult = this.transcriptIndex.refresh({
       forceRescan: options.forceRescan,
       now,
     });
+    const { visibleRecords } = this.reconcileAttributionAndVisibility(scanResult, extraSources, now);
     const agentInfo = await inspectRunningAgents({
       desktopDbCandidates: this.paths.desktopDbCandidates,
       cliDbPath: this.paths.cliDbPath,
-      brainDirs: this.paths.transcriptSources.map((s) => s.brainDir),
+      externalSources: extraSources
+        .filter((s) => s.canScanFilesystem !== false)
+        .map((s) => ({
+          sourceId: s.id,
+          label: s.label,
+          dbPath: s.summaryDbPath,
+          brainDir: s.brainDir,
+        })),
+      brainDirs: this.transcriptIndex.getBrainDirs(),
       now,
     });
 
@@ -225,7 +407,7 @@ export class UsageMonitorEngine {
     const needle = rawId.toLowerCase();
 
     const recordsByConv = new Map<string, TranscriptRecord[]>();
-    for (const rec of scanResult.records) {
+    for (const rec of visibleRecords) {
       let list = recordsByConv.get(rec.conversationId);
       if (!list) {
         list = [];

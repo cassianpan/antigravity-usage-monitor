@@ -664,7 +664,8 @@ struct SpendSectionView: View {
                 calibratedFullWeekTokens: calibrated?.tokens,
                 officialWeeklyUsedFraction: store.officialReport.primaryWeekly?.usedFraction,
                 officialQuotaIsStale: store.officialReport.isStale,
-                officialWeeklyResetElapsed: store.officialReport.primaryWeekly?.isResetElapsed ?? false
+                officialWeeklyResetElapsed: store.officialReport.primaryWeekly?.isResetElapsed ?? false,
+                calibrationWeekGeminiCostUSD: store.calibrationWeekGeminiCostUSD
             )
         }
     }

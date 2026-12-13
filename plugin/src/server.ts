@@ -22,8 +22,9 @@ import {
 } from './core/engine.ts';
 import type { PathResolverOptions } from './core/paths.ts';
 
-export const DASHBOARD_RESOURCE_URI = 'ui://antigravity-usage-monitor/dashboard-v12.html';
+export const DASHBOARD_RESOURCE_URI = 'ui://antigravity-usage-monitor/dashboard-v13.html';
 const LEGACY_DASHBOARD_RESOURCE_URIS = new Set([
+  'ui://antigravity-usage-monitor/dashboard-v12.html',
   'ui://antigravity-usage-monitor/dashboard-v11.html',
   'ui://antigravity-usage-monitor/dashboard-v10.html',
   'ui://antigravity-usage-monitor/dashboard-v9.html',

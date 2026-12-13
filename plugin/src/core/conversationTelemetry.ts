@@ -8,6 +8,7 @@ import type {
   TranscriptRecord,
   TurnTelemetryEvidence,
 } from '../shared/types.ts';
+import { isDatabasePathSymlinkFree } from './fsSafe.ts';
 import { priceFor } from './pricing.ts';
 import { parseStrictModelIdentity } from './routingAnomaly.ts';
 
@@ -570,7 +571,7 @@ export class ConversationTelemetryReader {
 
   public signature(conversationId: string): string {
     const dbPath = this.databasePath(conversationId);
-    if (!dbPath) return 'missing';
+    if (!dbPath || !isDatabasePathSymlinkFree(dbPath)) return 'missing';
     const mainStat = statRegularFile(dbPath);
     if (!mainStat) return 'missing';
     const walStat = statRegularFile(`${dbPath}-wal`);
@@ -579,7 +580,9 @@ export class ConversationTelemetryReader {
 
   public readGenMetadata(conversationId: string): ConversationDBReadResult {
     const dbPath = this.databasePath(conversationId);
-    if (!dbPath) return { kind: 'missing', signature: 'missing' };
+    if (!dbPath || !isDatabasePathSymlinkFree(dbPath)) {
+      return { kind: 'missing', signature: 'missing' };
+    }
     const mainStat = statRegularFile(dbPath);
     if (!mainStat) return { kind: 'missing', signature: 'missing' };
     const walStat = statRegularFile(`${dbPath}-wal`);

@@ -153,26 +153,82 @@ public struct TranscriptParser: Sendable {
     }
 }
 
-/// Pairs a `brain` directory with its corresponding read-only `conversations` SQLite directory.
+/// Pairs a `brain` directory with its corresponding read-only `conversations` SQLite directory and source identity.
 public struct TranscriptSource: Sendable, Equatable {
     public let brainDirectory: URL
     public let conversationsDirectory: URL?
+    public let sourceId: String
+    public let sourceKind: TranscriptSourceKind
+    public let displayLabel: String?
+    public let includeInQuotaCalibration: Bool
 
-    public init(brainDirectory: URL, conversationsDirectory: URL? = nil) {
+    public init(
+        brainDirectory: URL,
+        conversationsDirectory: URL? = nil,
+        sourceId: String = "desktop",
+        sourceKind: TranscriptSourceKind = .desktop,
+        displayLabel: String? = nil,
+        includeInQuotaCalibration: Bool = true
+    ) {
         self.brainDirectory = brainDirectory
         self.conversationsDirectory = conversationsDirectory
+        self.sourceId = sourceId
+        self.sourceKind = sourceKind
+        self.displayLabel = displayLabel
+        self.includeInQuotaCalibration = includeInQuotaCalibration
+    }
+}
+
+public struct TranscriptRefreshOutcome: Sendable, Equatable {
+    public let records: [TranscriptRecord]
+    public let conversationCount: Int
+    public let sourceGeneration: UInt64
+    public let sourcesByConversationId: [String: ConversationSourceAttribution]
+    public let calibrationEligibleRecords: [TranscriptRecord]
+
+    public init(
+        records: [TranscriptRecord],
+        conversationCount: Int,
+        sourceGeneration: UInt64,
+        sourcesByConversationId: [String: ConversationSourceAttribution],
+        calibrationEligibleRecords: [TranscriptRecord]
+    ) {
+        self.records = records
+        self.conversationCount = conversationCount
+        self.sourceGeneration = sourceGeneration
+        self.sourcesByConversationId = sourcesByConversationId
+        self.calibrationEligibleRecords = calibrationEligibleRecords
     }
 }
 
 /// Incremental file-cursor index over Antigravity `brain/<id>/.system_generated/logs/transcript.jsonl` sources
-/// (desktop `~/.gemini/antigravity/brain` and CLI `~/.gemini/antigravity-cli/brain`).
+/// (desktop `~/.gemini/antigravity/brain`, CLI `~/.gemini/antigravity-cli/brain`, and confirmed external sources).
 public final class TranscriptIndex: Sendable {
     private static let headFingerprintCap = 256
     private static let maxConsecutiveDBFailures = 3
 
-    private struct SourceEntry: Sendable {
+    private struct SourceEntry: Sendable, Equatable {
         let brainDirectory: URL
+        let canonicalBrainPrefix: String
+        let sourceId: String
+        let sourceKind: TranscriptSourceKind
+        let displayLabel: String?
+        let includeInQuotaCalibration: Bool
         let telemetryReader: ConversationTelemetryReader?
+
+        static func == (lhs: SourceEntry, rhs: SourceEntry) -> Bool {
+            lhs.canonicalBrainPrefix == rhs.canonicalBrainPrefix
+                && lhs.sourceId == rhs.sourceId
+                && lhs.sourceKind == rhs.sourceKind
+                && lhs.displayLabel == rhs.displayLabel
+                && lhs.includeInQuotaCalibration == rhs.includeInQuotaCalibration
+                && lhs.telemetryReader?.conversationsDirectory.standardizedFileURL.path == rhs.telemetryReader?.conversationsDirectory.standardizedFileURL.path
+        }
+    }
+
+    private struct SourceRegistryState: Sendable {
+        var generation: UInt64 = 1
+        var entries: [SourceEntry]
     }
 
     private struct FileCursor: Sendable {
@@ -198,43 +254,45 @@ public final class TranscriptIndex: Sendable {
         var cursors: [String: FileCursor] = [:]
         var hasSeededLedger = false
         var evidenceRevision = 0
+        var lastActiveGeneration: UInt64 = 1
     }
 
-    private let sources: [SourceEntry]
+    private let sourceRegistry: Mutex<SourceRegistryState>
     private let parser: TranscriptParser
     private let ledger: UsageLedger?
+    private let attributionStore: SourceAttributionStore?
     private let pricing: PricingCatalog
     private let state = Mutex<State>(State())
     private let refreshLock = Mutex<Void>(())
 
+    public var sourceGeneration: UInt64 {
+        sourceRegistry.withLock { $0.generation }
+    }
+
     public var brainDirectories: [URL] {
-        sources.map(\.brainDirectory)
+        sourceRegistry.withLock { $0.entries.map(\.brainDirectory) }
     }
 
     public init(
         sources: [TranscriptSource],
         parser: TranscriptParser = TranscriptParser(),
         ledgerURL: URL? = nil,
+        attributionURL: URL? = nil,
         pricing: PricingCatalog = .default
     ) {
-        var deduped: [SourceEntry] = []
-        var seenPaths = Set<String>()
-        for src in sources {
-            let key = src.brainDirectory.standardizedFileURL.path
-            guard !seenPaths.contains(key) else { continue }
-            seenPaths.insert(key)
-            deduped.append(
-                SourceEntry(
-                    brainDirectory: src.brainDirectory,
-                    telemetryReader: src.conversationsDirectory.map {
-                        ConversationTelemetryReader(conversationsDirectory: $0)
-                    }
-                )
-            )
-        }
-        self.sources = deduped
+        let deduped = Self.buildEntries(from: sources)
+        self.sourceRegistry = Mutex(SourceRegistryState(generation: 1, entries: deduped))
         self.parser = parser
         self.ledger = ledgerURL.map { UsageLedger(fileURL: $0) }
+        if let attributionURL {
+            self.attributionStore = SourceAttributionStore(fileURL: attributionURL)
+        } else if let ledgerURL {
+            let sibling = ledgerURL.deletingLastPathComponent()
+                .appendingPathComponent("usage-monitor-attribution-v1.json", isDirectory: false)
+            self.attributionStore = SourceAttributionStore(fileURL: sibling)
+        } else {
+            self.attributionStore = nil
+        }
         self.pricing = pricing
     }
 
@@ -243,6 +301,7 @@ public final class TranscriptIndex: Sendable {
         parser: TranscriptParser = TranscriptParser(),
         ledgerURL: URL? = nil,
         conversationsDirectory: URL? = nil,
+        attributionURL: URL? = nil,
         pricing: PricingCatalog = .default
     ) {
         let resolvedConversationsDir: URL?
@@ -257,8 +316,49 @@ public final class TranscriptIndex: Sendable {
             sources: [TranscriptSource(brainDirectory: brainDirectory, conversationsDirectory: resolvedConversationsDir)],
             parser: parser,
             ledgerURL: ledgerURL,
+            attributionURL: attributionURL,
             pricing: pricing
         )
+    }
+
+    private static func buildEntries(from sources: [TranscriptSource]) -> [SourceEntry] {
+        var deduped: [SourceEntry] = []
+        var seenPaths = Set<String>()
+        for src in sources {
+            let rawPath = src.brainDirectory.standardizedFileURL.path
+            let canonical = PathSafety.canonicalSystemPrefixPath(rawPath) ?? rawPath
+            guard !seenPaths.contains(canonical) else { continue }
+            seenPaths.insert(canonical)
+            deduped.append(
+                SourceEntry(
+                    brainDirectory: src.brainDirectory,
+                    canonicalBrainPrefix: canonical,
+                    sourceId: src.sourceId,
+                    sourceKind: src.sourceKind,
+                    displayLabel: src.displayLabel,
+                    includeInQuotaCalibration: src.includeInQuotaCalibration,
+                    telemetryReader: src.conversationsDirectory.map {
+                        ConversationTelemetryReader(conversationsDirectory: $0)
+                    }
+                )
+            )
+        }
+        return deduped
+    }
+
+    /// Atomically updates active transcript sources without blocking on an in-flight disk scan.
+    /// Increments `sourceGeneration` so concurrent refreshes abort before mutating persisted ledgers.
+    @discardableResult
+    public func updateSources(_ newSources: [TranscriptSource]) -> UInt64 {
+        let nextEntries = Self.buildEntries(from: newSources)
+        return sourceRegistry.withLock { reg in
+            if reg.entries == nextEntries {
+                return reg.generation
+            }
+            reg.entries = nextEntries
+            reg.generation &+= 1
+            return reg.generation
+        }
     }
 
     public static var defaultBrainDirectory: URL {
@@ -275,67 +375,107 @@ public final class TranscriptIndex: Sendable {
         [
             TranscriptSource(
                 brainDirectory: defaultBrainDirectory,
-                conversationsDirectory: ConversationTelemetryReader.defaultDesktopConversationsDirectory
+                conversationsDirectory: ConversationTelemetryReader.defaultDesktopConversationsDirectory,
+                sourceId: "desktop",
+                sourceKind: .desktop,
+                displayLabel: nil,
+                includeInQuotaCalibration: true
             ),
             TranscriptSource(
                 brainDirectory: defaultCLIBrainDirectory,
-                conversationsDirectory: ConversationTelemetryReader.defaultCLIConversationsDirectory
+                conversationsDirectory: ConversationTelemetryReader.defaultCLIConversationsDirectory,
+                sourceId: "cli",
+                sourceKind: .cli,
+                displayLabel: nil,
+                includeInQuotaCalibration: true
             ),
         ]
     }
 
-    /// Synchronously flushes any pending buffered ledger writes to disk.
+    /// Synchronously flushes any pending buffered ledger and attribution writes to disk.
     public func flushLedger() {
         ledger?.flush()
+        attributionStore?.flush()
     }
 
     /// Scans all configured brain directories incrementally and returns all parsed records + unique conversation count.
     public func refresh() -> (records: [TranscriptRecord], conversationCount: Int) {
+        for _ in 0..<2 {
+            if let detailed = refreshDetailed() {
+                return (detailed.records, detailed.conversationCount)
+            }
+        }
+        if let ledger {
+            return ledger.mergeAndPersist(liveByConversation: [:])
+        }
+        return ([], 0)
+    }
+
+    /// Serialized, generation-guarded scan across active sources.
+    /// Returns `nil` when `expectedSourceGeneration` mismatches or `updateSources(_:)` mutates sources mid-scan.
+    public func refreshDetailed(expectedSourceGeneration: UInt64? = nil, now: Date = Date()) -> TranscriptRefreshOutcome? {
         refreshLock.withLock { _ in
+            let regSnapshot = sourceRegistry.withLock { $0 }
+            let activeGen = regSnapshot.generation
+            let activeSources = regSnapshot.entries
+            if let expectedSourceGeneration, expectedSourceGeneration != activeGen {
+                return nil
+            }
+
             let initialSnapshot = state.withLock { $0 }
             var cursors = initialSnapshot.cursors
             let hasSeededLedger = initialSnapshot.hasSeededLedger
             var evidenceChanged = false
+            if initialSnapshot.lastActiveGeneration != activeGen {
+                let validPrefixes = activeSources.map { $0.canonicalBrainPrefix.hasSuffix("/") ? $0.canonicalBrainPrefix : $0.canonicalBrainPrefix + "/" }
+                let countBefore = cursors.count
+                cursors = cursors.filter { path, _ in
+                    validPrefixes.contains { path.hasPrefix($0) }
+                }
+                if cursors.count != countBefore {
+                    evidenceChanged = true
+                }
+            }
 
-            let fm = FileManager.default
             var anyReadableSource = false
             var activePaths = Set<String>()
-            var activeEntries: [(path: String, conversationId: String)] = []
+            var activeEntries: [(path: String, conversationId: String, source: SourceEntry)] = []
             var allRecords: [TranscriptRecord] = []
             var changedByConversation: [String: [TranscriptRecord]] = [:]
             var conversationIds = Set<String>()
             var pendingDBChecks: [(sourceIdx: Int, path: String, conversationId: String, currentSig: String, forceCheck: Bool)] = []
             var changedPaths = Set<String>()
 
-            for (sourceIdx, source) in sources.enumerated() {
-                guard let conversationDirs = try? fm.contentsOfDirectory(
-                    at: source.brainDirectory,
-                    includingPropertiesForKeys: [.isDirectoryKey],
-                    options: [.skipsHiddenFiles]
-                ) else {
+            for (sourceIdx, source) in activeSources.enumerated() {
+                guard case .opened(let brainFD) = PathSafety.openDirectoryNoFollow(atPath: source.canonicalBrainPrefix) else {
                     continue
                 }
+                defer { _ = Darwin.close(brainFD) }
                 anyReadableSource = true
 
-                for dir in conversationDirs {
-                    let transcriptURL = dir
-                        .appendingPathComponent(".system_generated", isDirectory: true)
-                        .appendingPathComponent("logs", isDirectory: true)
-                        .appendingPathComponent("transcript.jsonl", isDirectory: false)
-                    let path = transcriptURL.path
-
-                    // Open with O_NOFOLLOW and verify S_IFREG via fstat on the open descriptor
-                    // to eliminate symlink/FIFO TOCTOU races.
-                    let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-                    guard fd >= 0 else { continue }
+                let convNames = Self.listChildNames(dirFD: brainFD)
+                for conversationId in convNames {
+                    if conversationId.hasPrefix(".") { continue }
+                    guard let convFD = PathSafety.openChildDirectoryNoFollow(parentFD: brainFD, name: conversationId) else {
+                        continue
+                    }
+                    defer { _ = Darwin.close(convFD) }
+                    guard let sysFD = PathSafety.openChildDirectoryNoFollow(parentFD: convFD, name: ".system_generated") else {
+                        continue
+                    }
+                    defer { _ = Darwin.close(sysFD) }
+                    guard let logsFD = PathSafety.openChildDirectoryNoFollow(parentFD: sysFD, name: "logs") else {
+                        continue
+                    }
+                    defer { _ = Darwin.close(logsFD) }
+                    guard let (fd, st) = PathSafety.openChildRegularFileNoFollow(parentFD: logsFD, name: "transcript.jsonl") else {
+                        continue
+                    }
                     defer { _ = Darwin.close(fd) }
 
-                    var st = stat()
-                    guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
-
-                    let conversationId = dir.lastPathComponent
+                    let path = source.canonicalBrainPrefix + "/" + conversationId + "/.system_generated/logs/transcript.jsonl"
                     if activePaths.insert(path).inserted {
-                        activeEntries.append((path: path, conversationId: conversationId))
+                        activeEntries.append((path: path, conversationId: conversationId, source: source))
                     }
 
                     let inode = UInt64(st.st_ino)
@@ -506,15 +646,47 @@ public final class TranscriptIndex: Sendable {
                 }
             }
 
+            // Guard against concurrent updateSources(_:) arriving mid-scan before mutating state or ledger.
+            let latestGen = sourceRegistry.withLock { $0.generation }
+            if latestGen != activeGen {
+                return nil
+            }
+
             if !anyReadableSource {
                 state.withLock { s in
                     if !s.cursors.isEmpty { s.evidenceRevision += 1 }
                     s.cursors.removeAll()
+                    s.lastActiveGeneration = activeGen
                 }
+                let persistedAttribution = attributionStore?.snapshot(now: now) ?? [:]
+                let resolvedAttribution = Self.resolveAttributionLabels(persistedAttribution, activeSources: activeSources)
                 if let ledger {
-                    return ledger.mergeAndPersist(liveByConversation: [:])
+                    let merged = ledger.mergeAndPersist(liveByConversation: [:], now: now)
+                    let visible = Self.filterVisibleRecordsAndAttribution(
+                        merged.records,
+                        attributionByConversation: resolvedAttribution,
+                        activeSources: activeSources
+                    )
+                    let calRecords = Self.filterCalibrationEligibleRecords(
+                        visible.records,
+                        attributionByConversation: visible.attribution,
+                        activeSources: activeSources
+                    )
+                    return TranscriptRefreshOutcome(
+                        records: visible.records,
+                        conversationCount: visible.conversationCount,
+                        sourceGeneration: activeGen,
+                        sourcesByConversationId: visible.attribution,
+                        calibrationEligibleRecords: calRecords
+                    )
                 }
-                return ([], 0)
+                return TranscriptRefreshOutcome(
+                    records: [],
+                    conversationCount: 0,
+                    sourceGeneration: activeGen,
+                    sourcesByConversationId: resolvedAttribution,
+                    calibrationEligibleRecords: []
+                )
             }
 
             // Read changed/cold conversation DBs in parallel when >= 4 conversations need enrichment.
@@ -523,7 +695,7 @@ public final class TranscriptIndex: Sendable {
                 if pendingDBChecks.count >= 4 {
                     let box = Mutex<[ConversationDBReadResult]>(Array(repeating: .transientFailure, count: pendingDBChecks.count))
                     let jobs = pendingDBChecks
-                    let sourceEntries = sources
+                    let sourceEntries = activeSources
                     DispatchQueue.concurrentPerform(iterations: jobs.count) { idx in
                         let job = jobs[idx]
                         let res = sourceEntries[job.sourceIdx].telemetryReader?.readGenMetadata(for: job.conversationId)
@@ -533,7 +705,7 @@ public final class TranscriptIndex: Sendable {
                     dbResults = box.withLock { $0 }
                 } else {
                     dbResults = pendingDBChecks.map { job in
-                        sources[job.sourceIdx].telemetryReader?.readGenMetadata(for: job.conversationId)
+                        activeSources[job.sourceIdx].telemetryReader?.readGenMetadata(for: job.conversationId)
                             ?? .missing(signature: "missing")
                     }
                 }
@@ -576,8 +748,6 @@ public final class TranscriptIndex: Sendable {
                         }
                         cursors[job.path] = cursor
                     case .transientFailure:
-                        // Bounded retry per signature: after N consecutive failures on the same signature,
-                        // park on this signature until the DB or -wal actually changes to avoid hot-looping corrupt DBs.
                         if cursor.lastFailedDBSignature == job.currentSig {
                             cursor.dbFailureCount += 1
                         } else {
@@ -592,6 +762,11 @@ public final class TranscriptIndex: Sendable {
                 }
             }
 
+            // Second generation guard immediately before persisting to ledger & attribution stores.
+            if sourceRegistry.withLock({ $0.generation }) != activeGen {
+                return nil
+            }
+
             // Prune removed files from live cursor cache (persisted ledger retains their numeric history).
             for key in cursors.keys where !activePaths.contains(key) {
                 if let removed = cursors.removeValue(forKey: key), !removed.evidenceByKey.isEmpty {
@@ -599,8 +774,8 @@ public final class TranscriptIndex: Sendable {
                 }
             }
 
-            // Deterministic per-conversation winner selection when multiple sources ever hold the same ID.
-            var winnerByConversation: [String: (path: String, records: [TranscriptRecord], anyChanged: Bool)] = [:]
+            // Deterministic per-conversation winner selection when multiple sources hold the same ID.
+            var winnerByConversation: [String: (path: String, records: [TranscriptRecord], anyChanged: Bool, source: SourceEntry)] = [:]
             var winnerOrder: [String] = []
             for entry in activeEntries {
                 guard let cursor = cursors[entry.path], !cursor.records.isEmpty else { continue }
@@ -609,19 +784,25 @@ public final class TranscriptIndex: Sendable {
                 if let existing = winnerByConversation[cid] {
                     let combinedChanged = existing.anyChanged || isChanged
                     if Self.shouldPreferRecords(cursor.records, over: existing.records) {
-                        winnerByConversation[cid] = (path: entry.path, records: cursor.records, anyChanged: combinedChanged)
+                        winnerByConversation[cid] = (path: entry.path, records: cursor.records, anyChanged: combinedChanged, source: entry.source)
                     } else if combinedChanged != existing.anyChanged {
-                        winnerByConversation[cid] = (path: existing.path, records: existing.records, anyChanged: combinedChanged)
+                        winnerByConversation[cid] = (path: existing.path, records: existing.records, anyChanged: combinedChanged, source: existing.source)
                     }
                 } else {
-                    winnerByConversation[cid] = (path: entry.path, records: cursor.records, anyChanged: isChanged)
+                    winnerByConversation[cid] = (path: entry.path, records: cursor.records, anyChanged: isChanged, source: entry.source)
                     winnerOrder.append(cid)
                 }
             }
 
+            var liveAttribution: [String: ConversationSourceAttribution] = [:]
             for cid in winnerOrder {
                 guard let winner = winnerByConversation[cid] else { continue }
                 conversationIds.insert(cid)
+                liveAttribution[cid] = ConversationSourceAttribution(
+                    sourceId: winner.source.sourceId,
+                    kind: winner.source.sourceKind,
+                    label: winner.source.displayLabel
+                )
                 if winner.anyChanged {
                     changedByConversation[cid] = winner.records
                 }
@@ -634,18 +815,160 @@ public final class TranscriptIndex: Sendable {
                 if evidenceChanged {
                     s.evidenceRevision += 1
                 }
+                s.lastActiveGeneration = activeGen
                 if ledger != nil {
                     s.hasSeededLedger = true
                 }
             }
 
+            let mergedAttribution = attributionStore?.mergeAndPersist(
+                updates: liveAttribution,
+                now: now,
+                forceFlush: forceInitialFlush
+            ) ?? liveAttribution
+            let resolvedAttribution = Self.resolveAttributionLabels(mergedAttribution, activeSources: activeSources)
+
             if let ledger {
-                return ledger.mergeAndPersist(
+                let merged = ledger.mergeAndPersist(
                     liveByConversation: changedByConversation,
+                    now: now,
                     forceFlush: forceInitialFlush
                 )
+                let visible = Self.filterVisibleRecordsAndAttribution(
+                    merged.records,
+                    attributionByConversation: resolvedAttribution,
+                    activeSources: activeSources
+                )
+                let calRecords = Self.filterCalibrationEligibleRecords(
+                    visible.records,
+                    attributionByConversation: visible.attribution,
+                    activeSources: activeSources
+                )
+                return TranscriptRefreshOutcome(
+                    records: visible.records,
+                    conversationCount: visible.conversationCount,
+                    sourceGeneration: activeGen,
+                    sourcesByConversationId: visible.attribution,
+                    calibrationEligibleRecords: calRecords
+                )
             }
-            return (allRecords, conversationIds.count)
+
+            let visible = Self.filterVisibleRecordsAndAttribution(
+                allRecords,
+                attributionByConversation: resolvedAttribution,
+                activeSources: activeSources
+            )
+            let calRecords = Self.filterCalibrationEligibleRecords(
+                visible.records,
+                attributionByConversation: visible.attribution,
+                activeSources: activeSources
+            )
+            return TranscriptRefreshOutcome(
+                records: visible.records,
+                conversationCount: visible.conversationCount,
+                sourceGeneration: activeGen,
+                sourcesByConversationId: visible.attribution,
+                calibrationEligibleRecords: calRecords
+            )
+        }
+    }
+
+    private static func listChildNames(dirFD: Int32) -> [String] {
+        let dupFD = Darwin.dup(dirFD)
+        guard dupFD >= 0 else { return [] }
+        guard let dir = Darwin.fdopendir(dupFD) else {
+            _ = Darwin.close(dupFD)
+            return []
+        }
+        defer { _ = Darwin.closedir(dir) }
+
+        var names: [String] = []
+        while let entry = Darwin.readdir(dir) {
+            let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { cStr in
+                    String(cString: cStr)
+                }
+            }
+            if name == "." || name == ".." || name.isEmpty { continue }
+            names.append(name)
+        }
+        return names
+    }
+
+    private static func resolveAttributionLabels(
+        _ map: [String: ConversationSourceAttribution],
+        activeSources: [SourceEntry]
+    ) -> [String: ConversationSourceAttribution] {
+        let activeById = Dictionary(
+            activeSources.map { ($0.sourceId, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var out: [String: ConversationSourceAttribution] = [:]
+        out.reserveCapacity(map.count)
+        for (cid, attr) in map {
+            if let live = activeById[attr.sourceId] {
+                out[cid] = ConversationSourceAttribution(
+                    sourceId: attr.sourceId,
+                    kind: live.sourceKind,
+                    label: live.displayLabel ?? attr.label
+                )
+            } else {
+                out[cid] = attr
+            }
+        }
+        return out
+    }
+
+    private static func filterVisibleRecordsAndAttribution(
+        _ records: [TranscriptRecord],
+        attributionByConversation: [String: ConversationSourceAttribution],
+        activeSources: [SourceEntry]
+    ) -> (records: [TranscriptRecord], conversationCount: Int, attribution: [String: ConversationSourceAttribution]) {
+        let enabledExternalIds = Set(
+            activeSources
+                .filter {
+                    $0.sourceKind == .external
+                        && PathSafety.isDirectoryPathSymlinkFreeAllowingMissing(atPath: $0.brainDirectory.path)
+                }
+                .map(\.sourceId)
+        )
+        var visibleRecords: [TranscriptRecord] = []
+        visibleRecords.reserveCapacity(records.count)
+        var visibleConvIds = Set<String>()
+
+        for rec in records {
+            if let attr = attributionByConversation[rec.conversationId],
+               attr.kind == .external,
+               !enabledExternalIds.contains(attr.sourceId) {
+                continue
+            }
+            visibleRecords.append(rec)
+            visibleConvIds.insert(rec.conversationId)
+        }
+
+        let visibleAttribution = attributionByConversation.filter { _, attr in
+            attr.kind != .external || enabledExternalIds.contains(attr.sourceId)
+        }
+        return (visibleRecords, visibleConvIds.count, visibleAttribution)
+    }
+
+    private static func filterCalibrationEligibleRecords(
+        _ records: [TranscriptRecord],
+        attributionByConversation: [String: ConversationSourceAttribution],
+        activeSources: [SourceEntry]
+    ) -> [TranscriptRecord] {
+        let calibrationAllowedIds = Set(activeSources.filter(\.includeInQuotaCalibration).map(\.sourceId))
+        return records.filter { rec in
+            guard let attr = attributionByConversation[rec.conversationId] else {
+                // Pre-upgrade archived records (created before attribution tracking existed) belong to default accounts.
+                return true
+            }
+            switch attr.kind {
+            case .desktop, .cli:
+                return true
+            case .external:
+                return calibrationAllowedIds.contains(attr.sourceId)
+            }
         }
     }
 

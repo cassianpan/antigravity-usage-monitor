@@ -169,10 +169,18 @@ This project strictly separates official quota from local analytics and never to
 | Data | Source | Scope |
 | :--- | :--- | :--- |
 | **Official Quota & Plan** | Official `agy` CLI `statusLine` JSON | 5-hour / weekly limits, reset timestamps, plan tier, account email |
-| **Local Usage Analytics** | `~/.gemini/antigravity/brain/**/transcript.jsonl` | Input / cache-read / output tokens, cache hit rate, model split, API-equivalent cost |
-| **Conversation Telemetry** | `~/.gemini/antigravity/conversations/<id>.db` (read-only `gen_metadata`) | Extracts numeric metrics and model enums only (`thinkingTokens`, `ttftMs`, `streamingMs`, child models); never reads prompts or message text; falls back cleanly to `transcript.jsonl` |
-| **Running Agents** | Local SQLite `conversation_summaries.db` (read-only) | Active top-level agent count, session titles, and nested subagent counts |
+| **Local Usage Analytics** | `~/.gemini/antigravity/brain/**/transcript.jsonl`, CLI logs, & confirmed external sources | Input / cache-read / output tokens, cache hit rate, model split, API-equivalent cost |
+| **Conversation Telemetry** | `<dataRoot>/conversations/<id>.db` (read-only `gen_metadata`) | Extracts numeric metrics and model enums only (`thinkingTokens`, `ttftMs`, `streamingMs`, child models); never reads prompts or message text; falls back cleanly to `transcript.jsonl` |
+| **Running Agents** | Local SQLite `conversation_summaries.db` (read-only) | Active top-level agent count, session titles, external source labels, and nested subagent counts |
 | **Network / Credentials** | **None** | Zero packet capture, zero undocumented HTTP endpoints, zero Keychain or OAuth token access |
+
+### External CLI & Agent Data Sources
+
+Third-party tools that launch `agy` with an isolated directory (such as **T3 Code** under `~/.t3/userdata/providers/antigravity/<hash>/antigravity-acp`, or processes with `--gemini-dir` / `--app-data-dir`) write transcripts outside the default desktop and CLI folders:
+
+- **Silent discovery & per-source opt-out (macOS App):** Detected harnesses and running isolated `agy` processes are added automatically without interrupting the panel. Open **Settings › Data** to disable, remove (suppressing future silent re-adds), rename, or manually add folders via a 4-state directory check. Disabling or removing a source immediately excludes its usage and sessions while keeping its backup in your local ledger.
+- **Cross-account quota calibration:** Confirmed external sources appear with source tags (e.g., `T3 Code`) across sessions and running agents while keeping weekly quota calibration disabled by default (`includeInQuotaCalibration: false`) so separate accounts do not skew your primary weekly pace estimate.
+- **Shared configuration & Plugin sync:** Confirmed entries live in `~/Library/Application Support/AntigravityUsageMonitor/usage-monitor-sources-v1.json` (`0600`) and hot-reload in the Antigravity MCP App plugin. On Windows, Linux, or standalone plugin setups, set `AUM_EXTRA_DATA_DIRS` (`;` separated on Windows, `:` on macOS/Linux) or configure `${PLUGIN_DATA}/usage-monitor-sources-v1.json`. All data paths reject symlinks segment-by-segment.
 
 **Disclaimer:** This is an unofficial, independent open-source utility provided "as is" under the MIT License. It does not extract, proxy, or reuse OAuth tokens, nor does it route any LLM requests on your behalf — official quota snapshots are produced locally by your own official `agy` CLI installation. Users remain responsible for complying with Google's Terms of Service when using any third-party utility alongside Antigravity.
 

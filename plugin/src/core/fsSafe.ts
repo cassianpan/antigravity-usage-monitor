@@ -25,13 +25,147 @@ export function isSymlink(filePath: string): boolean {
   }
 }
 
+export function normalizeDarwinSystemPrefix(
+  targetPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const normalized = path.posix.normalize(targetPath);
+  if (platform !== 'darwin' || process.platform !== 'darwin') return normalized;
+  for (const prefix of ['/var', '/tmp', '/etc']) {
+    if (normalized === prefix || normalized.startsWith(`${prefix}/`)) {
+      try {
+        const lst = fs.lstatSync(prefix);
+        if (lst.isSymbolicLink() && lst.uid === 0) {
+          return `/private${prefix}${normalized.slice(prefix.length)}`;
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return normalized;
+}
+
 /**
- * Opens a regular file read-only without following symlinks and validates via fstat.
- * Returns `{ fd, stat }` or `null` if missing, symlink, non-regular, or unreadable.
+ * Verifies that every ancestor segment (and optionally the target itself) is free of symlinks
+ * and Windows directory junctions. Allows Darwin root-owned `/var`, `/tmp`, `/etc` system links.
+ */
+export function isPathSymlinkFree(
+  targetPath: string,
+  options?: { platform?: NodeJS.Platform; allowMissing?: boolean },
+): boolean {
+  const platform = options?.platform ?? process.platform;
+  const allowMissing = options?.allowMissing ?? false;
+
+  if (platform === 'win32') {
+    const resolved = path.win32.resolve(targetPath);
+    const parsed = path.win32.parse(resolved);
+    if (!parsed.root) return false;
+    const rel = resolved.slice(parsed.root.length);
+    const parts = rel.split(/[\\/]+/).filter(Boolean);
+    let current = parsed.root;
+    for (const part of parts) {
+      current = path.win32.join(current, part);
+      try {
+        const lst = fs.lstatSync(current);
+        if (lst.isSymbolicLink()) return false;
+      } catch (err: unknown) {
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if (code === 'ENOENT' && allowMissing) return true;
+        return false;
+      }
+    }
+    return true;
+  }
+
+  const canonical = normalizeDarwinSystemPrefix(path.posix.resolve(targetPath));
+  const parts = canonical.split('/').filter(Boolean);
+  let current = '';
+  for (const part of parts) {
+    current += `/${part}`;
+    try {
+      const lst = fs.lstatSync(current);
+      if (lst.isSymbolicLink()) return false;
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === 'ENOENT' && allowMissing) return true;
+      return false;
+    }
+  }
+  return true;
+}
+
+export function isDirectorySymlinkFree(
+  dirPath: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (!isPathSymlinkFree(dirPath, { platform, allowMissing: false })) {
+    return false;
+  }
+  try {
+    const st = fs.lstatSync(dirPath);
+    return !st.isSymbolicLink() && st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Returns true only when `dirPath` does not exist on disk (`ENOENT`) and every existing
+ * ancestor segment is free of symlinks / directory junctions. Used to preserve archived
+ * usage visibility for temporarily unmounted/deleted enabled roots while refusing symlinks.
+ */
+export function isMissingDirectorySymlinkFree(
+  dirPath: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (!isPathSymlinkFree(dirPath, { platform, allowMissing: true })) {
+    return false;
+  }
+  try {
+    fs.lstatSync(dirPath);
+    return false;
+  } catch (err: unknown) {
+    return (err as NodeJS.ErrnoException | null)?.code === 'ENOENT';
+  }
+}
+
+export function isDatabasePathSymlinkFree(
+  dbPath: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (!isPathSymlinkFree(dbPath, { platform, allowMissing: false })) {
+    return false;
+  }
+  try {
+    const st = fs.lstatSync(dbPath);
+    if (st.isSymbolicLink() || !st.isFile()) return false;
+  } catch {
+    return false;
+  }
+  for (const suffix of ['-wal', '-shm']) {
+    const sidecar = `${dbPath}${suffix}`;
+    try {
+      const st = fs.lstatSync(sidecar);
+      if (st.isSymbolicLink() || !st.isFile()) return false;
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code !== 'ENOENT') return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Opens a regular file read-only without following symlinks (nor intermediate directory symlinks)
+ * and validates via fstat. Returns `{ fd, stat }` or `null`.
  */
 export function openRegularFileReadOnly(
   filePath: string,
 ): { fd: number; stat: fs.Stats } | null {
+  if (!isPathSymlinkFree(filePath, { allowMissing: false })) {
+    return null;
+  }
   try {
     const lst = fs.lstatSync(filePath);
     if (lst.isSymbolicLink() || !lst.isFile()) {

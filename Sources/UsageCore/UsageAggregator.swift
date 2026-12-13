@@ -252,7 +252,8 @@ public struct UsageAggregator: Sendable {
         calibratedFullWeekTokens: Int?,
         officialWeeklyUsedFraction: Double?,
         officialQuotaIsStale: Bool,
-        officialWeeklyResetElapsed: Bool
+        officialWeeklyResetElapsed: Bool,
+        calibrationWeekGeminiCostUSD: Double? = nil
     ) -> SpendProjection? {
         func safeTokens(_ raw: Double) -> Int {
             guard raw.isFinite else { return 0 }
@@ -270,7 +271,8 @@ public struct UsageAggregator: Sendable {
                u <= 1.0 {
                 remaining = max(0.0, (1.0 - u) * fullCost)
             } else {
-                let geminiSpent = summary.geminiCostUSD.isFinite ? max(0.0, summary.geminiCostUSD) : 0.0
+                let rawGeminiSpent = calibrationWeekGeminiCostUSD ?? summary.geminiCostUSD
+                let geminiSpent = rawGeminiSpent.isFinite ? max(0.0, rawGeminiSpent) : 0.0
                 remaining = max(0.0, fullCost - geminiSpent)
             }
             return SpendProjection(

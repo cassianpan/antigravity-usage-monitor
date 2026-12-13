@@ -42,6 +42,7 @@ import {
   renderLoading,
   resolveFocusedSession,
   renderOutputSpeedSection,
+  renderSessionSourceTag,
   renderSessionsTableBody,
   renderTipBubble,
   resolveBillingDaySelectSpec,
@@ -2657,4 +2658,92 @@ test('T4 routing anomaly UI: zero noise when ok, badges/filters/tips in wide & n
   assert.match(tipHtml, /疑似漂移/);
   assert.match(tipHtml, /会中切模型/);
   assert.doesNotMatch(tipHtml, /<script>/);
+});
+
+test('renders external source badge safely, filters sessions by sourceLabel, and shows external agent tooltip', () => {
+  const tagHtml = renderSessionSourceTag('external', true, 'T3 Code');
+  assert.match(tagHtml, /source-tag source-external/);
+  assert.match(tagHtml, /来源：T3 Code/);
+  assert.match(tagHtml, />T3 Code</);
+
+  const fallbackEn = renderSessionSourceTag('external', false, '');
+  assert.match(fallbackEn, /Source: External/);
+  assert.match(fallbackEn, />External</);
+
+  const xssTag = renderSessionSourceTag('external', true, '<img src=x onerror=alert(1)>');
+  assert.doesNotMatch(xssTag, /<img/);
+  assert.match(xssTag, /&lt;img src=x onerror=alert\(1\)&gt;/);
+
+  const extSession = {
+    conversationId: 'ext-1',
+    shortId: 'ext1',
+    title: 'Build Repo',
+    source: 'external' as const,
+    sourceLabel: 'T3 Code',
+    primaryModel: 'gemini-4-neon-high',
+    displayModel: 'Gemini 4 Neon',
+    estimatedCostUSD: 1.2,
+    cacheSavingsUSD: 0.2,
+    uncachedInputTokens: 2000,
+    cacheReadTokens: 0,
+    outputTokens: 300,
+    totalTokens: 2300,
+    cacheHitRate: 0,
+    turnCount: 2,
+    lastUpdatedAt: '2026-12-01T09:50:00.000Z',
+    isRunning: true,
+    subagentCount: 0,
+  };
+
+  const payload = makePayload({
+    runningAgents: {
+      available: true,
+      totalCount: 3,
+      desktopCount: 1,
+      cliCount: 1,
+      externalCount: 1,
+      externalLabels: ['T3 Code'],
+    },
+    activeSession: extSession,
+    sessions: [
+      {
+        conversationId: 'desk-1',
+        shortId: 'desk1',
+        title: 'Desktop Chat',
+        source: 'desktop',
+        primaryModel: 'gemini-4-neon-high',
+        displayModel: 'Gemini 4 Neon',
+        estimatedCostUSD: 0.5,
+        cacheSavingsUSD: 0.1,
+        uncachedInputTokens: 1000,
+        cacheReadTokens: 0,
+        outputTokens: 200,
+        totalTokens: 1200,
+        cacheHitRate: 0,
+        turnCount: 1,
+        lastUpdatedAt: '2026-12-01T09:00:00.000Z',
+        isRunning: false,
+        subagentCount: 0,
+      },
+      extSession,
+    ],
+  });
+
+  const filteredByLabel = filterSessions(payload, 't3 code');
+  assert.equal(filteredByLabel.length, 1);
+  assert.equal(filteredByLabel[0]?.conversationId, 'ext-1');
+
+  const filteredByZh = filterSessions(payload, '外部');
+  assert.equal(filteredByZh.length, 1);
+  assert.equal(filteredByZh[0]?.conversationId, 'ext-1');
+
+  const dashHtml = renderDashboard(payload, createInitialUIState());
+  assert.match(dashHtml, /source-tag source-external/);
+  assert.match(dashHtml, /T3 Code/);
+  assert.match(dashHtml, /桌面端 1 · CLI 1 · T3 Code 1/);
+
+  const tableRes = renderSessionsTableBody(payload, 't3 code');
+  assert.match(tableRes.tbodyHtml, /source-tag source-external/);
+  assert.match(tableRes.tbodyHtml, />T3 Code</);
+
 });
