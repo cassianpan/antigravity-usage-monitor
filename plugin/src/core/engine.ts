@@ -37,7 +37,7 @@ import {
 } from './sourceAttribution.ts';
 import { TranscriptIndex, type TranscriptSourceConfig } from './transcript.ts';
 
-export const PLUGIN_VERSION = '0.5.1';
+export const PLUGIN_VERSION = '0.6.0';
 
 function readLegacyCalibrationPriorCostUSD(
   calibrationPath: string | null,

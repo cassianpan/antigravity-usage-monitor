@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-13
+
+### Added
+
+- **Silent discovery & per-source controls for external isolated `agy` data directories (#21 / #22)**
+  - Automatically discovers T3 Code (`~/.t3/userdata/providers/antigravity/*/antigravity-acp`) and running `agy` processes configured with `--gemini-dir` / `--app-data-dir`, silently registering discovered roots as enabled (with weekly quota calibration excluded by default) and migrating any legacy pending entries cleanly on load.
+  - Reworks **Settings › Data › Data Sources** into a unified grouped list with one-click scanning, hidden-directory folder picker, bounded 4-depth / 300-directory preflight inspection, inline rename, per-source enable/remove switches (`ignoredPaths` suppresses automatic rediscovery), and per-source quota calibration toggles.
+  - Disabling or removing an external source immediately excludes its sessions, spend, and calibration contribution from active views while preserving historical records in `UsageLedger` v1 and `usage-monitor-attribution-v1.json` (retaining legacy UUID source IDs and `retiredIdsByPath` so re-enabling or re-adding restores history cleanly).
+  - Antigravity Plugin hot-reloads `usage-monitor-sources-v1.json` alongside `AUM_EXTRA_DATA_DIRS`, renders concrete source labels/filters, migrates archived aliases (`retiredIdsByPath`, env/config transitions, Darwin `/private/{var,tmp,etc}`), distinguishes safely missing directories from symlink replacements, and enforces symlink-free filesystem & SQLite access.
+- **Dual-end model routing anomaly & suspected drift detection (#20 / #23)**
+  - Implements deterministic hard-anomaly detection (same-turn model field conflicts, explicit zero thinking tokens on reasoning models, and brief 1–2 turn downgrade dips followed by recovery) and multi-turn personal-baseline drift detection (consecutive low-thinking turns with effective output speed or TTFT anomalies against a trailing 30-day same-model baseline) using read-only in-memory telemetry sidecars without altering `UsageLedger` v1.
+  - Neutral mid-session manual model switches remain unflagged; the macOS menu bar stays clutter-free during normal usage and surfaces compact header pills, hover evidence, and deduplicated notifications for hard anomalies (toggleable in **Settings › General**).
+  - Antigravity Plugin exposes per-turn routing tags, anomaly filters, and baseline comparison tooltips, bumping the MCP App resource URI to `dashboard-v13.html` (retaining `dashboard-v12.html` and earlier compatibility) with a `< 500 KB` bundle guard.
+
 ## [0.5.1] - 2026-12-13
 
 ### Fixed
