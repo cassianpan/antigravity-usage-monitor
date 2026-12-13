@@ -7,6 +7,14 @@
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-13
+
+### 修复
+
+- **消除 Plan Mode 与用户手动切换导致的短时低档回切误报（#24）**
+  - 从 `transcript.jsonl` 提取非持久化切换边界信号（`USER_INPUT` / `USER_EXPLICIT` 与 `enter_plan_mode` / `exit_plan_mode`，兼容无 token 工具行、状态顺序变化与 `CHECKPOINT` 记账行），绝不读取正文，保持 `UsageLedger` v1 schema 与纯 DB 证据旁表不变。
+  - 仅当 1–2 轮短时回切 `A → B → A` 的切入与切回两端均具备明确的用户输入或 Plan Mode 工具边界时，将事件降级为中性 `model_switch`；无边界/单边缺失的静默降级，以及同轮模型冲突、思考归零和疑似漂移检测在 Swift 与插件双端均保持原判。
+
 ## [0.6.0] - 2026-12-13
 
 ### 新增

@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-13
+
+### Fixed
+
+- **Suppress false routing-anomaly alerts on intentional Plan Mode and user-triggered short switches (#24)**
+  - Extracts non-persisted `TurnSwitchSignal` markers (`USER_INPUT` / `USER_EXPLICIT`, `enter_plan_mode`, and `exit_plan_mode`, including tool-only transcript entries, ordered mode transitions, and `CHECKPOINT` accounting records) from `transcript.jsonl` without reading prompts or altering `UsageLedger` v1 or DB-only `evidenceByConversationId`.
+  - Downgrades brief 1–2 turn `A → B → A` transitions (`transient_downgrade_dip`) to neutral `model_switch` when both entry and exit boundaries are explained intentionally, while keeping single-sided/silent downgrades, `model_field_mismatch`, `thinking_dropped`, and `telemetry_drift` intact across both Swift and Antigravity Plugin.
+
 ## [0.6.0] - 2026-12-13
 
 ### Added
