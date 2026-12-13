@@ -23,6 +23,70 @@ export type BillingDaySource = 'mac_app' | 'plugin';
 
 export type SessionSource = 'desktop' | 'cli';
 
+export type ThinkingAccountingState = 'positive' | 'explicit_zero' | 'unknown';
+
+export type TelemetryMatchConfidence = 'exact_unique' | 'ambiguous' | 'unmatched';
+
+export interface TurnTelemetryEvidence {
+  dbRowIdx?: number;
+  matchConfidence: TelemetryMatchConfidence;
+  nominalModel: string;
+  thinkingState: ThinkingAccountingState;
+  thinkingTokens?: number;
+  chatModelEnum?: number;
+  usageModelEnum?: number;
+  executionModelEnum?: number;
+  rawModelId?: string;
+  displayModelName?: string;
+}
+
+export type RoutingEventSeverity = 'hard' | 'suspected' | 'switch';
+
+export type RoutingEventKind =
+  | 'model_field_mismatch'
+  | 'thinking_dropped'
+  | 'transient_downgrade_dip'
+  | 'telemetry_drift'
+  | 'model_switch';
+
+export interface RoutingEvent {
+  severity: RoutingEventSeverity;
+  kind: RoutingEventKind;
+  /** 1-based chronological turn index where this event starts/triggers. */
+  turnIndex: number;
+  /** All 1-based turn indices covered by this event (e.g. dip or drift run). */
+  affectedTurns: number[];
+  /** Stable anchor timestamp (ms) of the triggering turn (used for notification dedup). */
+  anchorTimestampMs: number;
+  /** Stable canonical model key for dedup & baseline display. */
+  modelKey: string;
+  summaryZh: string;
+  summaryEn: string;
+  detailZh?: string;
+  detailEn?: string;
+  withCacheCliff?: boolean;
+}
+
+export interface SessionRoutingHealth {
+  status: 'ok' | 'suspected' | 'hard';
+  hardCount: number;
+  suspectedCount: number;
+  switchCount: number;
+  latestAnomaly?: RoutingEvent;
+  /** Monotonic signature incorporating DB evidence + baseline revision for UI cache invalidation. */
+  evidenceRevision: string;
+}
+
+export interface DashboardRoutingSummary {
+  status: 'ok' | 'suspected' | 'hard';
+  hardCount: number;
+  suspectedCount: number;
+  affectedSessionCount: number;
+  latestSessionId?: string;
+  latestSessionTitle?: string;
+  latestAnomaly?: RoutingEvent;
+}
+
 export interface Preferences {
   language: Language;
   currency: Currency;
@@ -216,6 +280,7 @@ export interface SessionRequestItem {
   isPeakCost: boolean;
   compactionFromTokens?: number;
   compactionToTokens?: number;
+  routingEvent?: RoutingEvent;
 }
 
 export interface SessionRequestsPayload {
@@ -227,6 +292,7 @@ export interface SessionRequestsPayload {
   estimatedCostUSD: number;
   compactionCount: number;
   peakTurnIndex: number | null;
+  routingSummary?: SessionRoutingHealth;
   requests: SessionRequestItem[];
 }
 
@@ -256,6 +322,7 @@ export interface SessionChildItem {
   outputSpeed?: SessionOutputSpeed | null;
   contextSummary?: SessionContextSummary;
   peakRequest?: SessionPeakRequestSummary;
+  routingHealth?: SessionRoutingHealth;
 }
 
 export interface SessionUsageItem {
@@ -297,6 +364,7 @@ export interface SessionUsageItem {
   childPrimaryModel?: string;
   childPrimaryDisplayModel?: string;
   hasModelDrift?: boolean;
+  routingHealth?: SessionRoutingHealth;
 }
 
 export interface RunningAgentsPayload {
@@ -326,6 +394,8 @@ export interface DashboardPayload {
   activeSession: SessionUsageItem | null;
   sessions: SessionUsageItem[];
   runningAgents: RunningAgentsPayload;
+  routingSummary?: DashboardRoutingSummary;
+  baselineRevision?: string;
 }
 
 export interface TranscriptRecord {

@@ -14,6 +14,8 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
     @ObservationIgnored private var sentKeysOrder: [String]
     @ObservationIgnored private var sentKeysSet: Set<String>
     @ObservationIgnored private let sentKeysStorageKey = "notifications.sentKeys"
+    @ObservationIgnored private var routingSentAtByKey: [String: TimeInterval]
+    @ObservationIgnored private let routingSentAtStorageKey = "notifications.routingSentAt"
 
     private override init() {
         let saved = defaults.stringArray(forKey: sentKeysStorageKey) ?? []
@@ -26,6 +28,11 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
         }
         self.sentKeysOrder = dedupedOrder
         self.sentKeysSet = dedupedSet
+        if let rawRouting = defaults.dictionary(forKey: routingSentAtStorageKey) as? [String: Double] {
+            self.routingSentAtByKey = rawRouting
+        } else {
+            self.routingSentAtByKey = [:]
+        }
         super.init()
 
         if hasBundleIdentifier {
@@ -144,6 +151,25 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
                     )
                 }
             }
+        }
+
+        let routingEval = RoutingAlertEvaluator.evaluate(
+            candidates: local.hardRoutingAlertCandidates,
+            sentAtByKey: routingSentAtByKey,
+            enabled: preferences.enableRoutingAlerts,
+            enabledWatermarkEpoch: preferences.routingAlertsEnabledAt,
+            now: Date()
+        )
+        if routingEval.updatedSentAtByKey != routingSentAtByKey {
+            routingSentAtByKey = routingEval.updatedSentAtByKey
+            defaults.set(routingSentAtByKey, forKey: routingSentAtStorageKey)
+        }
+        for item in routingEval.toSend {
+            post(
+                id: item.dedupKey,
+                title: zh ? item.notificationTitleZh : item.notificationTitleEn,
+                body: zh ? item.notificationBodyZh : item.notificationBodyEn
+            )
         }
     }
 

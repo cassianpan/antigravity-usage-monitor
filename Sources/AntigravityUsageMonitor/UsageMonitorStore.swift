@@ -415,7 +415,20 @@ final class UsageMonitorStore {
                 let snapshot = evaluator.loadSnapshot(from: installer.snapshotURL)
                 let official = evaluator.evaluate(snapshot: snapshot, now: now)
                 let scan = index.refresh()
+                let evidenceSnap = index.telemetryEvidenceSnapshot()
                 let topology = agentDetector.loadTopology(brainDirectories: index.brainDirectories)
+                let procs = ProcessMonitor.detectRunningProcesses(excluding: selfPid)
+                let desktopAlive = procs.contains { $0.name == "Antigravity" }
+                let cliAlive = procs.contains { $0.name == "agy CLI" }
+                let agents = agentDetector.detect(
+                    desktopProcessAlive: desktopAlive,
+                    cliProcessAlive: cliAlive,
+                    now: now
+                )
+                var conversationTitles: [String: String] = [:]
+                for agent in agents.allAgents where !agent.title.isEmpty {
+                    conversationTitles[agent.id] = agent.title
+                }
                 let local = agg.aggregate(
                     records: scan.records,
                     conversationCount: scan.conversationCount,
@@ -423,14 +436,18 @@ final class UsageMonitorStore {
                     officialFiveHourResetTime: official.primaryFiveHour?.resetTime,
                     officialWeeklyResetTime: official.primaryWeekly?.resetTime,
                     billingDay: billingDay,
-                    topology: topology
+                    topology: topology,
+                    evidenceByConversationId: evidenceSnap.byConversationId,
+                    evidenceRevision: evidenceSnap.revision,
+                    conversationTitles: conversationTitles
                 )
                 let toolActivity = index.toolActivitySnapshot(now: now)
                 let activities = agg.buildSessionActivities(
                     records: scan.records,
                     topology: topology,
                     toolActivityByConversation: toolActivity,
-                    now: now
+                    now: now,
+                    sessionRoutingHealth: local.sessionRoutingHealth
                 )
                 let weeklyEstimate: QuotaCapacityEstimate? = {
                     guard let weekly = official.primaryWeekly, !weekly.isResetElapsed else {
@@ -453,7 +470,8 @@ final class UsageMonitorStore {
                         conversationCount: scan.conversationCount,
                         now: cutoff,
                         officialWeeklyResetTime: weekly.resetTime,
-                        billingDay: billingDay
+                        billingDay: billingDay,
+                        includeRoutingAnalysis: false
                     ).week
                     return estimator.observeAndEstimateWeekly(
                         accountKey: official.email ?? "default",
@@ -469,14 +487,6 @@ final class UsageMonitorStore {
                         planTier: official.planTier
                     )
                 }()
-                let procs = ProcessMonitor.detectRunningProcesses(excluding: selfPid)
-                let desktopAlive = procs.contains { $0.name == "Antigravity" }
-                let cliAlive = procs.contains { $0.name == "agy CLI" }
-                let agents = agentDetector.detect(
-                    desktopProcessAlive: desktopAlive,
-                    cliProcessAlive: cliAlive,
-                    now: now
-                )
                 return RefreshPayload(
                     refreshGeneration: targetRefreshGen,
                     agentGeneration: targetAgentGen,

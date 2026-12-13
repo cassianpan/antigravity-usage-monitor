@@ -101,7 +101,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         DispatchQueue.global(qos: .utility).async {
             SilentCLISyncer.sweepOrphanedProbes()
         }
-        if preferences.enableUsageAlerts || preferences.enableBillingReminders {
+        if preferences.enableUsageAlerts || preferences.enableBillingReminders || preferences.enableRoutingAlerts {
             NotificationManager.shared.requestPermissionIfNeeded()
         }
 

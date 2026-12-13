@@ -208,34 +208,53 @@ enum WireProtobuf {
 }
 
 public struct ConversationGenMetadataRow: Sendable, Equatable {
+    public let idx: Int?
     public let inputTokens: Int
     public let cacheReadTokens: Int
     public let outputTokens: Int
     public let thinkingTokens: Int?
+    public let thinkingState: ThinkingAccountingState
     public let ttftMs: Int?
     public let streamingMs: Int?
     public let modelEnum: Int?
+    public let usageModelEnum: Int?
     public let modelName: String?
+    public let rawModelId: String?
+    public let displayModelName: String?
     public let executionModelEnum: Int?
 
     public init(
+        idx: Int? = nil,
         inputTokens: Int,
         cacheReadTokens: Int,
         outputTokens: Int,
         thinkingTokens: Int? = nil,
+        thinkingState: ThinkingAccountingState? = nil,
         ttftMs: Int? = nil,
         streamingMs: Int? = nil,
         modelEnum: Int? = nil,
+        usageModelEnum: Int? = nil,
         modelName: String? = nil,
+        rawModelId: String? = nil,
+        displayModelName: String? = nil,
         executionModelEnum: Int? = nil
     ) {
+        self.idx = idx
         self.inputTokens = max(0, inputTokens)
         self.cacheReadTokens = max(0, cacheReadTokens)
         self.outputTokens = max(0, outputTokens)
         if let t = thinkingTokens, t > 0, t <= self.outputTokens {
             self.thinkingTokens = t
+            self.thinkingState = thinkingState ?? .positive
         } else {
             self.thinkingTokens = nil
+            if let explicitState = thinkingState {
+                self.thinkingState = explicitState
+            } else if let t = thinkingTokens, t == 0, self.outputTokens > 0 {
+                self.thinkingState = .explicitZero
+            } else {
+                self.thinkingState = .unknown
+            }
         }
         if let f = ttftMs, f >= 0, f <= TranscriptRecord.maxTelemetryDurationMs {
             self.ttftMs = f
@@ -248,7 +267,10 @@ public struct ConversationGenMetadataRow: Sendable, Equatable {
             self.streamingMs = nil
         }
         self.modelEnum = modelEnum
-        self.modelName = modelName
+        self.usageModelEnum = usageModelEnum
+        self.rawModelId = rawModelId
+        self.displayModelName = displayModelName
+        self.modelName = modelName ?? displayModelName ?? rawModelId
         self.executionModelEnum = executionModelEnum
     }
 }
@@ -287,10 +309,12 @@ public struct ConversationTelemetryReader: Sendable {
         1526: "Gemini 4 Hydrogen (Medium)",
         1528: "Gemini 4 Hydrogen (XHigh)",
         1530: "Gemini 4 Hydrogen (High)",
+        1531: "Gemini 4 Hydrogen (XHigh)",
         1532: "Gemini 4 Neon (High)",
         1533: "Gemini 4 Neon (Medium)",
         1535: "Gemini 4 Neon (XHigh)",
         1537: "Orchestrator (Neon)",
+        1667: "Orchestrator (Carbon)",
         1668: "Orchestrator (Argon)",
         1669: "Gemini 4 Hydrogen (Orchestrator)",
     ]
@@ -366,7 +390,7 @@ public struct ConversationTelemetryReader: Sendable {
 
         sqlite3_busy_timeout(db, 150)
 
-        let sql = "SELECT data FROM gen_metadata ORDER BY idx ASC;"
+        let sql = "SELECT idx, data FROM gen_metadata ORDER BY idx ASC;"
         var stmt: OpaquePointer?
         let prepRC = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
         guard prepRC == SQLITE_OK, let stmt else {
@@ -382,11 +406,12 @@ public struct ConversationTelemetryReader: Sendable {
         while true {
             let stepRC = sqlite3_step(stmt)
             if stepRC == SQLITE_ROW {
-                if let ptr = sqlite3_column_blob(stmt, 0) {
-                    let count = Int(sqlite3_column_bytes(stmt, 0))
+                let rowIdx = Int(sqlite3_column_int64(stmt, 0))
+                if let ptr = sqlite3_column_blob(stmt, 1) {
+                    let count = Int(sqlite3_column_bytes(stmt, 1))
                     if count > 0 {
                         let rawBuf = UnsafeRawBufferPointer(start: ptr, count: count)
-                        if let decoded = Self.decodeGenerationRow(rawBuf) {
+                        if let decoded = Self.decodeGenerationRow(rawBuf, idx: rowIdx) {
                             rows.append(decoded)
                         }
                     }
@@ -405,15 +430,15 @@ public struct ConversationTelemetryReader: Sendable {
 
     private static let generationWanted: Set<Int> = [1, 3]
     private static let chatWanted: Set<Int> = [3, 4, 11, 12, 19, 21]
-    private static let usageWanted: Set<Int> = [2, 3, 5, 9]
+    private static let usageWanted: Set<Int> = [1, 2, 3, 5, 9, 10]
     private static let plannerWanted: Set<Int> = [60]
     private static let planExecWanted: Set<Int> = [1]
 
-    public static func decodeGenerationRow(_ blob: Data) -> ConversationGenMetadataRow? {
-        blob.withUnsafeBytes { decodeGenerationRow($0) }
+    public static func decodeGenerationRow(_ blob: Data, idx: Int? = nil) -> ConversationGenMetadataRow? {
+        blob.withUnsafeBytes { decodeGenerationRow($0, idx: idx) }
     }
 
-    private static func decodeGenerationRow(_ rawBuf: UnsafeRawBufferPointer) -> ConversationGenMetadataRow? {
+    private static func decodeGenerationRow(_ rawBuf: UnsafeRawBufferPointer, idx: Int? = nil) -> ConversationGenMetadataRow? {
         guard let chatRange = WireProtobuf.firstBytesRange(in: rawBuf, field: 1) else {
             return nil
         }
@@ -423,15 +448,40 @@ public struct ConversationTelemetryReader: Sendable {
             return nil
         }
 
+        let usageModelEnum = WireProtobuf.firstInt64(usage, 1).flatMap { $0 > 0 ? Int($0) : nil }
         let input = Int(max(0, WireProtobuf.firstInt64(usage, 2) ?? 0))
         let output = Int(max(0, WireProtobuf.firstInt64(usage, 3) ?? 0))
         let cacheRead = Int(max(0, WireProtobuf.firstInt64(usage, 5) ?? 0))
         let rawThinking = WireProtobuf.firstInt64(usage, 9).map { Int($0) }
+        let rawReply = WireProtobuf.firstInt64(usage, 10).map { Int($0) }
+
+        let thinkingTokens: Int?
+        let thinkingState: ThinkingAccountingState
+        if let rawT = rawThinking {
+            if rawT > 0 && rawT <= output {
+                thinkingTokens = rawT
+                thinkingState = .positive
+            } else if rawT == 0 && output > 0 {
+                thinkingTokens = nil
+                thinkingState = .explicitZero
+            } else {
+                thinkingTokens = nil
+                thinkingState = .unknown
+            }
+        } else if output > 0, let rawR = rawReply, rawR == output {
+            thinkingTokens = nil
+            thinkingState = .explicitZero
+        } else {
+            thinkingTokens = nil
+            thinkingState = .unknown
+        }
 
         let modelEnum = WireProtobuf.firstInt64(chat, 3).flatMap { $0 > 0 ? Int($0) : nil }
-        let name21 = WireProtobuf.firstString(chat, 21)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let name19 = WireProtobuf.firstString(chat, 19)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedName: String? = (name21?.isEmpty == false) ? name21 : ((name19?.isEmpty == false) ? name19 : nil)
+        let rawName21 = WireProtobuf.firstString(chat, 21)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawName19 = WireProtobuf.firstString(chat, 19)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayModelName = (rawName21?.isEmpty == false) ? rawName21 : nil
+        let rawModelId = (rawName19?.isEmpty == false) ? rawName19 : nil
+        let resolvedName = displayModelName ?? rawModelId
 
         let ttftMs = WireProtobuf.decodeDurationMs(WireProtobuf.firstBytes(chat, 11), depth: 1)
         let streamingMs = WireProtobuf.decodeDurationMs(WireProtobuf.firstBytes(chat, 12), depth: 1)
@@ -449,14 +499,19 @@ public struct ConversationTelemetryReader: Sendable {
         }
 
         return ConversationGenMetadataRow(
+            idx: idx,
             inputTokens: input,
             cacheReadTokens: cacheRead,
             outputTokens: output,
-            thinkingTokens: rawThinking,
+            thinkingTokens: thinkingTokens,
+            thinkingState: thinkingState,
             ttftMs: ttftMs,
             streamingMs: streamingMs,
             modelEnum: modelEnum,
+            usageModelEnum: usageModelEnum,
             modelName: resolvedName,
+            rawModelId: rawModelId,
+            displayModelName: displayModelName,
             executionModelEnum: executionModelEnum
         )
     }
@@ -504,7 +559,10 @@ public struct ConversationTelemetryReader: Sendable {
             if !ok { return false }
         }
         guard modelPriorityLevel(trimmed) == 3 else { return false }
-        return knownModelEnumValues.contains(trimmed) || pricing.price(for: trimmed, at: timestamp) != nil
+        if knownModelEnumValues.contains(trimmed) { return true }
+        let parsed = RoutingAnomalyDetector.parseStrictModelIdentity(trimmed)
+        guard parsed.family != "unknown", !parsed.isOrchestratorWrapper else { return false }
+        return pricing.price(for: trimmed, at: timestamp) != nil
     }
 
     /// Resolves a replacement model name strictly for Level <= 2 (Orchestrator family / unknown) records,
@@ -555,11 +613,30 @@ public struct ConversationTelemetryReader: Sendable {
         pricing: PricingCatalog = .default,
         resolveModels: Bool = false
     ) -> (records: [TranscriptRecord], matchedCount: Int) {
+        let res = enrichRecordsWithEvidence(
+            records,
+            with: genRows,
+            lookahead: lookahead,
+            pricing: pricing,
+            resolveModels: resolveModels
+        )
+        return (res.records, res.matchedCount)
+    }
+
+    public static func enrichRecordsWithEvidence(
+        _ records: [TranscriptRecord],
+        with genRows: [ConversationGenMetadataRow],
+        lookahead: Int = defaultMatchLookahead,
+        pricing: PricingCatalog = .default,
+        resolveModels: Bool = false,
+        nominalModels: [String]? = nil
+    ) -> (records: [TranscriptRecord], matchedCount: Int, evidenceByKey: [TurnEvidenceKey: TurnTelemetryEvidence]) {
         guard !records.isEmpty, !genRows.isEmpty else {
-            return (records, 0)
+            return (records, 0, [:])
         }
 
         var result = records
+        var evidenceByKey: [TurnEvidenceKey: TurnTelemetryEvidence] = [:]
         var genCursor = 0
         var matched = 0
         let window = max(1, lookahead)
@@ -568,14 +645,15 @@ public struct ConversationTelemetryReader: Sendable {
             let rec = result[i]
             let upper = min(genRows.count, genCursor + window)
             var matchIdx: Int? = nil
+            var tripletMatches = 0
             if genCursor < upper {
                 for j in genCursor..<upper {
                     let g = genRows[j]
                     if g.inputTokens == rec.inputTokens
                         && g.cacheReadTokens == rec.cacheReadTokens
                         && g.outputTokens == rec.outputTokens {
-                        matchIdx = j
-                        break
+                        if matchIdx == nil { matchIdx = j }
+                        tripletMatches += 1
                     }
                 }
             }
@@ -583,6 +661,38 @@ public struct ConversationTelemetryReader: Sendable {
             let g = genRows[found]
             genCursor = found + 1
             matched += 1
+
+            var duplicateRecTriplet = false
+            let recLower = max(0, i - window + 1)
+            let recUpper = min(result.count, i + window)
+            for r in recLower..<recUpper where r != i {
+                let other = result[r]
+                if other.inputTokens == rec.inputTokens
+                    && other.cacheReadTokens == rec.cacheReadTokens
+                    && other.outputTokens == rec.outputTokens {
+                    duplicateRecTriplet = true
+                    break
+                }
+            }
+
+            let confidence: TelemetryMatchConfidence = (tripletMatches == 1 && !duplicateRecTriplet)
+                ? .exactUnique
+                : .ambiguous
+            let nominal = (nominalModels != nil && i < nominalModels!.count) ? nominalModels![i] : rec.model
+
+            let evidence = TurnTelemetryEvidence(
+                dbRowIdx: g.idx,
+                matchConfidence: confidence,
+                nominalModel: nominal,
+                thinkingState: g.thinkingState,
+                thinkingTokens: g.thinkingTokens,
+                chatModelEnum: g.modelEnum,
+                usageModelEnum: g.usageModelEnum,
+                executionModelEnum: g.executionModelEnum,
+                rawModelId: g.rawModelId,
+                displayModelName: g.displayModelName
+            )
+            evidenceByKey[TurnEvidenceKey(record: rec)] = evidence
 
             let mergedModel = resolveModels
                 ? resolveEnrichedModel(transcriptModel: rec.model, at: rec.timestamp, genRow: g, pricing: pricing)
@@ -605,7 +715,7 @@ public struct ConversationTelemetryReader: Sendable {
             )
         }
 
-        return (result, matched)
+        return (result, matched, evidenceByKey)
     }
 
     private func isValidConversationId(_ id: String) -> Bool {

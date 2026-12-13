@@ -128,6 +128,74 @@ struct PanelView: View {
 
             Spacer()
 
+            if let routing = store.localReport.routingSummary, routing.status != .ok {
+                let isHard = routing.status == .hard
+                let tint = isHard ? Palette.critical : Palette.warning
+                let totalCount = isHard ? routing.hardCount : routing.suspectedCount
+                let pillLabel: String = {
+                    if l10n.zh {
+                        let base = isHard ? "路由异常" : "疑似漂移"
+                        return totalCount > 1 ? "\(base) \(totalCount)" : base
+                    }
+                    let base = isHard ? "Routing" : "Drift"
+                    return totalCount > 1 ? "\(base) \(totalCount)" : base
+                }()
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(tint)
+                        .frame(width: 5.5, height: 5.5)
+                    Text(pillLabel)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(tint)
+                }
+                .padding(.horizontal, 6.5)
+                .padding(.vertical, 2.5)
+                .background(tint.opacity(0.14), in: Capsule())
+                .overlay(Capsule().strokeBorder(tint.opacity(0.32), lineWidth: 0.75))
+                .contentShape(Capsule())
+                .accessibilityLabel(pillLabel)
+                .panelTip("header.routing", center: tipCenter, alignment: .trailing) {
+                    var rows: [Tip.Row] = []
+                    if routing.hardCount > 0 {
+                        rows.append(Tip.Row(
+                            l10n.zh ? "确认异常" : "Confirmed",
+                            l10n.zh ? "\(routing.hardCount) 次" : "\(routing.hardCount)",
+                            color: Palette.critical,
+                            dot: Palette.critical
+                        ))
+                    }
+                    if routing.suspectedCount > 0 {
+                        rows.append(Tip.Row(
+                            l10n.zh ? "疑似漂移" : "Suspected",
+                            l10n.zh ? "\(routing.suspectedCount) 次" : "\(routing.suspectedCount)",
+                            color: Palette.warning,
+                            dot: Palette.warning
+                        ))
+                    }
+                    if let ev = routing.latestAnomaly {
+                        let rawTitle = routing.latestSessionTitle ?? routing.latestSessionId.map { String($0.prefix(8)) } ?? ""
+                        let shortTitle = rawTitle.count > 24 ? String(rawTitle.prefix(23)) + "…" : rawTitle
+                        let subtitle = l10n.zh
+                            ? ([ev.summaryZh, ev.detailZh].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n"))
+                            : ([ev.summaryEn, ev.detailEn].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n"))
+                        rows.append(Tip.Row(
+                            shortTitle.isEmpty ? (l10n.zh ? "最近异常" : "Latest") : shortTitle,
+                            "#\(ev.turnIndex)",
+                            color: ev.severity == .hard ? Palette.critical : Palette.warning,
+                            separated: true,
+                            subtitle: subtitle,
+                            subtitleColor: Palette.secondary
+                        ))
+                    }
+                    return Tip(
+                        title: l10n.zh ? "近 24 小时路由检测" : "Routing check (24h)",
+                        rows: rows,
+                        note: l10n.zh ? "可在 Antigravity 插件查看逐轮详情" : "Inspect per-turn details in the Antigravity plugin"
+                    )
+                }
+            }
+
             if let tier = store.officialReport.planTier, !tier.isEmpty {
                 HStack(spacing: 6) {
                     PlanTagView(rawTier: tier)

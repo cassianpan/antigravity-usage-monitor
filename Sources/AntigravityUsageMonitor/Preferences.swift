@@ -167,6 +167,20 @@ final class AppPreferences {
         didSet { defaults.set(enableBillingReminders, forKey: Keys.enableBillingReminders) }
     }
 
+    var enableRoutingAlerts: Bool {
+        didSet {
+            defaults.set(enableRoutingAlerts, forKey: Keys.enableRoutingAlerts)
+            if enableRoutingAlerts && !oldValue {
+                routingAlertsEnabledAt = Date().timeIntervalSince1970
+            }
+        }
+    }
+
+    /// Epoch watermark when routing alerts were initialized or re-enabled, preventing historical replay.
+    var routingAlertsEnabledAt: TimeInterval {
+        didSet { defaults.set(routingAlertsEnabledAt, forKey: Keys.routingAlertsEnabledAt) }
+    }
+
     var autoCheckUpdates: Bool {
         didSet { defaults.set(autoCheckUpdates, forKey: Keys.autoCheckUpdates) }
     }
@@ -269,6 +283,8 @@ final class AppPreferences {
         static let displayCurrency = "general.displayCurrency"
         static let enableUsageAlerts = "alerts.usage"
         static let enableBillingReminders = "alerts.billing"
+        static let enableRoutingAlerts = "alerts.routing"
+        static let routingAlertsEnabledAt = "alerts.routingEnabledAt"
         static let autoCheckUpdates = "updates.autoCheck"
         static let dismissedUpdateVersion = "updates.dismissedVersion"
         static let savedFullWeekCostUSD = "quota.savedFullWeekCostUSD"
@@ -296,6 +312,7 @@ final class AppPreferences {
             Keys.displayCurrency: DisplayCurrency.usd.rawValue,
             Keys.enableUsageAlerts: true,
             Keys.enableBillingReminders: true,
+            Keys.enableRoutingAlerts: true,
             Keys.autoCheckUpdates: true,
             Keys.dismissedUpdateVersion: "",
             Keys.savedFullWeekCostUSD: 0.0,
@@ -332,6 +349,16 @@ final class AppPreferences {
         self.displayCurrency = DisplayCurrency(rawValue: defaults.string(forKey: Keys.displayCurrency) ?? "") ?? .usd
         self.enableUsageAlerts = defaults.bool(forKey: Keys.enableUsageAlerts)
         self.enableBillingReminders = defaults.bool(forKey: Keys.enableBillingReminders)
+        self.enableRoutingAlerts = defaults.bool(forKey: Keys.enableRoutingAlerts)
+        if let savedWatermark = defaults.object(forKey: Keys.routingAlertsEnabledAt) as? Double,
+           savedWatermark.isFinite,
+           savedWatermark > 0 {
+            self.routingAlertsEnabledAt = savedWatermark
+        } else {
+            let nowEpoch = Date().timeIntervalSince1970
+            self.routingAlertsEnabledAt = nowEpoch
+            defaults.set(nowEpoch, forKey: Keys.routingAlertsEnabledAt)
+        }
         self.autoCheckUpdates = defaults.bool(forKey: Keys.autoCheckUpdates)
         self.dismissedUpdateVersion = defaults.string(forKey: Keys.dismissedUpdateVersion) ?? ""
         self.savedFullWeekCostUSD = max(0, defaults.double(forKey: Keys.savedFullWeekCostUSD))

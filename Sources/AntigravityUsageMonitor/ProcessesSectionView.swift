@@ -294,18 +294,39 @@ private func runningAgentsTip(
                     : "↳ \(modeName) ×\(child.childCount) (drift: \(child.childPrimaryModelDisplayName))"
                 subLines.append(driftText)
             }
+
+            if let routing = act.routingHealth, routing.status != .ok {
+                let isHard = routing.status == .hard
+                if let latest = routing.latestAnomaly {
+                    let msg = l10n.zh ? latest.summaryZh : latest.summaryEn
+                    subLines.append(l10n.zh
+                        ? (isHard ? "路由异常：\(msg)" : "疑似漂移：\(msg)")
+                        : (isHard ? "Routing anomaly: \(msg)" : "Suspected drift: \(msg)"))
+                } else {
+                    subLines.append(l10n.zh
+                        ? (isHard ? "检测到模型路由异常" : "检测到疑似路由漂移")
+                        : (isHard ? "Routing anomaly detected" : "Suspected routing drift"))
+                }
+            }
         }
 
         let subtitle = subLines.isEmpty ? nil : subLines.joined(separator: "\n")
+        let routingStatus = activity?.routingHealth?.status
         let hasDrift = activity?.childSummary?.hasModelDrift == true
+        let resolvedDotColor: Color = routingStatus == .hard
+            ? Palette.critical
+            : (routingStatus == .suspected ? Palette.warning : dotColor)
+        let resolvedSubtitleColor: Color = routingStatus == .hard
+            ? Palette.critical
+            : ((routingStatus == .suspected || hasDrift) ? Palette.warning : Palette.tertiary)
         return Tip.Row(
             title,
             rightValue,
             color: rightColor,
-            dot: dotColor,
+            dot: resolvedDotColor,
             separated: idx > 0 && subtitle != nil,
             subtitle: subtitle,
-            subtitleColor: hasDrift ? Palette.warning : Palette.tertiary
+            subtitleColor: resolvedSubtitleColor
         )
     }
     let extra = agents.count - 8
