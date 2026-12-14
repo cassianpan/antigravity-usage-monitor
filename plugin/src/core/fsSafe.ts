@@ -130,30 +130,44 @@ export function isMissingDirectorySymlinkFree(
   }
 }
 
+export function databaseFileSignature(
+  dbPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  if (!isPathSymlinkFree(dbPath, { platform, allowMissing: false })) {
+    return null;
+  }
+  let mainSt: fs.Stats;
+  try {
+    mainSt = fs.lstatSync(dbPath);
+    if (mainSt.isSymbolicLink() || !mainSt.isFile()) return null;
+  } catch {
+    return null;
+  }
+  const parts: string[] = [`${mainSt.ino}:${mainSt.size}:${mainSt.mtimeMs}`];
+  for (const suffix of ['-wal', '-shm', '-journal']) {
+    const sidecar = `${dbPath}${suffix}`;
+    try {
+      const st = fs.lstatSync(sidecar);
+      if (st.isSymbolicLink() || !st.isFile()) return null;
+      parts.push(`${st.ino}:${st.size}:${st.mtimeMs}`);
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === 'ENOENT') {
+        parts.push('-');
+      } else {
+        return null;
+      }
+    }
+  }
+  return parts.join('|');
+}
+
 export function isDatabasePathSymlinkFree(
   dbPath: string,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
-  if (!isPathSymlinkFree(dbPath, { platform, allowMissing: false })) {
-    return false;
-  }
-  try {
-    const st = fs.lstatSync(dbPath);
-    if (st.isSymbolicLink() || !st.isFile()) return false;
-  } catch {
-    return false;
-  }
-  for (const suffix of ['-wal', '-shm']) {
-    const sidecar = `${dbPath}${suffix}`;
-    try {
-      const st = fs.lstatSync(sidecar);
-      if (st.isSymbolicLink() || !st.isFile()) return false;
-    } catch (err: unknown) {
-      const code = (err as NodeJS.ErrnoException | null)?.code;
-      if (code !== 'ENOENT') return false;
-    }
-  }
-  return true;
+  return databaseFileSignature(dbPath, platform) !== null;
 }
 
 /**

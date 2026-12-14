@@ -29,12 +29,17 @@ import {
 import { PreferencesStore, type PreferencesPatch } from './preferences.ts';
 import { QuotaEvaluator } from './quota.ts';
 import { analyzeSessionRouting, buildModelBaselineIndex } from './routingAnomaly.ts';
-import { inspectRunningAgents } from './runningAgents.ts';
+import {
+  AgentInspectionCache,
+  inspectRunningAgents,
+  type AgentInspectionResult,
+} from './runningAgents.ts';
 import { buildSessionRequestItems } from './sessionDetails.ts';
 import {
   SourceAttributionStore,
   type ConversationAttributionEntry,
 } from './sourceAttribution.ts';
+import { ConversationTopologyStore } from './topologyStore.ts';
 import { TranscriptIndex, type TranscriptSourceConfig } from './transcript.ts';
 
 export const PLUGIN_VERSION = '0.6.1';
@@ -81,6 +86,8 @@ export class UsageMonitorEngine {
   public readonly paths: ResolvedPaths;
   private readonly ledger: UsageLedger;
   private readonly attributionStore: SourceAttributionStore;
+  private readonly topologyStore: ConversationTopologyStore;
+  private readonly agentInspectionCache = new AgentInspectionCache();
   private readonly transcriptIndex: TranscriptIndex;
   private readonly quotaEvaluator: QuotaEvaluator;
   private readonly preferencesStore: PreferencesStore;
@@ -99,6 +106,10 @@ export class UsageMonitorEngine {
       this.paths.pluginAttributionPath,
       this.paths.legacyMacAttributionPath,
     );
+    this.topologyStore = new ConversationTopologyStore(
+      this.paths.pluginTopologyPath,
+      this.paths.legacyMacTopologyPath,
+    );
     this.sqliteCtor = loadNodeSqliteSync();
     if (this.sqliteCtor) {
       this.telemetryReaderInitialized = true;
@@ -112,6 +123,10 @@ export class UsageMonitorEngine {
       macPlistPath: this.paths.legacyMacPlistPath,
       platform: this.paths.platform,
     });
+  }
+
+  public close(options?: { flush?: boolean; now?: Date }): void {
+    this.topologyStore.close(options);
   }
 
   public getPreferences(now?: Date): Preferences {
@@ -285,6 +300,65 @@ export class UsageMonitorEngine {
     };
   }
 
+  private async inspectAgentsWithTopology(
+    extraSources: ResolvedExternalSource[],
+    now: Date,
+  ): Promise<AgentInspectionResult> {
+    const persisted = this.topologyStore.snapshot(now);
+    const agentInfo = await inspectRunningAgents({
+      desktopDbCandidates: this.paths.desktopDbCandidates,
+      cliDbPath: this.paths.cliDbPath,
+      externalSources: extraSources
+        .filter((s) => s.canScanFilesystem !== false)
+        .map((s) => ({
+          sourceId: s.id,
+          label: s.label,
+          dbPath: s.summaryDbPath,
+          brainDir: s.brainDir,
+        })),
+      brainDirs: this.transcriptIndex.getBrainDirs(),
+      now,
+      cache: this.agentInspectionCache,
+      persistedTopology: persisted,
+    });
+
+    const mergedNodes = this.topologyStore.mergeAndPersist(
+      agentInfo.liveTopologyRows,
+      agentInfo.swarmCoordinatorIds,
+      now,
+    );
+
+    for (const [cid, node] of mergedNodes.entries()) {
+      const existing = agentInfo.conversationsById.get(cid);
+      if (existing) {
+        existing.parentConversationId = node.parentConversationId;
+        existing.rootConversationId = node.rootConversationId;
+        existing.nestingDepth = node.nestingDepth;
+        existing.collaborationMode = node.mode;
+        existing.isBuiltinSubagent = node.isBuiltinSubagent;
+        if (node.agentName) {
+          existing.agentName = node.agentName;
+        }
+      } else {
+        agentInfo.conversationsById.set(cid, {
+          conversationId: cid,
+          title: '',
+          isRunning: false,
+          subagentCount: 0,
+          lastModifiedMs: null,
+          nestingDepth: node.nestingDepth,
+          parentConversationId: node.parentConversationId,
+          agentName: '',
+          rootConversationId: node.rootConversationId,
+          collaborationMode: node.mode,
+          isBuiltinSubagent: node.isBuiltinSubagent,
+        });
+      }
+    }
+
+    return agentInfo;
+  }
+
   public async buildPayload(options: BuildDashboardOptions): Promise<DashboardPayload> {
     const now = options.now ?? new Date();
     const prefs = this.preferencesStore.load(now);
@@ -308,20 +382,7 @@ export class UsageMonitorEngine {
       calibrationExcludedConversationIds,
     } = this.reconcileAttributionAndVisibility(scanResult, extraSources, now);
 
-    const agentInfo = await inspectRunningAgents({
-      desktopDbCandidates: this.paths.desktopDbCandidates,
-      cliDbPath: this.paths.cliDbPath,
-      externalSources: extraSources
-        .filter((s) => s.canScanFilesystem !== false)
-        .map((s) => ({
-          sourceId: s.id,
-          label: s.label,
-          dbPath: s.summaryDbPath,
-          brainDir: s.brainDir,
-        })),
-      brainDirs: this.transcriptIndex.getBrainDirs(),
-      now,
-    });
+    const agentInfo = await this.inspectAgentsWithTopology(extraSources, now);
 
     const savedFullWeekCostUSD =
       macDefaults?.savedFullWeekCostUSD ??
@@ -389,20 +450,7 @@ export class UsageMonitorEngine {
       now,
     });
     const { visibleRecords } = this.reconcileAttributionAndVisibility(scanResult, extraSources, now);
-    const agentInfo = await inspectRunningAgents({
-      desktopDbCandidates: this.paths.desktopDbCandidates,
-      cliDbPath: this.paths.cliDbPath,
-      externalSources: extraSources
-        .filter((s) => s.canScanFilesystem !== false)
-        .map((s) => ({
-          sourceId: s.id,
-          label: s.label,
-          dbPath: s.summaryDbPath,
-          brainDir: s.brainDir,
-        })),
-      brainDirs: this.transcriptIndex.getBrainDirs(),
-      now,
-    });
+    const agentInfo = await this.inspectAgentsWithTopology(extraSources, now);
 
     const rawId = options.conversationId.trim().replace(/^conversation:\/\//i, '');
     const needle = rawId.toLowerCase();

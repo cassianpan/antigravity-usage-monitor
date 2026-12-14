@@ -160,35 +160,47 @@ public enum PathSafety {
         return (st.st_mode & S_IFMT) == S_IFREG
     }
 
-    /// Verifies that a file's ancestor directories contain zero symlinks, and if the file (or optional `-wal`/`-shm` sidecars)
+    /// Verifies that a file's ancestor directories contain zero symlinks, and if the file (or optional `-wal`/`-shm`/`-journal` sidecars)
     /// exists, it is a regular non-symlink file.
     public static func isDatabasePathSymlinkFree(atPath rawPath: String) -> Bool {
-        guard let canonical = canonicalSystemPrefixPath(rawPath) else { return false }
+        databaseFileSignature(atPath: rawPath) != nil
+    }
+
+    /// Atomically verifies ancestor directories + main DB + `-wal`/`-shm`/`-journal` sidecars contain zero symlinks,
+    /// and returns a compact `ino:size:mtime` signature covering all four files (or `nil` if missing or symlink-unsafe).
+    public static func databaseFileSignature(atPath rawPath: String) -> String? {
+        guard let canonical = canonicalSystemPrefixPath(rawPath) else { return nil }
         let url = URL(fileURLWithPath: canonical)
         let parentPath = url.deletingLastPathComponent().path
         let leafName = url.lastPathComponent
-        guard !leafName.isEmpty, leafName != ".", leafName != ".." else { return false }
+        guard !leafName.isEmpty, leafName != ".", leafName != ".." else { return nil }
         guard case .opened(let dirFD) = openDirectoryNoFollow(atPath: parentPath) else {
-            return false
+            return nil
         }
         defer { _ = Darwin.close(dirFD) }
 
         var st = stat()
         guard Darwin.fstatat(dirFD, leafName, &st, AT_SYMLINK_NOFOLLOW) == 0,
               (st.st_mode & S_IFMT) == S_IFREG else {
-            return false
+            return nil
         }
-        for sidecar in [leafName + "-wal", leafName + "-shm"] {
+        var parts: [String] = [
+            "\(st.st_ino):\(st.st_size):\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)"
+        ]
+        for sidecar in [leafName + "-wal", leafName + "-shm", leafName + "-journal"] {
             var sidecarSt = stat()
             if Darwin.fstatat(dirFD, sidecar, &sidecarSt, AT_SYMLINK_NOFOLLOW) == 0 {
-                if (sidecarSt.st_mode & S_IFMT) != S_IFREG {
-                    return false
+                guard (sidecarSt.st_mode & S_IFMT) == S_IFREG else {
+                    return nil
                 }
-            } else if errno != ENOENT {
-                return false
+                parts.append("\(sidecarSt.st_ino):\(sidecarSt.st_size):\(sidecarSt.st_mtimespec.tv_sec).\(sidecarSt.st_mtimespec.tv_nsec)")
+            } else if errno == ENOENT {
+                parts.append("-")
+            } else {
+                return nil
             }
         }
-        return true
+        return parts.joined(separator: "|")
     }
 }
 

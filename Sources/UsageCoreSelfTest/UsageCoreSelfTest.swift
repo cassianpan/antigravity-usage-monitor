@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import os
 import SQLite3
+import Synchronization
 import UsageCore
 
 @MainActor
@@ -3690,6 +3691,466 @@ struct UsageCoreSelfTest {
             let topo = detector.loadTopology(brainDirectories: [t3Brain], additionalDatabaseURLs: [t3DB])
             check(topo["t3-sub"]?.mode == .subagent && topo["t3-sub"]?.rootConversationId == "t3-root",
                   "loadTopology classifies subagent hierarchy from external conversation_summaries.db")
+        }
+
+        runCase("Topology T1 (S1): shared topology-merge-fixtures parity (dedupe, graph root, evidence mode, mirror)") {
+            struct SharedTopologyFixtures: Decodable {
+                struct RawRowInput: Decodable {
+                    let conversationId: String
+                    let parentConversationId: String
+                    let agentName: String
+                    let nestingDepth: Int
+                }
+                struct ExpectedRawRow: Decodable {
+                    let parentConversationId: String
+                    let agentName: String
+                    let nestingDepth: Int
+                }
+                struct DedupeCase: Decodable {
+                    let name: String
+                    let dbs: [[RawRowInput]]
+                    let expected: [String: ExpectedRawRow]
+                }
+                struct ExpectedEntry: Decodable {
+                    let parentConversationId: String?
+                    let rootConversationId: String
+                    let nestingDepth: Int
+                    let mode: String
+                    let isBuiltinSubagent: Bool
+                }
+                struct ResolveCase: Decodable {
+                    let name: String
+                    let liveRows: [RawRowInput]
+                    let swarmCoordinatorIds: [String]
+                    let persisted: [String: PersistedTopologyEntry]
+                    let expected: [String: ExpectedEntry]
+                    let expectedLiveOnly: [String: ExpectedEntry]?
+                }
+                struct MirrorCase: Decodable {
+                    let name: String
+                    let local: [String: PersistedTopologyEntry]
+                    let mirror: [String: PersistedTopologyEntry]
+                    let expected: [String: ExpectedEntry]
+                }
+                let version: Int
+                let dedupeCases: [DedupeCase]
+                let resolveCases: [ResolveCase]
+                let mirrorCases: [MirrorCase]
+            }
+
+            let fileBased = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("shared/topology-merge-fixtures.json", isDirectory: false)
+            let fixtureURL = FileManager.default.fileExists(atPath: fileBased.path)
+                ? fileBased
+                : URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+                    .appendingPathComponent("shared/topology-merge-fixtures.json", isDirectory: false)
+            let fixtures = try JSONDecoder().decode(SharedTopologyFixtures.self, from: Data(contentsOf: fixtureURL))
+            check(fixtures.version == 1 && !fixtures.dedupeCases.isEmpty && !fixtures.resolveCases.isEmpty && !fixtures.mirrorCases.isEmpty,
+                  "Loaded shared/topology-merge-fixtures.json")
+
+            for dc in fixtures.dedupeCases {
+                let dbLists = dc.dbs.map { list in
+                    list.map {
+                        RawTopologyRow(
+                            conversationId: $0.conversationId,
+                            parentConversationId: $0.parentConversationId,
+                            agentName: $0.agentName,
+                            nestingDepth: $0.nestingDepth
+                        )
+                    }
+                }
+                let merged = ConversationTopologyClassifier.mergeRawRows(dbLists)
+                let byId = Dictionary(uniqueKeysWithValues: merged.map { ($0.conversationId, $0) })
+                check(byId.count == dc.expected.count, "dedupe[\(dc.name)] count mismatch")
+                for (cid, exp) in dc.expected {
+                    let got = byId[cid]
+                    check(got?.parentConversationId == exp.parentConversationId
+                          && got?.agentName == exp.agentName
+                          && got?.nestingDepth == exp.nestingDepth,
+                          "dedupe[\(dc.name)] mismatch for \(cid): got \(String(describing: got))")
+                }
+            }
+
+            for rc in fixtures.resolveCases {
+                let liveRows = rc.liveRows.map {
+                    RawTopologyRow(
+                        conversationId: $0.conversationId,
+                        parentConversationId: $0.parentConversationId,
+                        agentName: $0.agentName,
+                        nestingDepth: $0.nestingDepth
+                    )
+                }
+                let resolved = ConversationTopologyClassifier.resolveMerged(
+                    liveRows: liveRows,
+                    swarmCoordinatorIds: Set(rc.swarmCoordinatorIds),
+                    persisted: rc.persisted
+                )
+                for (cid, exp) in rc.expected {
+                    let node = resolved.nodes[cid]
+                    let p = resolved.persistedEntries[cid]
+                    check(node?.parentConversationId == exp.parentConversationId
+                          && node?.rootConversationId == exp.rootConversationId
+                          && node?.nestingDepth == exp.nestingDepth
+                          && node?.mode.rawValue == exp.mode
+                          && node?.isBuiltinSubagent == exp.isBuiltinSubagent,
+                          "resolve[\(rc.name)] node mismatch for \(cid): got \(String(describing: node))")
+                    check(p?.parentConversationId == exp.parentConversationId
+                          && p?.rootConversationId == exp.rootConversationId
+                          && p?.nestingDepth == exp.nestingDepth
+                          && p?.mode.rawValue == exp.mode
+                          && p?.isBuiltinSubagent == exp.isBuiltinSubagent,
+                          "resolve[\(rc.name)] persisted mismatch for \(cid): got \(String(describing: p))")
+                }
+                if let liveOnly = rc.expectedLiveOnly {
+                    for (cid, exp) in liveOnly {
+                        let node = resolved.nodes[cid]
+                        check(node?.mode.rawValue == exp.mode && node?.rootConversationId == exp.rootConversationId,
+                              "resolve[\(rc.name)] live-only node mismatch for \(cid)")
+                        check(resolved.persistedEntries[cid] == nil,
+                              "resolve[\(rc.name)] trivial solo root \(cid) must not be persisted")
+                    }
+                }
+            }
+
+            for mc in fixtures.mirrorCases {
+                let merged = ConversationTopologyClassifier.mergeMirror(local: mc.local, mirror: mc.mirror)
+                for (cid, exp) in mc.expected {
+                    let got = merged[cid]
+                    check(got?.parentConversationId == exp.parentConversationId
+                          && got?.rootConversationId == exp.rootConversationId
+                          && got?.nestingDepth == exp.nestingDepth
+                          && got?.mode.rawValue == exp.mode
+                          && got?.isBuiltinSubagent == exp.isBuiltinSubagent,
+                          "mirror[\(mc.name)] mismatch for \(cid): got \(String(describing: got))")
+                }
+            }
+        }
+
+        runCase("Topology T1 (S2): SQLite busy/mid-step fallback, -journal symlink guard, WAL/rollback/swarm signature cache, persistence & closeAndFlush") {
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory.appendingPathComponent("aum-test-topo-s2-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tmp) }
+
+            let brainDir = tmp.appendingPathComponent("brain", isDirectory: true)
+            try fm.createDirectory(at: brainDir, withIntermediateDirectories: true)
+            let db1 = tmp.appendingPathComponent("desktop1.db")
+            let db2 = tmp.appendingPathComponent("desktop2.db")
+            let missingCli = tmp.appendingPathComponent("missing-cli.db")
+
+            @MainActor
+            func createSummariesDB(at url: URL, includeAgentName: Bool, rows: [(String, String, String, Int)], walMode: Bool = false) {
+                var db: OpaquePointer?
+                check(sqlite3_open(url.path, &db) == SQLITE_OK, "Open DB \(url.lastPathComponent)")
+                if walMode {
+                    _ = sqlite3_exec(db, "PRAGMA journal_mode=WAL;", nil, nil, nil)
+                }
+                let createSQL = includeAgentName
+                    ? """
+                    CREATE TABLE IF NOT EXISTS conversation_summaries (
+                        conversation_id TEXT PRIMARY KEY,
+                        title TEXT NOT NULL DEFAULT '',
+                        nesting_depth INTEGER NOT NULL DEFAULT 0,
+                        parent_conversation_id TEXT NOT NULL DEFAULT '',
+                        agent_name TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT '',
+                        killed INTEGER NOT NULL DEFAULT 0,
+                        last_modified_time TEXT NOT NULL DEFAULT ''
+                    );
+                    """
+                    : """
+                    CREATE TABLE IF NOT EXISTS conversation_summaries (
+                        conversation_id TEXT PRIMARY KEY,
+                        title TEXT NOT NULL DEFAULT '',
+                        nesting_depth INTEGER NOT NULL DEFAULT 0,
+                        parent_conversation_id TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT '',
+                        killed INTEGER NOT NULL DEFAULT 0,
+                        last_modified_time TEXT NOT NULL DEFAULT ''
+                    );
+                    """
+                check(sqlite3_exec(db, createSQL, nil, nil, nil) == SQLITE_OK, "Create schema \(url.lastPathComponent)")
+                for (cid, parent, agent, depth) in rows {
+                    let insertSQL = includeAgentName
+                        ? "INSERT OR REPLACE INTO conversation_summaries VALUES ('\(cid)','T',\(depth),'\(parent)','\(agent)','CASCADE_RUN_STATUS_IDLE',0,'2026-12-14 01:00:00Z');"
+                        : "INSERT OR REPLACE INTO conversation_summaries VALUES ('\(cid)','T',\(depth),'\(parent)','CASCADE_RUN_STATUS_IDLE',0,'2026-12-14 01:00:00Z');"
+                    check(sqlite3_exec(db, insertSQL, nil, nil, nil) == SQLITE_OK, "Insert row \(cid)")
+                }
+                sqlite3_close(db)
+            }
+
+            // 1. Multi-desktop DB merge + optional agent_name column compatibility
+            createSummariesDB(at: db1, includeAgentName: false, rows: [
+                ("root-sw", "", "", 0),
+                ("sw-w", "root-sw", "", 1),
+            ], walMode: true)
+            createSummariesDB(at: db2, includeAgentName: true, rows: [
+                ("sw-w", "root-sw", "editor-canvas", 1),
+                ("sw-b", "root-sw", "browser", 1),
+            ])
+
+            let storeURL = tmp.appendingPathComponent("usage-monitor-topology-v1.json")
+            let store = ConversationTopologyStore(fileURL: storeURL)
+            let detector = RunningAgentDetector(desktopDatabaseURLs: [db1, db2], cliDatabaseURL: missingCli)
+
+            let now1 = ISO8601DateParser.parse("2026-12-14T02:00:00Z")!
+            let topo1 = detector.loadAndPersistTopology(brainDirectories: [brainDir], store: store, now: now1, forceFlush: true)
+            check(topo1["sw-w"]?.mode == .subagent && topo1["sw-b"]?.isBuiltinSubagent == true,
+                  "Initial load merges both desktop DBs (even when db1 lacks agent_name) and marks builtin browser")
+
+            // 2. Adding swarm.json WITHOUT modifying DB still upgrades sw-w to swarm while keeping sw-b as builtin subagent
+            let swarmDir = brainDir.appendingPathComponent("root-sw/.system_generated/swarm", isDirectory: true)
+            try fm.createDirectory(at: swarmDir, withIntermediateDirectories: true)
+            try "{\"version\":1}".write(to: swarmDir.appendingPathComponent("swarm.json"), atomically: true, encoding: .utf8)
+
+            let topo2 = detector.loadAndPersistTopology(brainDirectories: [brainDir], store: store, now: now1.addingTimeInterval(5), forceFlush: true)
+            check(topo2["sw-w"]?.mode == .swarm && topo2["sw-b"]?.mode == .subagent && topo2["sw-b"]?.isBuiltinSubagent == true,
+                  "Adding swarm.json upgrades non-builtin worker immediately even with unchanged DB signature while keeping browser subagent")
+
+            // Verify persisted JSON does NOT contain agentName / title / paths
+            let rawJSON = try String(contentsOf: storeURL, encoding: .utf8)
+            check(!rawJSON.contains("editor-canvas") && !rawJSON.contains("browser") && !rawJSON.contains(tmp.path),
+                  "Persisted topology JSON must never contain agentName or filesystem paths")
+            check(!rawJSON.contains("\"root-sw\":{\"rootConversationId\":\"root-sw\""),
+                  "Trivial solo root must not be persisted in topology store")
+
+            // 3. BEGIN EXCLUSIVE lock on db1 & db2: must fall back to cached rows and NOT drop swarm/subagent, and recover after unlock with same signature
+            var lock1: OpaquePointer?
+            var lock2: OpaquePointer?
+            check(sqlite3_open(db1.path, &lock1) == SQLITE_OK && sqlite3_exec(lock1, "BEGIN EXCLUSIVE;", nil, nil, nil) == SQLITE_OK, "Acquire EXCLUSIVE lock on db1")
+            check(sqlite3_open(db2.path, &lock2) == SQLITE_OK && sqlite3_exec(lock2, "BEGIN EXCLUSIVE;", nil, nil, nil) == SQLITE_OK, "Acquire EXCLUSIVE lock on db2")
+
+            // Fresh detector with empty in-memory row cache hitting EXCLUSIVE lock must NOT advance signature,
+            // and persisted store still serves archived/known topology seamlessly!
+            let coldDetector = RunningAgentDetector(desktopDatabaseURLs: [db1, db2], cliDatabaseURL: missingCli)
+            let reloadedStore = ConversationTopologyStore(fileURL: storeURL)
+            let lockedColdTopo = coldDetector.loadAndPersistTopology(brainDirectories: [brainDir], store: reloadedStore, now: now1.addingTimeInterval(10))
+            check(lockedColdTopo["sw-w"]?.mode == .swarm && lockedColdTopo["sw-b"]?.mode == .subagent,
+                  "Cold start hitting SQLITE_BUSY serves persisted topology without losing sources")
+
+            // Warm detector also retains in-memory rows during busy lock
+            let lockedWarmTopo = detector.loadAndPersistTopology(brainDirectories: [brainDir], store: store, now: now1.addingTimeInterval(10))
+            check(lockedWarmTopo["sw-w"]?.mode == .swarm, "Warm detector keeps cached rows on SQLITE_BUSY")
+
+            // Release locks WITHOUT changing DB file signature -> coldDetector must retry and read live rows!
+            _ = sqlite3_exec(lock1, "ROLLBACK;", nil, nil, nil)
+            _ = sqlite3_exec(lock2, "ROLLBACK;", nil, nil, nil)
+            sqlite3_close(lock1)
+            sqlite3_close(lock2)
+
+            let unlockedRows = coldDetector.loadTopologyRows()
+            check(unlockedRows.contains(where: { $0.conversationId == "sw-w" && $0.agentName == "editor-canvas" }),
+                  "Busy failure must not advance signature; unlocking with unchanged signature retries and loads live rows")
+
+            // 4. Mid-step failure & schema probe failure via injected rowReader must NEVER pollute cache or persisted disk
+            let readerCounter = Mutex<Int>(0)
+            let failingDetector = RunningAgentDetector(
+                desktopDatabaseURLs: [db2],
+                cliDatabaseURL: missingCli,
+                topologyRowReader: { url in
+                    let call = readerCounter.withLock { c -> Int in
+                        c += 1
+                        return c
+                    }
+                    if call == 1 {
+                        return .busy
+                    }
+                    return RunningAgentDetector.queryTopologyRowsDefault(at: url)
+                }
+            )
+            let midFailStoreURL = tmp.appendingPathComponent("midfail-topology.json")
+            let midFailStore = ConversationTopologyStore(fileURL: midFailStoreURL)
+            let firstBusy = failingDetector.loadAndPersistTopology(brainDirectories: [brainDir], store: midFailStore, now: now1, forceFlush: true)
+            check(firstBusy.isEmpty, "Initial .busy without prior cache returns empty without polluting cache")
+            let secondRecovered = failingDetector.loadAndPersistTopology(brainDirectories: [brainDir], store: midFailStore, now: now1.addingTimeInterval(1), forceFlush: true)
+            check(secondRecovered["sw-w"]?.mode == .swarm && secondRecovered["sw-b"]?.isBuiltinSubagent == true,
+                  "After .busy on unchanged DB signature, next call retries and succeeds")
+
+            // 5. -journal symlink guard + ancestor symlink guard
+            let journalTarget = tmp.appendingPathComponent("secret-target.txt")
+            try "secret".write(to: journalTarget, atomically: true, encoding: .utf8)
+            let journalDB = tmp.appendingPathComponent("journal-test.db")
+            createSummariesDB(at: journalDB, includeAgentName: true, rows: [("j-sub", "j-root", "w", 1)])
+            check(PathSafety.isDatabasePathSymlinkFree(atPath: journalDB.path) == true, "Clean DB passes symlink check")
+            let journalSymlink = URL(fileURLWithPath: journalDB.path + "-journal")
+            try fm.createSymbolicLink(at: journalSymlink, withDestinationURL: journalTarget)
+            check(PathSafety.isDatabasePathSymlinkFree(atPath: journalDB.path) == false,
+                  "DB with symlink -journal sidecar must be rejected by PathSafety.isDatabasePathSymlinkFree")
+            check(PathSafety.databaseFileSignature(atPath: journalDB.path) == nil,
+                  "databaseFileSignature must return nil when -journal is a symlink")
+            try fm.removeItem(at: journalSymlink)
+
+            // Ancestor directory symlink must also be rejected
+            let symDir = tmp.appendingPathComponent("sym-dir")
+            try fm.createSymbolicLink(at: symDir, withDestinationURL: tmp)
+            check(PathSafety.isDatabasePathSymlinkFree(atPath: symDir.appendingPathComponent("journal-test.db").path) == false,
+                  "DB under symlink ancestor directory must be rejected")
+
+            // 6. Future version read-only guard
+            let futureURL = tmp.appendingPathComponent("future-topology.json")
+            let futurePayload = "{\"version\":99,\"updatedAt\":\"2026-12-14T00:00:00Z\",\"conversations\":{}}\n"
+            try futurePayload.write(to: futureURL, atomically: true, encoding: .utf8)
+            let futureStore = ConversationTopologyStore(fileURL: futureURL)
+            _ = futureStore.mergeAndPersist(
+                liveRows: [RawTopologyRow(conversationId: "f-sub", parentConversationId: "f-root", agentName: "w", nestingDepth: 1)],
+                swarmCoordinatorIds: [],
+                now: now1,
+                forceFlush: true
+            )
+            let afterFutureRaw = try String(contentsOf: futureURL, encoding: .utf8)
+            check(afterFutureRaw == futurePayload,
+                  "Future schema version topology file must remain strictly read-only")
+
+            // 7. closeAndFlush shutdown barrier: concurrent/post-close merges must not mutate or write disk
+            let barrierURL = tmp.appendingPathComponent("barrier-topology.json")
+            let barrierStore = ConversationTopologyStore(fileURL: barrierURL)
+            _ = barrierStore.mergeAndPersist(
+                liveRows: [RawTopologyRow(conversationId: "b-1", parentConversationId: "b-root", agentName: "w", nestingDepth: 1)],
+                swarmCoordinatorIds: [],
+                now: now1,
+                forceFlush: false
+            )
+            let barrierGroup = DispatchGroup()
+            for i in 0..<8 {
+                barrierGroup.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { barrierGroup.leave() }
+                    for j in 0..<25 {
+                        _ = barrierStore.mergeAndPersist(
+                            liveRows: [RawTopologyRow(conversationId: "b-conc-\(i)-\(j)", parentConversationId: "b-root", agentName: "w", nestingDepth: 1)],
+                            swarmCoordinatorIds: [],
+                            now: now1.addingTimeInterval(Double(j) * 0.2),
+                            forceFlush: (j % 5 == 0)
+                        )
+                    }
+                }
+            }
+            barrierStore.closeAndFlush(now: now1.addingTimeInterval(5))
+            let closedSnapshotRaw = try String(contentsOf: barrierURL, encoding: .utf8)
+            barrierGroup.wait()
+            let afterConcurrentRaw = try String(contentsOf: barrierURL, encoding: .utf8)
+            check(closedSnapshotRaw.contains("b-1"), "closeAndFlush must flush pending dirty topology synchronously")
+            check(afterConcurrentRaw == closedSnapshotRaw,
+                  "Concurrent detached mergeAndPersist threads must never write to disk after closeAndFlush returns")
+            _ = barrierStore.mergeAndPersist(
+                liveRows: [RawTopologyRow(conversationId: "b-late", parentConversationId: "b-root", agentName: "w", nestingDepth: 1)],
+                swarmCoordinatorIds: [],
+                now: now1.addingTimeInterval(20),
+                forceFlush: true
+            )
+            let afterLateMergeRaw = try String(contentsOf: barrierURL, encoding: .utf8)
+            check(!afterLateMergeRaw.contains("b-late") && afterLateMergeRaw == closedSnapshotRaw,
+                  "Post-closeAndFlush mergeAndPersist must be a no-op and never overwrite disk")
+
+            // 7b. Mid-step SQLite corruption must return .unavailable rather than partial rows
+            let corruptDB = tmp.appendingPathComponent("midstep-corrupt.db")
+            var bigRows: [(String, String, String, Int)] = []
+            for idx in 0..<180 {
+                bigRows.append(("big-\(idx)-\(String(repeating: "x", count: 40))", "big-root", "worker", 1))
+            }
+            createSummariesDB(at: corruptDB, includeAgentName: true, rows: bigRows, walMode: false)
+            var corruptData = try Data(contentsOf: corruptDB)
+            check(corruptData.count >= 8192, "Corrupt test DB spans multiple SQLite pages")
+            let tailStart = corruptData.count - 4096
+            corruptData.replaceSubrange(tailStart..<corruptData.count, with: Data(repeating: 0xFF, count: 4096))
+            try corruptData.write(to: corruptDB, options: .atomic)
+            check(RunningAgentDetector.queryTopologyRowsDefault(at: corruptDB) == .unavailable,
+                  "Mid-step SQLITE_CORRUPT failure must return .unavailable instead of partial rows")
+
+            // 8. Empty table success, WAL checkpoint, rollback journal update, and schema-missing DB (.unavailable)
+            let emptyDB = tmp.appendingPathComponent("empty-wal.db")
+            createSummariesDB(at: emptyDB, includeAgentName: true, rows: [], walMode: true)
+            let lifecycleDetector = RunningAgentDetector(desktopDatabaseURLs: [emptyDB], cliDatabaseURL: missingCli)
+            check(lifecycleDetector.loadTopologyRows().isEmpty, "Empty valid table returns empty rows cleanly")
+            // Insert a row in WAL mode + checkpoint -> signature must invalidate and pick up new row
+            var wdb: OpaquePointer?
+            check(sqlite3_open(emptyDB.path, &wdb) == SQLITE_OK, "Open WAL DB for insert")
+            check(sqlite3_exec(wdb, "INSERT INTO conversation_summaries VALUES ('w-sub','T',1,'w-root','helper','CASCADE_RUN_STATUS_IDLE',0,'2026-12-14 01:05:00Z');", nil, nil, nil) == SQLITE_OK, "Insert WAL row")
+            _ = sqlite3_exec(wdb, "PRAGMA wal_checkpoint(TRUNCATE);", nil, nil, nil)
+            sqlite3_close(wdb)
+            let afterWalRows = lifecycleDetector.loadTopologyRows()
+            check(afterWalRows.contains(where: { $0.conversationId == "w-sub" && $0.parentConversationId == "w-root" }),
+                  "WAL insert + checkpoint invalidates cached signature and loads new topology row")
+
+            // Schema-missing DB (lacks parent_conversation_id) must return .unavailable without crashing
+            let badSchemaDB = tmp.appendingPathComponent("bad-schema.db")
+            var bdb: OpaquePointer?
+            check(sqlite3_open(badSchemaDB.path, &bdb) == SQLITE_OK, "Open bad schema DB")
+            check(sqlite3_exec(bdb, "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY);", nil, nil, nil) == SQLITE_OK, "Create partial schema")
+            sqlite3_close(bdb)
+            check(RunningAgentDetector.queryTopologyRowsDefault(at: badSchemaDB) == .unavailable,
+                  "DB missing required topology columns must return .unavailable")
+
+            // Rollback journal mode update: verify in-place write invalidates cache
+            let rbDB = tmp.appendingPathComponent("rollback.db")
+            createSummariesDB(at: rbDB, includeAgentName: true, rows: [("rb-1", "rb-root", "w", 1)], walMode: false)
+            let rbDetector = RunningAgentDetector(desktopDatabaseURLs: [rbDB], cliDatabaseURL: missingCli)
+            check(rbDetector.loadTopologyRows().count == 1, "Initial rollback DB read returns 1 row")
+            var rdb: OpaquePointer?
+            check(sqlite3_open(rbDB.path, &rdb) == SQLITE_OK, "Open rollback DB for second insert")
+            check(sqlite3_exec(rdb, "PRAGMA journal_mode=DELETE; INSERT INTO conversation_summaries VALUES ('rb-2','T',1,'rb-root','browser','CASCADE_RUN_STATUS_IDLE',0,'2026-12-14 01:10:00Z');", nil, nil, nil) == SQLITE_OK, "Insert second rollback row")
+            sqlite3_close(rdb)
+            let rbRows2 = rbDetector.loadTopologyRows()
+            check(rbRows2.contains(where: { $0.conversationId == "rb-2" && $0.agentName == "browser" }),
+                  "Rollback journal write invalidates cached signature and loads new row")
+
+            // 9. Duplicate desktop DB status reconciliation: newer IDLE/killed or tie in primary DB overrides stale RUNNING in legacy DB
+            let primaryDesktopDB = tmp.appendingPathComponent("primary-desktop.db")
+            let legacyDesktopDB = tmp.appendingPathComponent("legacy-desktop.db")
+            @MainActor func createStatusDB(at url: URL, entries: [(String, String, String, Int, Int, String, String)]) {
+                var db: OpaquePointer?
+                check(sqlite3_open(url.path, &db) == SQLITE_OK, "Open status DB \(url.lastPathComponent)")
+                let sql = """
+                CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT '',
+                    killed INTEGER NOT NULL DEFAULT 0,
+                    nesting_depth INTEGER NOT NULL DEFAULT 0,
+                    parent_conversation_id TEXT NOT NULL DEFAULT '',
+                    last_modified_time TEXT NOT NULL DEFAULT ''
+                );
+                """
+                check(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK, "Create status table")
+                for (cid, title, status, killed, depth, parent, ts) in entries {
+                    let ins = "INSERT INTO conversation_summaries VALUES ('\(cid)','\(title)','\(status)',\(killed),\(depth),'\(parent)','\(ts)');"
+                    check(sqlite3_exec(db, ins, nil, nil, nil) == SQLITE_OK, "Insert status row \(cid)")
+                }
+                sqlite3_close(db)
+            }
+            createStatusDB(at: primaryDesktopDB, entries: [
+                ("same-idle", "current", "CASCADE_RUN_STATUS_IDLE", 0, 0, "", "2026-12-14 01:59:00Z"),
+                ("same-killed", "killed", "CASCADE_RUN_STATUS_RUNNING", 1, 0, "", "2026-12-14 01:58:00Z"),
+                ("same-tie", "tie-primary", "CASCADE_RUN_STATUS_IDLE", 0, 0, "", "2026-12-14 01:30:00.100000+00:00"),
+                ("subsec-running", "old-idle-subsec", "CASCADE_RUN_STATUS_IDLE", 0, 0, "", "2026-12-14 01:30:00.100000+00:00"),
+                ("subsec-idle", "old-run-subsec", "CASCADE_RUN_STATUS_RUNNING", 0, 0, "", "2026-12-14 01:30:00.100000+00:00"),
+                ("still-running", "old-idle", "CASCADE_RUN_STATUS_IDLE", 0, 0, "", "2026-12-14 01:10:00Z"),
+            ])
+            createStatusDB(at: legacyDesktopDB, entries: [
+                ("same-idle", "stale", "CASCADE_RUN_STATUS_RUNNING", 0, 0, "", "2026-12-14 01:00:00Z"),
+                ("same-killed", "stale-live", "CASCADE_RUN_STATUS_RUNNING", 0, 0, "", "2026-12-14 01:00:00Z"),
+                ("same-tie", "tie-legacy", "CASCADE_RUN_STATUS_RUNNING", 0, 0, "", "2026-12-14 01:30:00.100000+00:00"),
+                ("subsec-running", "new-run-subsec", "CASCADE_RUN_STATUS_RUNNING", 0, 0, "", "2026-12-14 01:30:00.100005+00:00"),
+                ("subsec-idle", "new-idle-subsec", "CASCADE_RUN_STATUS_IDLE", 0, 0, "", "2026-12-14 01:30:00.900000+00:00"),
+                ("still-running", "active-legacy", "CASCADE_RUN_STATUS_RUNNING", 0, 0, "", "2026-12-14 01:55:00Z"),
+            ])
+            let reconDetector = RunningAgentDetector(
+                desktopDatabaseURLs: [primaryDesktopDB, legacyDesktopDB],
+                cliDatabaseURL: missingCli
+            )
+            let reconSummary = reconDetector.detect(
+                desktopProcessAlive: true,
+                cliProcessAlive: false,
+                now: now1
+            )
+            check(reconSummary.desktopAgents.map(\.id) == ["still-running", "subsec-running"],
+                  "Duplicate desktop DB reconciliation preserves microsecond precision and lets newer IDLE/killed or exact tie in primary override stale RUNNING")
+            check(reconSummary.desktopAgents.first?.title == "active-legacy"
+                    && reconSummary.desktopAgents.last?.title == "new-run-subsec",
+                  "Reconciled running agents use newer titles")
         }
 
         print("Summary: \(runner.passed) assertions passed, \(runner.failed) failed.")

@@ -83,23 +83,84 @@ public struct RunningAgentSummary: Sendable, Equatable {
     }
 }
 
+public enum TopologyQueryOutcome: Sendable, Equatable {
+    case success([RawTopologyRow])
+    case busy
+    case unavailable
+}
+
 /// Read-only detector for currently running Antigravity desktop & CLI agents
 /// via the local `conversation_summaries.db` SQLite databases (zero private APIs, zero third-party deps).
 public struct RunningAgentDetector: Sendable {
-    private final class LastKnownCache: Sendable {
-        private let state = Mutex<[String: [RunningAgentInfo]]>([:])
+    public typealias TopologyRowReader = @Sendable (URL) -> TopologyQueryOutcome
 
-        func get(for path: String, cutoff: Date) -> [RunningAgentInfo] {
+    private struct PreciseTimestamp: Sendable, Equatable {
+        let date: Date
+        let epochSec: Int64
+        let nanos: Int
+    }
+
+    private struct RawStatusRow: Sendable {
+        let id: String
+        let title: String
+        let status: String
+        let killed: Int
+        let nestingDepth: Int
+        let parentId: String
+        let lastModified: PreciseTimestamp?
+
+        var lastModifiedAt: Date? { lastModified?.date }
+    }
+
+    private final class StatusRowCache: Sendable {
+        struct Entry: Sendable {
+            let signature: String?
+            let rows: [RawStatusRow]
+        }
+
+        private let state = Mutex<[String: Entry]>([:])
+
+        func rowsIfSignatureMatches(_ signature: String, for key: String) -> [RawStatusRow]? {
             state.withLock { map in
-                (map[path] ?? []).filter { info in
-                    guard let ts = info.lastModifiedAt else { return false }
-                    return ts >= cutoff
-                }
+                guard let entry = map[key], entry.signature == signature else { return nil }
+                return entry.rows
             }
         }
 
-        func set(_ agents: [RunningAgentInfo], for path: String) {
-            state.withLock { $0[path] = agents }
+        func lastKnownRows(for key: String) -> [RawStatusRow]? {
+            state.withLock { $0[key]?.rows }
+        }
+
+        func set(rows: [RawStatusRow], signature: String?, for key: String) {
+            state.withLock { $0[key] = Entry(signature: signature, rows: rows) }
+        }
+
+        func clear(for key: String) {
+            state.withLock { _ = $0.removeValue(forKey: key) }
+        }
+    }
+
+    private final class TopologyRowCache: Sendable {
+        struct Entry: Sendable {
+            let signature: String?
+            let rows: [RawTopologyRow]
+        }
+
+        private let state = Mutex<[String: Entry]>([:])
+
+        func rowsIfSignatureMatches(_ signature: String, for path: String) -> [RawTopologyRow]? {
+            state.withLock { map in
+                guard let entry = map[path], entry.signature == signature else { return nil }
+                return entry.rows
+            }
+        }
+
+        func lastKnownRows(for path: String) -> [RawTopologyRow]? {
+            state.withLock { $0[path]?.rows }
+        }
+
+        func set(rows: [RawTopologyRow], signature: String?, for path: String) {
+            state.withLock { $0[path] = Entry(signature: signature, rows: rows) }
         }
 
         func clear(for path: String) {
@@ -107,8 +168,8 @@ public struct RunningAgentDetector: Sendable {
         }
     }
 
-    private enum QueryOutcome {
-        case success([RunningAgentInfo])
+    private enum StatusQueryOutcome: Sendable {
+        case success([RawStatusRow])
         case busy
         case unavailable
     }
@@ -118,21 +179,47 @@ public struct RunningAgentDetector: Sendable {
             .appendingPathComponent(".gemini/antigravity/conversation_summaries.db", isDirectory: false)
     }
 
+    /// Unified macOS desktop `conversation_summaries.db` candidate order matching the Antigravity plugin.
+    public static var defaultDesktopDatabaseURLs: [URL] {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return [
+            home.appendingPathComponent("Library/Application Support/Antigravity/conversation_summaries.db", isDirectory: false),
+            home.appendingPathComponent(".gemini/antigravity/conversation_summaries.db", isDirectory: false),
+        ]
+    }
+
     public static var defaultCLIDatabaseURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".gemini/antigravity-cli/conversation_summaries.db", isDirectory: false)
     }
 
-    public let desktopDatabaseURL: URL
+    public let desktopDatabaseURLs: [URL]
+    public var desktopDatabaseURL: URL {
+        desktopDatabaseURLs.first ?? Self.defaultDesktopDatabaseURL
+    }
     public let cliDatabaseURL: URL
-    private let cache = LastKnownCache()
+    private let statusCache = StatusRowCache()
+    private let topologyCache = TopologyRowCache()
+    private let topologyRowReader: TopologyRowReader
 
     public init(
-        desktopDatabaseURL: URL = RunningAgentDetector.defaultDesktopDatabaseURL,
-        cliDatabaseURL: URL = RunningAgentDetector.defaultCLIDatabaseURL
+        desktopDatabaseURLs: [URL] = RunningAgentDetector.defaultDesktopDatabaseURLs,
+        cliDatabaseURL: URL = RunningAgentDetector.defaultCLIDatabaseURL,
+        topologyRowReader: @escaping TopologyRowReader = RunningAgentDetector.queryTopologyRowsDefault(at:)
     ) {
-        self.desktopDatabaseURL = desktopDatabaseURL
+        self.desktopDatabaseURLs = desktopDatabaseURLs
         self.cliDatabaseURL = cliDatabaseURL
+        self.topologyRowReader = topologyRowReader
+    }
+
+    public init(
+        desktopDatabaseURL: URL,
+        cliDatabaseURL: URL = RunningAgentDetector.defaultCLIDatabaseURL,
+        topologyRowReader: @escaping TopologyRowReader = RunningAgentDetector.queryTopologyRowsDefault(at:)
+    ) {
+        self.desktopDatabaseURLs = [desktopDatabaseURL]
+        self.cliDatabaseURL = cliDatabaseURL
+        self.topologyRowReader = topologyRowReader
     }
 
     public func detect(
@@ -142,41 +229,69 @@ public struct RunningAgentDetector: Sendable {
         now: Date = Date(),
         maxStaleSeconds: TimeInterval = 6 * 3600
     ) -> RunningAgentSummary {
-        let desktop = detectSource(
-            at: desktopDatabaseURL,
-            source: .desktop,
-            sourceId: "desktop",
-            sourceLabel: nil,
-            processAlive: desktopProcessAlive,
-            now: now,
-            maxStaleSeconds: maxStaleSeconds
-        )
-        let cli = detectSource(
-            at: cliDatabaseURL,
-            source: .cli,
-            sourceId: "cli",
-            sourceLabel: nil,
-            processAlive: cliProcessAlive,
-            now: now,
-            maxStaleSeconds: maxStaleSeconds
-        )
+        let cutoff = now.addingTimeInterval(-maxStaleSeconds)
+        var seenDBs = Set<String>()
+        var desktopDBEntries: [(key: String, url: URL)] = []
+        for dbURL in desktopDatabaseURLs {
+            let canon = PathSafety.canonicalSystemPrefixPath(dbURL.path) ?? dbURL.standardizedFileURL.path
+            if seenDBs.insert(canon).inserted {
+                desktopDBEntries.append((key: canon, url: dbURL))
+            }
+        }
+
+        let desktop: [RunningAgentInfo]
+        if desktopProcessAlive {
+            var perDesktopRows: [[RawStatusRow]] = []
+            perDesktopRows.reserveCapacity(desktopDBEntries.count)
+            for (key, dbURL) in desktopDBEntries {
+                let rows = loadStatusRows(at: dbURL, key: key)
+                if !rows.isEmpty {
+                    perDesktopRows.append(rows)
+                }
+            }
+            let reconciledDesktop = Self.reconcileDuplicateStatusRows(perDesktopRows)
+            desktop = Self.summarizeRunningAgents(
+                from: reconciledDesktop,
+                source: .desktop,
+                sourceId: "desktop",
+                sourceLabel: nil,
+                cutoff: cutoff
+            )
+        } else {
+            for (key, _) in desktopDBEntries {
+                statusCache.clear(for: key)
+            }
+            desktop = []
+        }
+
+        let cliCanon = PathSafety.canonicalSystemPrefixPath(cliDatabaseURL.path) ?? cliDatabaseURL.standardizedFileURL.path
+        let cli: [RunningAgentInfo]
+        if seenDBs.insert(cliCanon).inserted {
+            cli = detectSource(
+                at: cliDatabaseURL,
+                key: cliCanon,
+                source: .cli,
+                sourceId: "cli",
+                sourceLabel: nil,
+                processAlive: cliProcessAlive,
+                cutoff: cutoff
+            )
+        } else {
+            cli = []
+        }
 
         var external: [RunningAgentInfo] = []
-        var seenDBs = Set<String>([
-            PathSafety.canonicalSystemPrefixPath(desktopDatabaseURL.path) ?? desktopDatabaseURL.standardizedFileURL.path,
-            PathSafety.canonicalSystemPrefixPath(cliDatabaseURL.path) ?? cliDatabaseURL.standardizedFileURL.path,
-        ])
         for spec in externalSources {
             let canon = PathSafety.canonicalSystemPrefixPath(spec.databaseURL.path) ?? spec.databaseURL.standardizedFileURL.path
             guard seenDBs.insert(canon).inserted else { continue }
             let agents = detectSource(
                 at: spec.databaseURL,
+                key: canon,
                 source: .external,
                 sourceId: spec.sourceId,
                 sourceLabel: spec.label,
                 processAlive: spec.processAlive,
-                now: now,
-                maxStaleSeconds: maxStaleSeconds
+                cutoff: cutoff
             )
             external.append(contentsOf: agents)
         }
@@ -184,40 +299,72 @@ public struct RunningAgentDetector: Sendable {
         return RunningAgentSummary(desktopAgents: desktop, cliAgents: cli, externalAgents: external)
     }
 
-    /// Loads read-only parent/child collaboration topology from desktop, CLI, and external `conversation_summaries.db`
-    /// combined with `.system_generated/swarm/swarm.json` regular-file markers under `brainDirectories`.
-    /// Reads only IDs, nesting depth, and `agent_name` — never prompts, previews, or message content.
-    public func loadTopology(
-        brainDirectories: [URL],
+    /// Reads and deterministically merges raw topology rows across all desktop, CLI, and external
+    /// `conversation_summaries.db` files, caching ONLY complete verified raw rows by DB/sidecar signature
+    /// and falling back to last-known rows on transient `SQLITE_BUSY` / `SQLITE_LOCKED`.
+    public func loadTopologyRows(
         additionalDatabaseURLs: [URL] = []
-    ) -> [String: ConversationTopologyNode] {
-        var rowsById: [String: RawTopologyRow] = [:]
-        var dbURLs: [URL] = []
+    ) -> [RawTopologyRow] {
+        var dbURLs: [(key: String, url: URL)] = []
         var seenDBPaths = Set<String>()
-        for url in [desktopDatabaseURL, cliDatabaseURL] + additionalDatabaseURLs {
+        for url in desktopDatabaseURLs + [cliDatabaseURL] + additionalDatabaseURLs {
             let key = PathSafety.canonicalSystemPrefixPath(url.path) ?? url.standardizedFileURL.path
             if seenDBPaths.insert(key).inserted {
-                dbURLs.append(url)
+                dbURLs.append((key: key, url: url))
             }
         }
-        for dbURL in dbURLs {
-            for row in queryTopologyRows(at: dbURL) {
-                if rowsById[row.conversationId] == nil {
-                    rowsById[row.conversationId] = row
+
+        var perDBRows: [[RawTopologyRow]] = []
+        perDBRows.reserveCapacity(dbURLs.count)
+
+        for (key, dbURL) in dbURLs {
+            // Always verify ancestor directories + main DB + -wal/-shm/-journal symlink safety BEFORE checking cache.
+            guard let preSig = PathSafety.databaseFileSignature(atPath: dbURL.path) else {
+                topologyCache.clear(for: key)
+                continue
+            }
+
+            if let cached = topologyCache.rowsIfSignatureMatches(preSig, for: key) {
+                perDBRows.append(cached)
+                continue
+            }
+
+            switch topologyRowReader(dbURL) {
+            case .success(let rows):
+                let postSig = PathSafety.databaseFileSignature(atPath: dbURL.path)
+                if let postSig {
+                    if postSig == preSig {
+                        topologyCache.set(rows: rows, signature: preSig, for: key)
+                    } else {
+                        // DB mutated during scan: keep fresh rows for busy fallback without pinning stale signature.
+                        topologyCache.set(rows: rows, signature: nil, for: key)
+                    }
+                    perDBRows.append(rows)
+                } else {
+                    topologyCache.clear(for: key)
                 }
+            case .busy:
+                // Never advance cached signature on busy/lock failure so unlock with unchanged signature retries immediately.
+                if let fallback = topologyCache.lastKnownRows(for: key) {
+                    perDBRows.append(fallback)
+                }
+            case .unavailable:
+                topologyCache.clear(for: key)
             }
         }
-        guard !rowsById.isEmpty else { return [:] }
 
+        return ConversationTopologyClassifier.mergeRawRows(perDBRows)
+    }
+
+    /// Checks `.system_generated/swarm/swarm.json` regular-file markers across `brainDirectories`
+    /// for all candidate parent conversation IDs.
+    public func loadSwarmCoordinatorIds(
+        candidateParentIds: Set<String>,
+        brainDirectories: [URL]
+    ) -> Set<String> {
+        guard !candidateParentIds.isEmpty, !brainDirectories.isEmpty else { return [] }
         var swarmCoordinatorIds = Set<String>()
-        var candidateParentIds = Set<String>()
-        for row in rowsById.values {
-            if !row.parentConversationId.isEmpty {
-                candidateParentIds.insert(row.parentConversationId)
-            }
-        }
-
-        for cid in candidateParentIds {
+        for cid in candidateParentIds where !cid.isEmpty {
             for brainDir in brainDirectories {
                 let markerPath = brainDir
                     .appendingPathComponent(cid, isDirectory: true)
@@ -229,16 +376,80 @@ public struct RunningAgentDetector: Sendable {
                 }
             }
         }
+        return swarmCoordinatorIds
+    }
 
-        return ConversationTopologyClassifier.classify(
-            rows: Array(rowsById.values),
-            swarmCoordinatorIds: swarmCoordinatorIds
+    /// Loads read-only parent/child collaboration topology from desktop, CLI, and external `conversation_summaries.db`
+    /// combined with `.system_generated/swarm/swarm.json` regular-file markers under `brainDirectories`.
+    /// Reads only IDs, nesting depth, and `agent_name` — never prompts, previews, or message content.
+    public func loadTopology(
+        brainDirectories: [URL],
+        additionalDatabaseURLs: [URL] = [],
+        persisted: [String: PersistedTopologyEntry] = [:]
+    ) -> [String: ConversationTopologyNode] {
+        let liveRows = loadTopologyRows(additionalDatabaseURLs: additionalDatabaseURLs)
+        guard !liveRows.isEmpty || !persisted.isEmpty else { return [:] }
+
+        var candidateParentIds = Set<String>()
+        for row in liveRows where !row.parentConversationId.isEmpty {
+            candidateParentIds.insert(row.parentConversationId)
+        }
+        for entry in persisted.values {
+            if let pid = entry.parentConversationId, !pid.isEmpty {
+                candidateParentIds.insert(pid)
+            }
+        }
+
+        let swarmCoordinatorIds = loadSwarmCoordinatorIds(
+            candidateParentIds: candidateParentIds,
+            brainDirectories: brainDirectories
+        )
+
+        return ConversationTopologyClassifier.resolveMerged(
+            liveRows: liveRows,
+            swarmCoordinatorIds: swarmCoordinatorIds,
+            persisted: persisted
+        ).nodes
+    }
+
+    /// Loads live topology rows, checks `swarm.json` markers across live and persisted parent edges,
+    /// and merges/persists monotonically through `ConversationTopologyStore`.
+    public func loadAndPersistTopology(
+        brainDirectories: [URL],
+        additionalDatabaseURLs: [URL] = [],
+        store: ConversationTopologyStore,
+        now: Date = Date(),
+        forceFlush: Bool = false
+    ) -> [String: ConversationTopologyNode] {
+        let liveRows = loadTopologyRows(additionalDatabaseURLs: additionalDatabaseURLs)
+        let persisted = store.snapshot(now: now)
+
+        var candidateParentIds = Set<String>()
+        for row in liveRows where !row.parentConversationId.isEmpty {
+            candidateParentIds.insert(row.parentConversationId)
+        }
+        for entry in persisted.values {
+            if let pid = entry.parentConversationId, !pid.isEmpty {
+                candidateParentIds.insert(pid)
+            }
+        }
+
+        let swarmCoordinatorIds = loadSwarmCoordinatorIds(
+            candidateParentIds: candidateParentIds,
+            brainDirectories: brainDirectories
+        )
+
+        return store.mergeAndPersist(
+            liveRows: liveRows,
+            swarmCoordinatorIds: swarmCoordinatorIds,
+            now: now,
+            forceFlush: forceFlush
         )
     }
 
-    private func queryTopologyRows(at url: URL) -> [RawTopologyRow] {
+    public static func queryTopologyRowsDefault(at url: URL) -> TopologyQueryOutcome {
         guard PathSafety.isDatabasePathSymlinkFree(atPath: url.path) else {
-            return []
+            return .unavailable
         }
 
         var db: OpaquePointer?
@@ -246,115 +457,240 @@ public struct RunningAgentDetector: Sendable {
         let openRC = sqlite3_open_v2(url.path, &db, openFlags, nil)
         guard openRC == SQLITE_OK, let db else {
             if let db { sqlite3_close(db) }
-            return []
+            return (openRC == SQLITE_BUSY || openRC == SQLITE_LOCKED) ? .busy : .unavailable
         }
         defer { sqlite3_close(db) }
 
         sqlite3_busy_timeout(db, 200)
 
-        // Verify required metadata columns exist before querying (gracefully degrades on older DB schemas).
+        // Verify required metadata columns exist before querying (optional `agent_name` degrades gracefully to "").
         var columns = Set<String>()
         var infoStmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "PRAGMA table_info(conversation_summaries)", -1, &infoStmt, nil) == SQLITE_OK,
-           let infoStmt {
-            defer { sqlite3_finalize(infoStmt) }
-            while sqlite3_step(infoStmt) == SQLITE_ROW {
+        let infoPrepRC = sqlite3_prepare_v2(db, "PRAGMA table_info(conversation_summaries)", -1, &infoStmt, nil)
+        guard infoPrepRC == SQLITE_OK, let infoStmt else {
+            return (infoPrepRC == SQLITE_BUSY || infoPrepRC == SQLITE_LOCKED) ? .busy : .unavailable
+        }
+        defer { sqlite3_finalize(infoStmt) }
+
+        var infoStepRC: Int32 = SQLITE_OK
+        while true {
+            infoStepRC = sqlite3_step(infoStmt)
+            if infoStepRC == SQLITE_ROW {
                 let colName = Self.columnText(infoStmt, index: 1)
                 if !colName.isEmpty {
                     columns.insert(colName)
                 }
+            } else {
+                break
             }
         }
-        guard columns.contains("conversation_id"),
-              columns.contains("parent_conversation_id"),
-              columns.contains("agent_name"),
-              columns.contains("nesting_depth") else {
-            return []
+        guard infoStepRC == SQLITE_DONE else {
+            return (infoStepRC == SQLITE_BUSY || infoStepRC == SQLITE_LOCKED) ? .busy : .unavailable
         }
 
-        let sql = """
-        SELECT conversation_id, parent_conversation_id, agent_name, nesting_depth
-        FROM conversation_summaries
-        """
+        guard columns.contains("conversation_id"),
+              columns.contains("parent_conversation_id"),
+              columns.contains("nesting_depth") else {
+            return .unavailable
+        }
+
+        let hasAgentName = columns.contains("agent_name")
+        let sql = hasAgentName
+            ? """
+            SELECT conversation_id, parent_conversation_id, agent_name, nesting_depth
+            FROM conversation_summaries
+            """
+            : """
+            SELECT conversation_id, parent_conversation_id, nesting_depth
+            FROM conversation_summaries
+            """
+
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-            return []
+        let prepRC = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+        guard prepRC == SQLITE_OK, let stmt else {
+            return (prepRC == SQLITE_BUSY || prepRC == SQLITE_LOCKED) ? .busy : .unavailable
         }
         defer { sqlite3_finalize(stmt) }
 
         var rows: [RawTopologyRow] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let cid = Self.columnText(stmt, index: 0)
-            guard !cid.isEmpty else { continue }
-            let parentId = Self.columnText(stmt, index: 1)
-            let agentName = Self.columnText(stmt, index: 2)
-            let depth = Int(sqlite3_column_int(stmt, 3))
-            rows.append(
-                RawTopologyRow(
-                    conversationId: cid,
-                    parentConversationId: parentId,
-                    agentName: agentName,
-                    nestingDepth: depth
+        var stepRC: Int32 = SQLITE_OK
+        while true {
+            stepRC = sqlite3_step(stmt)
+            if stepRC == SQLITE_ROW {
+                let cid = Self.columnText(stmt, index: 0).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cid.isEmpty else { continue }
+                let parentId = Self.columnText(stmt, index: 1).trimmingCharacters(in: .whitespacesAndNewlines)
+                let agentName = hasAgentName
+                    ? Self.columnText(stmt, index: 2).trimmingCharacters(in: .whitespacesAndNewlines)
+                    : ""
+                let depthIdx: Int32 = hasAgentName ? 3 : 2
+                let depth = max(0, Int(sqlite3_column_int(stmt, depthIdx)))
+                rows.append(
+                    RawTopologyRow(
+                        conversationId: cid,
+                        parentConversationId: parentId,
+                        agentName: agentName,
+                        nestingDepth: depth
+                    )
                 )
-            )
+            } else {
+                break
+            }
         }
-        return rows
+        guard stepRC == SQLITE_DONE else {
+            return (stepRC == SQLITE_BUSY || stepRC == SQLITE_LOCKED) ? .busy : .unavailable
+        }
+        return .success(rows)
     }
 
     private func detectSource(
         at url: URL,
+        key: String,
         source: RunningAgentSource,
         sourceId: String,
         sourceLabel: String?,
         processAlive: Bool,
-        now: Date,
-        maxStaleSeconds: TimeInterval
+        cutoff: Date
     ) -> [RunningAgentInfo] {
         guard processAlive else {
-            cache.clear(for: url.path)
+            statusCache.clear(for: key)
             return []
         }
+        let rows = loadStatusRows(at: url, key: key)
+        return Self.summarizeRunningAgents(
+            from: rows,
+            source: source,
+            sourceId: sourceId,
+            sourceLabel: sourceLabel,
+            cutoff: cutoff
+        )
+    }
 
-        let cutoff = now.addingTimeInterval(-maxStaleSeconds)
-        switch queryRunningAgents(at: url, source: source, sourceId: sourceId, sourceLabel: sourceLabel, cutoff: cutoff) {
-        case .success(let agents):
-            cache.set(agents, for: url.path)
-            return agents
-        case .busy:
-            // Preserve last known non-stale agents when SQLite is momentarily locked by writer,
-            // refreshing `sourceLabel` so renames take effect immediately.
-            return cache.get(for: url.path, cutoff: cutoff).map { cached in
-                RunningAgentInfo(
-                    id: cached.id,
-                    title: cached.title,
-                    source: cached.source,
-                    sourceId: sourceId,
-                    sourceLabel: sourceLabel,
-                    subagentCount: cached.subagentCount,
-                    lastModifiedAt: cached.lastModifiedAt
-                )
+    private func loadStatusRows(at url: URL, key: String) -> [RawStatusRow] {
+        guard let preSig = PathSafety.databaseFileSignature(atPath: url.path) else {
+            statusCache.clear(for: key)
+            return []
+        }
+        if let cached = statusCache.rowsIfSignatureMatches(preSig, for: key) {
+            return cached
+        }
+        switch Self.queryStatusRows(at: url) {
+        case .success(let rows):
+            let postSig = PathSafety.databaseFileSignature(atPath: url.path)
+            if let postSig {
+                statusCache.set(rows: rows, signature: postSig == preSig ? preSig : nil, for: key)
+                return rows
+            } else {
+                statusCache.clear(for: key)
+                return []
             }
+        case .busy:
+            return statusCache.lastKnownRows(for: key) ?? []
         case .unavailable:
-            cache.clear(for: url.path)
+            statusCache.clear(for: key)
             return []
         }
     }
 
-    private struct RawRow {
-        let id: String
-        let title: String
-        let nestingDepth: Int
-        let parentId: String
-        let lastModifiedAt: Date
+    private static func isNewerTimestamp(_ incoming: PreciseTimestamp?, than existing: PreciseTimestamp?) -> Bool {
+        guard let inc = incoming else { return false }
+        guard let cur = existing else { return true }
+        if inc.epochSec != cur.epochSec { return inc.epochSec > cur.epochSec }
+        return inc.nanos > cur.nanos
     }
 
-    private func queryRunningAgents(
-        at url: URL,
+    /// Reconciles duplicate conversation rows across desktop DB candidates by nanosecond-exact recency,
+    /// with earlier canonical desktop DB winning on exact timestamp ties, BEFORE filtering running status.
+    private static func reconcileDuplicateStatusRows(_ perDBRows: [[RawStatusRow]]) -> [RawStatusRow] {
+        var byId: [String: RawStatusRow] = [:]
+        for rows in perDBRows {
+            for row in rows {
+                guard let existing = byId[row.id] else {
+                    byId[row.id] = row
+                    continue
+                }
+                if Self.isNewerTimestamp(row.lastModified, than: existing.lastModified) {
+                    byId[row.id] = RawStatusRow(
+                        id: row.id,
+                        title: row.title.isEmpty ? existing.title : row.title,
+                        status: row.status,
+                        killed: row.killed,
+                        nestingDepth: row.nestingDepth,
+                        parentId: row.parentId,
+                        lastModified: row.lastModified
+                    )
+                } else if existing.title.isEmpty && !row.title.isEmpty {
+                    byId[row.id] = RawStatusRow(
+                        id: existing.id,
+                        title: row.title,
+                        status: existing.status,
+                        killed: existing.killed,
+                        nestingDepth: existing.nestingDepth,
+                        parentId: existing.parentId,
+                        lastModified: existing.lastModified
+                    )
+                }
+            }
+        }
+        return Array(byId.values)
+    }
+
+    private static func summarizeRunningAgents(
+        from rows: [RawStatusRow],
         source: RunningAgentSource,
         sourceId: String,
         sourceLabel: String?,
         cutoff: Date
-    ) -> QueryOutcome {
+    ) -> [RunningAgentInfo] {
+        // Treat unparseable or missing timestamps as stale rather than immortal running rows.
+        let activeRows = rows.filter { row in
+            guard row.status == "CASCADE_RUN_STATUS_RUNNING", row.killed == 0 else { return false }
+            guard let ts = row.lastModifiedAt else { return false }
+            return ts >= cutoff
+        }
+
+        let topLevel = activeRows.filter { $0.nestingDepth == 0 }
+        let topLevelIds = Set(topLevel.map(\.id))
+
+        // Map parent relationships so multi-level running subagents roll up to their top-level ancestor.
+        var parentById: [String: String] = [:]
+        for row in activeRows where !row.parentId.isEmpty {
+            parentById[row.id] = row.parentId
+        }
+
+        var subagentCountByTopId: [String: Int] = [:]
+        for row in activeRows where row.nestingDepth > 0 {
+            var cursor = row.parentId
+            var visited = Set<String>([row.id])
+            while !cursor.isEmpty, !visited.contains(cursor) {
+                visited.insert(cursor)
+                if topLevelIds.contains(cursor) {
+                    subagentCountByTopId[cursor, default: 0] += 1
+                    break
+                }
+                cursor = parentById[cursor] ?? ""
+            }
+        }
+
+        return topLevel.map { row in
+            RunningAgentInfo(
+                id: row.id,
+                title: row.title.isEmpty ? String(row.id.prefix(8)) : row.title,
+                source: source,
+                sourceId: sourceId,
+                sourceLabel: sourceLabel,
+                subagentCount: subagentCountByTopId[row.id] ?? 0,
+                lastModifiedAt: row.lastModifiedAt
+            )
+        }.sorted { lhs, rhs in
+            let l = lhs.lastModifiedAt ?? .distantPast
+            let r = rhs.lastModifiedAt ?? .distantPast
+            if l != r { return l > r }
+            return lhs.id < rhs.id
+        }
+    }
+
+    private static func queryStatusRows(at url: URL) -> StatusQueryOutcome {
         guard PathSafety.isDatabasePathSymlinkFree(atPath: url.path) else {
             return .unavailable
         }
@@ -371,10 +707,8 @@ public struct RunningAgentDetector: Sendable {
         sqlite3_busy_timeout(db, 200)
 
         let sql = """
-        SELECT conversation_id, title, nesting_depth, parent_conversation_id, last_modified_time
+        SELECT conversation_id, title, status, killed, nesting_depth, parent_conversation_id, last_modified_time
         FROM conversation_summaries
-        WHERE status = 'CASCADE_RUN_STATUS_RUNNING' AND killed = 0
-        ORDER BY last_modified_time DESC
         """
 
         var stmt: OpaquePointer?
@@ -384,7 +718,7 @@ public struct RunningAgentDetector: Sendable {
         }
         defer { sqlite3_finalize(stmt) }
 
-        var rows: [RawRow] = []
+        var rows: [RawStatusRow] = []
         var stepRC: Int32 = SQLITE_OK
         while true {
             stepRC = sqlite3_step(stmt)
@@ -392,22 +726,20 @@ public struct RunningAgentDetector: Sendable {
                 let id = Self.columnText(stmt, index: 0)
                 guard !id.isEmpty else { continue }
                 let title = Self.columnText(stmt, index: 1).trimmingCharacters(in: .whitespacesAndNewlines)
-                let depth = Int(sqlite3_column_int(stmt, 2))
-                let parentId = Self.columnText(stmt, index: 3)
-                let rawTime = Self.columnText(stmt, index: 4)
-
-                // Treat unparseable or missing timestamps as stale rather than immortal running rows.
-                guard let parsedTime = Self.parseSQLiteTimestamp(rawTime), parsedTime >= cutoff else {
-                    continue
-                }
-
+                let status = Self.columnText(stmt, index: 2)
+                let killed = Int(sqlite3_column_int(stmt, 3))
+                let depth = Int(sqlite3_column_int(stmt, 4))
+                let parentId = Self.columnText(stmt, index: 5)
+                let rawTime = Self.columnText(stmt, index: 6)
                 rows.append(
-                    RawRow(
+                    RawStatusRow(
                         id: id,
                         title: title,
+                        status: status,
+                        killed: killed,
                         nestingDepth: depth,
                         parentId: parentId,
-                        lastModifiedAt: parsedTime
+                        lastModified: Self.parseSQLiteTimestampPrecise(rawTime)
                     )
                 )
             } else {
@@ -418,42 +750,7 @@ public struct RunningAgentDetector: Sendable {
         guard stepRC == SQLITE_DONE else {
             return (stepRC == SQLITE_BUSY || stepRC == SQLITE_LOCKED) ? .busy : .unavailable
         }
-
-        let topLevel = rows.filter { $0.nestingDepth == 0 }
-        let topLevelIds = Set(topLevel.map(\.id))
-
-        // Map parent relationships so multi-level running subagents roll up to their top-level ancestor.
-        var parentById: [String: String] = [:]
-        for row in rows where !row.parentId.isEmpty {
-            parentById[row.id] = row.parentId
-        }
-
-        var subagentCountByTopId: [String: Int] = [:]
-        for row in rows where row.nestingDepth > 0 {
-            var cursor = row.parentId
-            var visited = Set<String>([row.id])
-            while !cursor.isEmpty, !visited.contains(cursor) {
-                visited.insert(cursor)
-                if topLevelIds.contains(cursor) {
-                    subagentCountByTopId[cursor, default: 0] += 1
-                    break
-                }
-                cursor = parentById[cursor] ?? ""
-            }
-        }
-
-        let agents = topLevel.map { row in
-            RunningAgentInfo(
-                id: row.id,
-                title: row.title.isEmpty ? String(row.id.prefix(8)) : row.title,
-                source: source,
-                sourceId: sourceId,
-                sourceLabel: sourceLabel,
-                subagentCount: subagentCountByTopId[row.id] ?? 0,
-                lastModifiedAt: row.lastModifiedAt
-            )
-        }
-        return .success(agents)
+        return .success(rows)
     }
 
     private static func columnText(_ stmt: OpaquePointer, index: Int32) -> String {
@@ -462,8 +759,12 @@ public struct RunningAgentDetector: Sendable {
     }
 
     /// Parses SQLite timestamps such as `2026-11-28 07:34:08.83818+00:00`, RFC 3339 strings,
-    /// or timezone-less UTC strings like `2026-11-28 07:34:08`.
+    /// or timezone-less UTC strings like `2026-11-28 07:34:08`, preserving fractional seconds.
     public static func parseSQLiteTimestamp(_ raw: String) -> Date? {
+        parseSQLiteTimestampPrecise(raw)?.date
+    }
+
+    private static func parseSQLiteTimestampPrecise(_ raw: String) -> PreciseTimestamp? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
@@ -476,33 +777,45 @@ public struct RunningAgentDetector: Sendable {
             }
         }
 
-        // Strip arbitrary-precision fractional seconds (e.g. .83818 or .311557) for rock-solid ISO-8601 parsing
-        if let dotIdx = normalized.firstIndex(of: ".") {
-            var tzIdx = normalized.index(after: dotIdx)
+        // Extract arbitrary-precision fractional seconds (up to nanosecond resolution) before whole-second ISO-8601 parsing.
+        var nanos = 0
+        if let tIdx = normalized.firstIndex(of: "T"),
+           let dotIdx = normalized[tIdx...].firstIndex(of: ".") {
+            let fracStart = normalized.index(after: dotIdx)
+            var tzIdx = fracStart
             while tzIdx < normalized.endIndex, normalized[tzIdx].isNumber {
                 tzIdx = normalized.index(after: tzIdx)
+            }
+            let fracDigits = String(normalized[fracStart..<tzIdx])
+            if !fracDigits.isEmpty {
+                let clamped = String(fracDigits.prefix(9))
+                let padded = clamped + String(repeating: "0", count: max(0, 9 - clamped.count))
+                nanos = Int(padded) ?? 0
             }
             normalized.removeSubrange(dotIdx..<tzIdx)
         }
 
+        let baseDate: Date?
         if let parsed = ISO8601DateParser.parse(normalized) {
-            return parsed
+            baseDate = parsed
+        } else {
+            // Fallback for timezone-less SQLite timestamps (e.g. CURRENT_TIMESTAMP -> UTC).
+            let hasTimeZone: Bool
+            if let tIdx = normalized.firstIndex(of: "T") {
+                let timePart = normalized[normalized.index(after: tIdx)...]
+                hasTimeZone = timePart.contains("Z")
+                    || timePart.contains("z")
+                    || timePart.contains("+")
+                    || timePart.contains("-")
+            } else {
+                hasTimeZone = false
+            }
+            baseDate = hasTimeZone ? nil : ISO8601DateParser.parse(normalized + "Z")
         }
 
-        // Fallback for timezone-less SQLite timestamps (e.g. CURRENT_TIMESTAMP -> UTC).
-        let hasTimeZone: Bool
-        if let tIdx = normalized.firstIndex(of: "T") {
-            let timePart = normalized[normalized.index(after: tIdx)...]
-            hasTimeZone = timePart.contains("Z")
-                || timePart.contains("z")
-                || timePart.contains("+")
-                || timePart.contains("-")
-        } else {
-            hasTimeZone = false
-        }
-        if !hasTimeZone {
-            return ISO8601DateParser.parse(normalized + "Z")
-        }
-        return nil
+        guard let baseDate else { return nil }
+        let epochSec = Int64(baseDate.timeIntervalSince1970.rounded())
+        let fullDate = nanos > 0 ? baseDate.addingTimeInterval(Double(nanos) / 1_000_000_000.0) : baseDate
+        return PreciseTimestamp(date: fullDate, epochSec: epochSec, nanos: nanos)
     }
 }

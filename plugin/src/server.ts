@@ -612,7 +612,7 @@ async function main(): Promise<void> {
   const dataDir = parseDataDirArg(process.argv.slice(2));
   const selfDir = path.dirname(fileURLToPath(import.meta.url));
   const manifestPath = path.resolve(selfDir, '..', 'plugin.json');
-  const { server } = createUsageMonitorServer({
+  const { server, engine } = createUsageMonitorServer({
     pathOptions: { dataDir },
     serverDir: selfDir,
   });
@@ -621,6 +621,7 @@ async function main(): Promise<void> {
   startUninstallWatchdog({
     manifestPath,
     onUninstalled: async () => {
+      engine.close({ flush: false });
       try {
         await server.close();
       } catch {

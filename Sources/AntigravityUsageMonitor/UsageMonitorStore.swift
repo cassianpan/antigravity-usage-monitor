@@ -63,6 +63,7 @@ final class UsageMonitorStore {
     private let quotaEvaluator: QuotaEvaluator
     private let quotaEstimator: QuotaEstimator
     private let runningAgentDetector: RunningAgentDetector
+    private let topologyStore: ConversationTopologyStore
     private let silentSyncer: SilentCLISyncer
     private let updateChecker: UpdateChecker
     let externalSourceStore: ExternalSourceStore
@@ -190,7 +191,9 @@ final class UsageMonitorStore {
         brainDirectory: URL? = nil,
         cliConfigDirectory: URL = StatusLineBridgeInstaller.defaultCLIConfigDirectory,
         pluginInstaller: AntigravityPluginInstaller = AntigravityPluginInstaller(),
-        externalSourcesURL: URL? = nil
+        externalSourcesURL: URL? = nil,
+        topologyStoreURL: URL? = nil,
+        runningAgentDetector: RunningAgentDetector? = nil
     ) {
         self.preferences = preferences
         let resolvedSourcesURL: URL
@@ -201,18 +204,34 @@ final class UsageMonitorStore {
         } else {
             resolvedSourcesURL = ExternalSourceStore.defaultSourcesURL
         }
+        let resolvedTopologyURL: URL
+        if let topologyStoreURL {
+            resolvedTopologyURL = topologyStoreURL
+        } else if let brainDirectory {
+            resolvedTopologyURL = brainDirectory.appendingPathComponent(".usage-monitor-topology-v1.json")
+        } else {
+            resolvedTopologyURL = ConversationTopologyStore.defaultTopologyURL
+        }
         let sourceStore = ExternalSourceStore(fileURL: resolvedSourcesURL)
         self.externalSourceStore = sourceStore
         let initialSnapshot = sourceStore.snapshot()
         self.externalSources = initialSnapshot.sources
-        // Store durable ledger & quota calibration under ~/Library/Application Support/AntigravityUsageMonitor/
-        // so writes never wake the cliConfigDirectory snapshot watcher.
+        // Store durable ledger, topology & quota calibration under ~/Library/Application Support/AntigravityUsageMonitor/
+        // so writes never wake the cliConfigDirectory snapshot watcher; custom brainDirectory isolates all stores & DBs.
+        let resolvedCalibrationURL: URL
         if let brainDirectory {
+            let isolatedLedgerURL = brainDirectory.appendingPathComponent(".usage-monitor-ledger-v1.json")
+            resolvedCalibrationURL = brainDirectory.appendingPathComponent(".usage-monitor-quota-calibration-v1.json")
             self.transcriptIndex = TranscriptIndex(
                 brainDirectory: brainDirectory,
-                ledgerURL: UsageLedger.defaultLedgerURL
+                ledgerURL: isolatedLedgerURL
+            )
+            self.runningAgentDetector = runningAgentDetector ?? RunningAgentDetector(
+                desktopDatabaseURLs: [brainDirectory.appendingPathComponent(".isolated-desktop-summaries.db")],
+                cliDatabaseURL: brainDirectory.appendingPathComponent(".isolated-cli-summaries.db")
             )
         } else {
+            resolvedCalibrationURL = QuotaEstimator.defaultCalibrationURL
             let enabledExternal = initialSnapshot.sources
                 .filter { $0.status == .enabled }
                 .map { $0.toTranscriptSource() }
@@ -220,12 +239,13 @@ final class UsageMonitorStore {
                 sources: TranscriptIndex.defaultSources + enabledExternal,
                 ledgerURL: UsageLedger.defaultLedgerURL
             )
+            self.runningAgentDetector = runningAgentDetector ?? RunningAgentDetector()
         }
         self.sourceConfigGeneration = self.transcriptIndex.sourceGeneration
         self.aggregator = UsageAggregator()
         self.quotaEvaluator = QuotaEvaluator()
-        self.quotaEstimator = QuotaEstimator(fileURL: QuotaEstimator.defaultCalibrationURL)
-        self.runningAgentDetector = RunningAgentDetector()
+        self.quotaEstimator = QuotaEstimator(fileURL: resolvedCalibrationURL)
+        self.topologyStore = ConversationTopologyStore(fileURL: resolvedTopologyURL)
         self.bridgeInstaller = StatusLineBridgeInstaller(cliConfigDirectory: cliConfigDirectory)
         self.pluginInstaller = pluginInstaller
         self.pluginStatus = AntigravityPluginStatus(
@@ -437,6 +457,7 @@ final class UsageMonitorStore {
         let evaluator = quotaEvaluator
         let estimator = quotaEstimator
         let agentDetector = runningAgentDetector
+        let topoStore = topologyStore
         let installer = bridgeInstaller
         let sourceStore = externalSourceStore
         let billingDay = preferences.billingDay > 0 ? preferences.billingDay : nil
@@ -465,9 +486,11 @@ final class UsageMonitorStore {
                 }
                 let evidenceSnap = index.telemetryEvidenceSnapshot()
                 let switchSignalsByConv = index.turnSwitchSignalsSnapshot()
-                let topology = agentDetector.loadTopology(
+                let topology = agentDetector.loadAndPersistTopology(
                     brainDirectories: index.brainDirectories,
-                    additionalDatabaseURLs: externalDBURLs
+                    additionalDatabaseURLs: externalDBURLs,
+                    store: topoStore,
+                    now: now
                 )
                 let procs = ProcessMonitor.detectRunningProcesses(excluding: selfPid)
                 let desktopAlive = procs.contains { $0.name == "Antigravity" }
@@ -771,6 +794,7 @@ final class UsageMonitorStore {
             self.wakeObserver = nil
         }
         transcriptIndex.flushLedger()
+        topologyStore.closeAndFlush()
     }
 
     func syncOfficialOnPanelOpen() async {
