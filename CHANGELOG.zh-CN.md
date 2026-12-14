@@ -7,6 +7,15 @@
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-14
+
+### 修复
+
+- **修复模型悬停「来源（蜂群 / Teamwork / 子代理）」偶发消失与冷启动滞后，并重构双端协作拓扑缓存（#25 / #26）**
+  - 新增独立持久化文件 `usage-monitor-topology-v1.json`（`0600` 原子写入、`futureVersion` 只读，仅存 UUID、层级整数、4 态模式与 `isBuiltinSubagent` 布尔标记，保持 `UsageLedger` v1 与 `SourceAttributionStore` v1 schema 不变），解决冷启动、SQLite 锁冲突或历史 DB 清理导致来源归属丢失的问题。
+  - 双端读取 `conversation_summaries.db` 严格校验 `SQLITE_DONE` 与读前后 `(db, -wal, -shm, -journal)` 签名及防符号链接，仅缓存原始行并在 `SQLITE_BUSY` 时沿用旧缓存不推进签名；插件端移除 `LIMIT 2000` 截断并合并全部 Desktop 候选库，重复 Desktop 状态按纳秒级时间戳裁决，避免旧库 `RUNNING` 覆盖新库已结束状态。
+  - 双端统一图优先根解析与祖先链校验，防止同根下中间祖先改挂遗留旧树模式，并通过共享测试样例文件 `shared/topology-merge-fixtures.json` 校验 Swift 与插件一致性。
+
 ## [0.6.1] - 2026-12-13
 
 ### 修复

@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-14
+
+### Fixed
+
+- **Fix disappearing model collaboration source attribution ("Swarm / Teamwork / Subagent") and refactor topology caching across Swift and Plugin (#25 / #26)**
+  - Persists privacy-safe collaboration topology (`parentConversationId`, `rootConversationId`, `nestingDepth`, 4-state `mode`, and `isBuiltinSubagent`) in standalone `usage-monitor-topology-v1.json` (`0600` atomic writes, future-version read-only, zero changes to `UsageLedger` v1 or `SourceAttributionStore` v1), so cold starts, SQLite lock contention, or DB history cleanup no longer erase model source breakdowns.
+  - Verifies SQLite `SQLITE_DONE` completion and pre/post `(db, -wal, -shm, -journal)` file signatures with symlink refusal; caches raw SQLite rows only, falls back cleanly on `SQLITE_BUSY` without advancing signatures, removes the plugin `LIMIT 2000` cap, merges all Desktop DB candidates, and reconciles duplicate desktop running statuses by nanosecond timestamp precision.
+  - Unifies Swift and Plugin topology resolution with ancestor-chain validation on reparenting, verified via shared parity fixtures (`shared/topology-merge-fixtures.json`).
+
 ## [0.6.1] - 2026-12-13
 
 ### Fixed
