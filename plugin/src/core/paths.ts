@@ -49,9 +49,11 @@ export interface ResolvedPaths {
   legacyMacPlistPath: string | null;
   legacyMacSourcesPath: string | null;
   legacyMacAttributionPath: string | null;
+  legacyMacTopologyPath: string | null;
   pluginLedgerPath: string;
   pluginSourcesPath: string;
   pluginAttributionPath: string;
+  pluginTopologyPath: string;
   sourcesConfigCandidates: string[];
   extraDataDirsEnvRaw: string;
   isCustomBrainDir: boolean;
@@ -548,9 +550,12 @@ export function resolvePaths(options: PathResolverOptions = {}): ResolvedPaths {
     env.AUM_SNAPSHOT_PATH?.trim() ||
     join(homeDir, '.gemini', 'antigravity-cli', 'usage-monitor-snapshot.json');
 
+  const explicitCliDbPath = env.AUM_CLI_DB_PATH?.trim() || '';
   const cliDbPath =
-    env.AUM_CLI_DB_PATH?.trim() ||
-    join(homeDir, '.gemini', 'antigravity-cli', 'conversation_summaries.db');
+    explicitCliDbPath ||
+    (!isCustomBrainDir
+      ? join(homeDir, '.gemini', 'antigravity-cli', 'conversation_summaries.db')
+      : '');
 
   const appData = env.APPDATA?.trim() || join(homeDir, 'AppData', 'Roaming');
   const xdgConfigHome = env.XDG_CONFIG_HOME?.trim() || join(homeDir, '.config');
@@ -575,9 +580,12 @@ export function resolvePaths(options: PathResolverOptions = {}): ResolvedPaths {
     ];
   }
 
-  const desktopDbCandidates = env.AUM_DESKTOP_DB_PATH?.trim()
-    ? dedupePaths([env.AUM_DESKTOP_DB_PATH], platform)
-    : dedupePaths(defaultDesktopDbs, platform);
+  const explicitDesktopDbPath = env.AUM_DESKTOP_DB_PATH?.trim() || '';
+  const desktopDbCandidates = explicitDesktopDbPath
+    ? dedupePaths([explicitDesktopDbPath], platform)
+    : isCustomBrainDir
+      ? []
+      : dedupePaths(defaultDesktopDbs, platform);
 
   const explicitLegacyMacDir = env.AUM_LEGACY_MAC_DIR?.trim() || null;
   const legacyMacDir =
@@ -585,6 +593,11 @@ export function resolvePaths(options: PathResolverOptions = {}): ResolvedPaths {
     (platform === 'darwin'
       ? join(homeDir, 'Library', 'Application Support', 'AntigravityUsageMonitor')
       : null);
+  const legacyMacTopologyPath = explicitLegacyMacDir
+    ? join(explicitLegacyMacDir, 'usage-monitor-topology-v1.json')
+    : !isCustomBrainDir && legacyMacDir
+      ? join(legacyMacDir, 'usage-monitor-topology-v1.json')
+      : null;
 
   const explicitPlistPath = env.AUM_LEGACY_MAC_PLIST_PATH?.trim() || null;
   const legacyMacPlistPath =
@@ -634,9 +647,11 @@ export function resolvePaths(options: PathResolverOptions = {}): ResolvedPaths {
     legacyMacAttributionPath: legacyMacDir
       ? join(legacyMacDir, 'usage-monitor-attribution-v1.json')
       : null,
+    legacyMacTopologyPath,
     pluginLedgerPath: join(dataDir, 'usage-monitor-ledger-v1.json'),
     pluginSourcesPath,
     pluginAttributionPath: join(dataDir, 'usage-monitor-attribution-v1.json'),
+    pluginTopologyPath: join(dataDir, 'usage-monitor-topology-v1.json'),
     sourcesConfigCandidates,
     extraDataDirsEnvRaw: env.AUM_EXTRA_DATA_DIRS?.trim() || '',
     isCustomBrainDir,

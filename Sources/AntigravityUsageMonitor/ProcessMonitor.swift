@@ -257,15 +257,11 @@ enum ProcessMonitor {
         detector: RunningAgentDetector,
         additionalDatabaseURLs: [URL] = []
     ) -> String {
-        var paths = [
-            detector.desktopDatabaseURL.path,
-            detector.desktopDatabaseURL.path + "-wal",
-            detector.cliDatabaseURL.path,
-            detector.cliDatabaseURL.path + "-wal",
-        ]
-        for dbURL in additionalDatabaseURLs {
+        var paths: [String] = []
+        for dbURL in detector.desktopDatabaseURLs + [detector.cliDatabaseURL] + additionalDatabaseURLs {
             paths.append(dbURL.path)
             paths.append(dbURL.path + "-wal")
+            paths.append(dbURL.path + "-journal")
         }
         return paths.map { fileSignature(atPath: $0) ?? "-" }.joined(separator: "|")
     }

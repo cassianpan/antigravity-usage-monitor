@@ -166,6 +166,82 @@ public struct RawTopologyRow: Sendable, Equatable {
     }
 }
 
+public struct PersistedTopologyEntry: Codable, Sendable, Equatable {
+    public let parentConversationId: String?
+    public let rootConversationId: String
+    public let nestingDepth: Int
+    public let mode: CollaborationMode
+    public let isBuiltinSubagent: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case parentConversationId
+        case rootConversationId
+        case nestingDepth
+        case mode
+        case isBuiltinSubagent
+    }
+
+    public init(
+        parentConversationId: String? = nil,
+        rootConversationId: String,
+        nestingDepth: Int = 0,
+        mode: CollaborationMode,
+        isBuiltinSubagent: Bool = false
+    ) {
+        let trimmedParent = parentConversationId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.parentConversationId = (trimmedParent?.isEmpty == false) ? trimmedParent : nil
+        self.rootConversationId = rootConversationId.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.nestingDepth = max(0, nestingDepth)
+        self.mode = mode
+        self.isBuiltinSubagent = isBuiltinSubagent
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rawParent = try container.decodeIfPresent(String.self, forKey: .parentConversationId)
+        let rawRoot = try container.decode(String.self, forKey: .rootConversationId)
+        let rawDepth = try container.decodeIfPresent(Int.self, forKey: .nestingDepth) ?? 0
+        let decodedMode = try container.decode(CollaborationMode.self, forKey: .mode)
+        let decodedBuiltin = try container.decodeIfPresent(Bool.self, forKey: .isBuiltinSubagent) ?? false
+
+        let trimmedRoot = rawRoot.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedRoot.isEmpty else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .rootConversationId,
+                in: container,
+                debugDescription: "rootConversationId must not be empty"
+            )
+        }
+        guard rawDepth >= 0 else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .nestingDepth,
+                in: container,
+                debugDescription: "nestingDepth must be non-negative"
+            )
+        }
+        self.init(
+            parentConversationId: rawParent,
+            rootConversationId: trimmedRoot,
+            nestingDepth: rawDepth,
+            mode: decodedMode,
+            isBuiltinSubagent: decodedBuiltin
+        )
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        if let parentConversationId, !parentConversationId.isEmpty {
+            try container.encode(parentConversationId, forKey: .parentConversationId)
+        }
+        try container.encode(rootConversationId, forKey: .rootConversationId)
+        try container.encode(nestingDepth, forKey: .nestingDepth)
+        try container.encode(mode, forKey: .mode)
+        if isBuiltinSubagent {
+            try container.encode(true, forKey: .isBuiltinSubagent)
+        }
+    }
+}
+
 public struct ConversationTopologyNode: Sendable, Equatable {
     public let conversationId: String
     public let parentConversationId: String?
@@ -173,6 +249,7 @@ public struct ConversationTopologyNode: Sendable, Equatable {
     public let agentName: String
     public let nestingDepth: Int
     public let mode: CollaborationMode
+    public let isBuiltinSubagent: Bool
 
     public init(
         conversationId: String,
@@ -180,14 +257,16 @@ public struct ConversationTopologyNode: Sendable, Equatable {
         rootConversationId: String,
         agentName: String,
         nestingDepth: Int,
-        mode: CollaborationMode
+        mode: CollaborationMode,
+        isBuiltinSubagent: Bool = false
     ) {
         self.conversationId = conversationId
         self.parentConversationId = parentConversationId
         self.rootConversationId = rootConversationId
         self.agentName = agentName
-        self.nestingDepth = nestingDepth
+        self.nestingDepth = max(0, nestingDepth)
         self.mode = mode
+        self.isBuiltinSubagent = isBuiltinSubagent
     }
 }
 
@@ -202,66 +281,395 @@ public enum ConversationTopologyClassifier {
         return lower == "teamwork" || lower.hasPrefix("teamwork_")
     }
 
+    public static func isBuiltinSubagentName(_ raw: String) -> Bool {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return builtinSubagentNames.contains(lower)
+    }
+
+    public static func isNonTrivial(_ entry: PersistedTopologyEntry, conversationId: String) -> Bool {
+        entry.mode != .solo
+            || (entry.parentConversationId?.isEmpty == false)
+            || entry.rootConversationId != conversationId
+            || entry.nestingDepth > 0
+            || entry.isBuiltinSubagent
+    }
+
+    /// Deterministically deduplicates raw topology rows across databases (in canonical DB order):
+    /// non-empty parent > non-empty agentName > higher nestingDepth > earlier DB.
+    public static func mergeRawRows(_ dbRowLists: [[RawTopologyRow]]) -> [RawTopologyRow] {
+        var winnerById: [String: RawTopologyRow] = [:]
+        var order: [String] = []
+        for list in dbRowLists {
+            for raw in list {
+                let cid = raw.conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cid.isEmpty else { continue }
+                let normalized = RawTopologyRow(
+                    conversationId: cid,
+                    parentConversationId: raw.parentConversationId.trimmingCharacters(in: .whitespacesAndNewlines),
+                    agentName: raw.agentName.trimmingCharacters(in: .whitespacesAndNewlines),
+                    nestingDepth: max(0, raw.nestingDepth)
+                )
+                if let existing = winnerById[cid] {
+                    if shouldPreferRawRow(normalized, over: existing) {
+                        winnerById[cid] = normalized
+                    }
+                } else {
+                    winnerById[cid] = normalized
+                    order.append(cid)
+                }
+            }
+        }
+        return order.compactMap { winnerById[$0] }
+    }
+
+    private static func shouldPreferRawRow(_ candidate: RawTopologyRow, over existing: RawTopologyRow) -> Bool {
+        let candHasParent = !candidate.parentConversationId.isEmpty
+        let existHasParent = !existing.parentConversationId.isEmpty
+        if candHasParent != existHasParent { return candHasParent }
+
+        let candHasAgent = !candidate.agentName.isEmpty
+        let existHasAgent = !existing.agentName.isEmpty
+        if candHasAgent != existHasAgent { return candHasAgent }
+
+        if candidate.nestingDepth != existing.nestingDepth {
+            return candidate.nestingDepth > existing.nestingDepth
+        }
+        return false
+    }
+
     public static func classify(
         rows: [RawTopologyRow],
         swarmCoordinatorIds: Set<String>
     ) -> [String: ConversationTopologyNode] {
-        var rowById: [String: RawTopologyRow] = [:]
-        rowById.reserveCapacity(rows.count)
-        for row in rows where !row.conversationId.isEmpty {
-            rowById[row.conversationId] = row
+        resolveMerged(
+            liveRows: rows,
+            swarmCoordinatorIds: swarmCoordinatorIds,
+            persisted: [:]
+        ).nodes
+    }
+
+    /// Graph-first root resolution + evidence-aware collaboration mode classification across
+    /// live DB rows, `swarm.json` coordinators, and previously persisted topology entries.
+    public static func resolveMerged(
+        liveRows: [RawTopologyRow],
+        swarmCoordinatorIds: Set<String>,
+        persisted: [String: PersistedTopologyEntry]
+    ) -> (nodes: [String: ConversationTopologyNode], persistedEntries: [String: PersistedTopologyEntry]) {
+        let dedupedLive = mergeRawRows([liveRows])
+        var liveById: [String: RawTopologyRow] = [:]
+        liveById.reserveCapacity(dedupedLive.count)
+        for row in dedupedLive {
+            liveById[row.conversationId] = row
         }
 
-        var result: [String: ConversationTopologyNode] = [:]
-        result.reserveCapacity(rowById.count)
+        var cleanPersisted: [String: PersistedTopologyEntry] = [:]
+        cleanPersisted.reserveCapacity(persisted.count)
+        for (rawCid, entry) in persisted {
+            let cid = rawCid.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cid.isEmpty else { continue }
+            let cleanRoot = entry.rootConversationId.isEmpty ? cid : entry.rootConversationId
+            cleanPersisted[cid] = PersistedTopologyEntry(
+                parentConversationId: entry.parentConversationId,
+                rootConversationId: cleanRoot,
+                nestingDepth: max(0, entry.nestingDepth),
+                mode: entry.mode,
+                isBuiltinSubagent: entry.isBuiltinSubagent
+            )
+        }
 
-        for (cid, row) in rowById {
+        let allIds = Set(liveById.keys).union(cleanPersisted.keys)
+        guard !allIds.isEmpty else { return ([:], [:]) }
+
+        // Pass 1: Build merged parent-edge graph (live non-empty parent overrides persisted; corrupt empty live parent keeps persisted child parent).
+        var mergedParent: [String: String?] = [:]
+        var mergedDepth: [String: Int] = [:]
+        mergedParent.reserveCapacity(allIds.count)
+        mergedDepth.reserveCapacity(allIds.count)
+
+        for cid in allIds {
+            let live = liveById[cid]
+            let prev = cleanPersisted[cid]
+            let liveParent: String? = (live?.parentConversationId.isEmpty == false) ? live!.parentConversationId : nil
+            let prevParent: String? = (prev?.parentConversationId?.isEmpty == false) ? prev!.parentConversationId : nil
+
+            let resolvedParent: String?
+            if let lp = liveParent {
+                resolvedParent = lp
+            } else if let pp = prevParent {
+                resolvedParent = pp
+            } else {
+                resolvedParent = nil
+            }
+            mergedParent[cid] = resolvedParent
+
+            if let l = live, let p = prev {
+                if liveParent != nil {
+                    mergedDepth[cid] = l.nestingDepth
+                } else {
+                    mergedDepth[cid] = max(p.nestingDepth, l.nestingDepth)
+                }
+            } else if let l = live {
+                mergedDepth[cid] = l.nestingDepth
+            } else if let p = prev {
+                mergedDepth[cid] = p.nestingDepth
+            } else {
+                mergedDepth[cid] = 0
+            }
+        }
+
+        // Pass 2: Resolve ancestor chains & rootConversationId on the unified parent-edge graph.
+        var chains: [String: [String]] = [:]
+        var roots: [String: String] = [:]
+        chains.reserveCapacity(allIds.count)
+        roots.reserveCapacity(allIds.count)
+
+        for cid in allIds {
             var chain: [String] = [cid]
             var visited: Set<String> = [cid]
-            var cursor = row.parentConversationId
+            var cursor: String? = mergedParent[cid] ?? nil
             var hops = 0
-            while !cursor.isEmpty, hops < maxChainDepth, !visited.contains(cursor) {
-                visited.insert(cursor)
-                chain.append(cursor)
+            while let next = cursor, !next.isEmpty, hops < maxChainDepth, !visited.contains(next) {
+                visited.insert(next)
+                chain.append(next)
                 hops += 1
-                if let parentRow = rowById[cursor] {
-                    cursor = parentRow.parentConversationId
-                } else {
-                    break
+                cursor = mergedParent[next] ?? nil
+            }
+            if let tail = chain.last,
+               liveById[tail] == nil,
+               (mergedParent[tail] ?? nil) == nil,
+               let tailPrev = cleanPersisted[tail],
+               !tailPrev.rootConversationId.isEmpty,
+               tailPrev.rootConversationId != tail,
+               hops < maxChainDepth,
+               !visited.contains(tailPrev.rootConversationId) {
+                visited.insert(tailPrev.rootConversationId)
+                chain.append(tailPrev.rootConversationId)
+            }
+            chains[cid] = chain
+            roots[cid] = chain.last ?? cid
+        }
+
+        func isSameTree(_ id: String) -> Bool {
+            guard let prev = cleanPersisted[id] else { return false }
+            let curParent = mergedParent[id] ?? nil
+            let curRoot = roots[id] ?? id
+            guard curParent == prev.parentConversationId && curRoot == prev.rootConversationId else {
+                return false
+            }
+            let chain = chains[id] ?? [id]
+            for ancestor in chain.dropFirst() {
+                if let ancPrev = cleanPersisted[ancestor] {
+                    let ancParent = mergedParent[ancestor] ?? nil
+                    let ancRoot = roots[ancestor] ?? ancestor
+                    if ancParent != ancPrev.parentConversationId || ancRoot != ancPrev.rootConversationId {
+                        return false
+                    }
                 }
             }
+            return true
+        }
 
-            let rootId = chain.last ?? cid
-            let parentId: String? = row.parentConversationId.isEmpty ? nil : row.parentConversationId
-            let lowerSelfAgent = row.agentName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // Pass 3: Evidence-aware mode classification.
+        var nodes: [String: ConversationTopologyNode] = [:]
+        var nextPersisted: [String: PersistedTopologyEntry] = [:]
+        nodes.reserveCapacity(allIds.count)
+        nextPersisted.reserveCapacity(allIds.count)
 
-            let hasTeamworkInChain = chain.contains { id in
-                guard let name = rowById[id]?.agentName else { return false }
+        for cid in allIds {
+            let chain = chains[cid] ?? [cid]
+            let rootId = roots[cid] ?? cid
+            let parentId = mergedParent[cid] ?? nil
+            let depth = mergedDepth[cid] ?? 0
+            let live = liveById[cid]
+            let prev = cleanPersisted[cid]
+
+            let hasLiveTeamworkInChain = chain.contains { id in
+                guard let name = liveById[id]?.agentName else { return false }
                 return isTeamworkAgentName(name)
             }
-            let hasSwarmAncestor = chain.dropFirst().contains { swarmCoordinatorIds.contains($0) }
+            let hasPersistedTeamworkInChain = chain.contains { id in
+                guard let p = cleanPersisted[id], p.mode == .teamwork else { return false }
+                return isSameTree(id)
+            }
+
+            let isBuiltin: Bool
+            if let live {
+                if !live.agentName.isEmpty {
+                    isBuiltin = isBuiltinSubagentName(live.agentName)
+                } else if let prev, prev.isBuiltinSubagent, parentId == prev.parentConversationId {
+                    isBuiltin = true
+                } else {
+                    isBuiltin = false
+                }
+            } else {
+                isBuiltin = prev?.isBuiltinSubagent ?? false
+            }
+
+            let hasLiveSwarmAncestor = chain.dropFirst().contains { swarmCoordinatorIds.contains($0) }
+            let hasPersistedSwarmOnSameTree = (prev?.mode == .swarm) && isSameTree(cid)
 
             let mode: CollaborationMode
-            if hasTeamworkInChain {
+            if hasLiveTeamworkInChain || hasPersistedTeamworkInChain {
                 mode = .teamwork
             } else if parentId == nil {
                 mode = .solo
-            } else if builtinSubagentNames.contains(lowerSelfAgent) {
+            } else if isBuiltin {
                 mode = .subagent
-            } else if hasSwarmAncestor {
+            } else if hasLiveSwarmAncestor || hasPersistedSwarmOnSameTree {
                 mode = .swarm
             } else {
                 mode = .subagent
             }
 
-            result[cid] = ConversationTopologyNode(
+            let effectiveBuiltin = (mode == .subagent) && isBuiltin
+            nodes[cid] = ConversationTopologyNode(
                 conversationId: cid,
                 parentConversationId: parentId,
                 rootConversationId: rootId,
-                agentName: row.agentName,
-                nestingDepth: row.nestingDepth,
-                mode: mode
+                agentName: live?.agentName ?? "",
+                nestingDepth: depth,
+                mode: mode,
+                isBuiltinSubagent: effectiveBuiltin
             )
+
+            let persistedEntry = PersistedTopologyEntry(
+                parentConversationId: parentId,
+                rootConversationId: rootId,
+                nestingDepth: depth,
+                mode: mode,
+                isBuiltinSubagent: effectiveBuiltin
+            )
+            if isNonTrivial(persistedEntry, conversationId: cid) {
+                nextPersisted[cid] = persistedEntry
+            }
+        }
+
+        return (nodes, nextPersisted)
+    }
+
+    /// Merges read-only mirror topology entries into local persisted topology under strict
+    /// precedence (`local > mirror` on conflicting non-empty parent or confirmed builtin subagent).
+    public static func mergeMirror(
+        local: [String: PersistedTopologyEntry],
+        mirror: [String: PersistedTopologyEntry]
+    ) -> [String: PersistedTopologyEntry] {
+        let allIds = Set(local.keys).union(mirror.keys)
+        guard !allIds.isEmpty else { return [:] }
+
+        var interimParent: [String: String?] = [:]
+        var interimDepth: [String: Int] = [:]
+        var interimMode: [String: CollaborationMode] = [:]
+        var interimBuiltin: [String: Bool] = [:]
+        var interimFallbackRoot: [String: String] = [:]
+
+        for rawCid in allIds {
+            let cid = rawCid.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cid.isEmpty else { continue }
+            let l = local[cid]
+            let m = mirror[cid]
+
+            switch (l, m) {
+            case (let loc?, nil):
+                interimParent[cid] = loc.parentConversationId
+                interimDepth[cid] = loc.nestingDepth
+                interimMode[cid] = loc.mode
+                interimBuiltin[cid] = loc.isBuiltinSubagent
+                interimFallbackRoot[cid] = loc.rootConversationId
+
+            case (nil, let mir?):
+                interimParent[cid] = mir.parentConversationId
+                interimDepth[cid] = mir.nestingDepth
+                interimMode[cid] = mir.mode
+                interimBuiltin[cid] = mir.isBuiltinSubagent
+                interimFallbackRoot[cid] = mir.rootConversationId
+
+            case (let loc?, let mir?):
+                let lParent = loc.parentConversationId
+                let mParent = mir.parentConversationId
+                if let lp = lParent, let mp = mParent, lp != mp {
+                    // Conflicting non-empty parents: strictly preserve local.
+                    interimParent[cid] = loc.parentConversationId
+                    interimDepth[cid] = loc.nestingDepth
+                    interimMode[cid] = loc.mode
+                    interimBuiltin[cid] = loc.isBuiltinSubagent
+                    interimFallbackRoot[cid] = loc.rootConversationId
+                } else {
+                    let chosenParent = lParent ?? mParent
+                    interimParent[cid] = chosenParent
+                    interimDepth[cid] = max(loc.nestingDepth, mir.nestingDepth)
+
+                    let resolvedMode: CollaborationMode
+                    let resolvedBuiltin: Bool
+                    if loc.mode == .teamwork || mir.mode == .teamwork {
+                        resolvedMode = .teamwork
+                        resolvedBuiltin = false
+                    } else if loc.isBuiltinSubagent {
+                        resolvedMode = .subagent
+                        resolvedBuiltin = true
+                    } else if mir.isBuiltinSubagent {
+                        resolvedMode = .subagent
+                        resolvedBuiltin = true
+                    } else if loc.mode == .swarm || mir.mode == .swarm {
+                        resolvedMode = .swarm
+                        resolvedBuiltin = false
+                    } else if loc.mode == .subagent || mir.mode == .subagent {
+                        resolvedMode = .subagent
+                        resolvedBuiltin = false
+                    } else {
+                        resolvedMode = .solo
+                        resolvedBuiltin = false
+                    }
+                    interimMode[cid] = resolvedMode
+                    interimBuiltin[cid] = resolvedBuiltin
+
+                    // Prefer deeper fallback root when parent agrees and mirror reached past parent.
+                    if loc.rootConversationId != cid && loc.rootConversationId != chosenParent {
+                        interimFallbackRoot[cid] = loc.rootConversationId
+                    } else if mir.rootConversationId != cid && mir.rootConversationId != chosenParent {
+                        interimFallbackRoot[cid] = mir.rootConversationId
+                    } else {
+                        interimFallbackRoot[cid] = loc.rootConversationId.isEmpty ? mir.rootConversationId : loc.rootConversationId
+                    }
+                }
+
+            case (nil, nil):
+                continue
+            }
+        }
+
+        // Resolve rootConversationId over merged parent graph so deeper mirror ancestors propagate cleanly.
+        var result: [String: PersistedTopologyEntry] = [:]
+        for cid in interimParent.keys {
+            var visited: Set<String> = [cid]
+            var tail = cid
+            var cursor: String? = interimParent[cid] ?? nil
+            var hops = 0
+            while let next = cursor, !next.isEmpty, hops < maxChainDepth, !visited.contains(next) {
+                visited.insert(next)
+                tail = next
+                hops += 1
+                cursor = interimParent[next] ?? nil
+            }
+            var rootId = tail
+            if (interimParent[tail] ?? nil) == nil,
+               let fallback = interimFallbackRoot[tail],
+               !fallback.isEmpty,
+               fallback != tail,
+               hops < maxChainDepth,
+               !visited.contains(fallback) {
+                rootId = fallback
+            }
+
+            let entry = PersistedTopologyEntry(
+                parentConversationId: interimParent[cid] ?? nil,
+                rootConversationId: rootId,
+                nestingDepth: interimDepth[cid] ?? 0,
+                mode: interimMode[cid] ?? .solo,
+                isBuiltinSubagent: (interimMode[cid] == .subagent) && (interimBuiltin[cid] ?? false)
+            )
+            if isNonTrivial(entry, conversationId: cid) {
+                result[cid] = entry
+            }
         }
         return result
     }
