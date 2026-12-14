@@ -30,7 +30,7 @@ if [ -f "dist/SHA256SUMS.txt" ]; then
   PLUGIN_SHA="$(grep "AntigravityUsageMonitor-Plugin-${VERSION}\.zip$" dist/SHA256SUMS.txt | awk '{print $1}' || true)"
 fi
 
-if [ -f "docs/images/zh/plugin-sidebar.png" ] && [ -f "docs/images/zh/plugin-dashboard.png" ]; then
+if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.0($|[-+]) ]] && [ -f "docs/images/zh/plugin-sidebar.png" ] && [ -f "docs/images/zh/plugin-dashboard.png" ]; then
   cat <<PREVIEW
 <table>
 <tr>
