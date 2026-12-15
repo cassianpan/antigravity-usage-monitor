@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-15
+
+### Fixed
+
+- **Refine model anomaly copy, add lower-tier target model matching, and support click-to-mark-read across Swift and Plugin (#27)**
+  - Rewrites anomaly badges, hover summaries, settings labels, and notifications in both the macOS menu bar app and Antigravity plugin into plain, direct copy without exposing internal DB or routing jargon.
+  - Matches suspected downgrade windows against personal 30-day P10–P90 baselines of lower-tier models in the same family; labels the likely target model (e.g., `Gemini 4 Hydrogen`) only when metrics clearly fit with no contradiction or tie, collapsing cross-family effort tiers while leaving unmatched outliers silent.
+  - Adds event-key read tracking anchored on confirmation turns (30-day TTL / 300-entry cap): clicking the macOS menu bar header badge clears read alerts from both the header and the 24h running-agent tooltip, while clicking the plugin badge expands anomalous request details and marks the session read (syncing read keys read-only from the macOS app and preserving full per-request details).
+
 ## [0.6.2] - 2026-12-14
 
 ### Fixed

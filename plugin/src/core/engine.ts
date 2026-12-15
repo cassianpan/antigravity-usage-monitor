@@ -42,7 +42,7 @@ import {
 import { ConversationTopologyStore } from './topologyStore.ts';
 import { TranscriptIndex, type TranscriptSourceConfig } from './transcript.ts';
 
-export const PLUGIN_VERSION = '0.6.2';
+export const PLUGIN_VERSION = '0.6.3';
 
 function readLegacyCalibrationPriorCostUSD(
   calibrationPath: string | null,
