@@ -1053,7 +1053,9 @@ public struct LocalUsageReport: Sendable, Equatable {
     public let trailing7dTokens: Int
     public let routingSummary: DashboardRoutingSummary?
     public let sessionRoutingHealth: [String: SessionRoutingHealth]
+    public let sessionRoutingEvents: [String: [RoutingEvent]]
     public let hardRoutingAlertCandidates: [RoutingAnomalyDetector.RoutingAlertCandidate]
+    public let recentRoutingAnomalies: [RoutingAnomalyDetector.RoutingAlertCandidate]
 
     public init(
         today: UsageWindowSummary = .init(),
@@ -1075,7 +1077,9 @@ public struct LocalUsageReport: Sendable, Equatable {
         trailing7dTokens: Int = 0,
         routingSummary: DashboardRoutingSummary? = nil,
         sessionRoutingHealth: [String: SessionRoutingHealth] = [:],
-        hardRoutingAlertCandidates: [RoutingAnomalyDetector.RoutingAlertCandidate] = []
+        sessionRoutingEvents: [String: [RoutingEvent]] = [:],
+        hardRoutingAlertCandidates: [RoutingAnomalyDetector.RoutingAlertCandidate] = [],
+        recentRoutingAnomalies: [RoutingAnomalyDetector.RoutingAlertCandidate] = []
     ) {
         self.today = today
         self.fiveHour = fiveHour
@@ -1096,7 +1100,9 @@ public struct LocalUsageReport: Sendable, Equatable {
         self.trailing7dTokens = trailing7dTokens
         self.routingSummary = routingSummary
         self.sessionRoutingHealth = sessionRoutingHealth
+        self.sessionRoutingEvents = sessionRoutingEvents
         self.hardRoutingAlertCandidates = hardRoutingAlertCandidates
+        self.recentRoutingAnomalies = recentRoutingAnomalies
     }
 }
 

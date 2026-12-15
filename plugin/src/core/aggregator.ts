@@ -29,6 +29,7 @@ import {
 } from './pricing.ts';
 import {
   analyzeSessionRouting,
+  applySessionRoutingReadKeys,
   buildModelBaselineIndex,
   summarizeDashboardRouting,
   type ModelBaselineIndex,
@@ -59,6 +60,7 @@ export interface AggregationInput {
   switchSignalsByConversationId?: ReadonlyMap<string, ReadonlyMap<string, TurnSwitchSignal>>;
   evidenceRevision?: number;
   calibrationExcludedConversationIds?: ReadonlySet<string>;
+  routingReadEventKeys?: ReadonlySet<string>;
 }
 
 export interface AggregationResult {
@@ -686,6 +688,7 @@ function buildSessions(
   evidenceByConversationId?: ReadonlyMap<string, ReadonlyMap<string, TurnTelemetryEvidence>>,
   evidenceRevision?: number,
   switchSignalsByConversationId?: ReadonlyMap<string, ReadonlyMap<string, TurnSwitchSignal>>,
+  routingReadEventKeys?: ReadonlySet<string>,
 ): {
   sessions: SessionUsageItem[];
   activeSession: SessionUsageItem | null;
@@ -794,6 +797,11 @@ function buildSessions(
       evidenceRevision,
     });
     routingByConv.set(conversationId, analysis);
+    const projectedHealth = applySessionRoutingReadKeys(
+      conversationId,
+      analysis,
+      routingReadEventKeys,
+    );
 
     const source = sourcesByConversationId.get(conversationId) ?? meta?.source;
     const sourceLabel = sourceLabelsByConversationId.get(conversationId) ?? meta?.sourceLabel;
@@ -825,7 +833,7 @@ function buildSessions(
       ...(meta?.agentName ? { agentName: meta.agentName } : {}),
       ...(meta?.parentConversationId ? { parentConversationId: meta.parentConversationId } : {}),
       rootConversationId,
-      routingHealth: analysis.health,
+      routingHealth: projectedHealth,
     };
     if (acc.thinking > 0) {
       item.thinkingTokens = acc.thinking;
@@ -1341,6 +1349,7 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
     input.evidenceByConversationId,
     input.evidenceRevision,
     input.switchSignalsByConversationId,
+    input.routingReadEventKeys,
   );
 
   return {

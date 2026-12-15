@@ -28,6 +28,7 @@ export interface PreferencesPayload {
   billingDaySource?: BillingDaySource;
   macAppBillingDay?: number;
   showCollapsedPeakCost?: boolean;
+  routingReadEventKeys?: string[];
 }
 
 export interface QuotaBucketPayload {
@@ -206,6 +207,7 @@ export interface RoutingEventPayload {
   detailZh?: string;
   detailEn?: string;
   withCacheCliff?: boolean;
+  suspectedTargetModel?: string;
 }
 
 export interface SessionRoutingHealthPayload {
@@ -214,6 +216,12 @@ export interface SessionRoutingHealthPayload {
   suspectedCount: number;
   switchCount: number;
   latestAnomaly?: RoutingEventPayload;
+  anomalyEventKeys?: string[];
+  unreadStatus?: 'ok' | 'suspected' | 'hard';
+  unreadHardCount?: number;
+  unreadSuspectedCount?: number;
+  unreadLatestAnomaly?: RoutingEventPayload;
+  unreadEventKeys?: string[];
   evidenceRevision: string;
 }
 
@@ -407,6 +415,7 @@ export interface UIState {
   requestSortDir: SortDirection;
   selectedRequestTurn: number | null;
   requestsByConversationId: Record<string, SessionRequestsCacheEntry>;
+  localReadRoutingEventKeys: Set<string>;
   isLoading: boolean;
   isRefreshing: boolean;
   isSavingPref: boolean;

@@ -42,6 +42,7 @@ struct ProcessesSectionView: View {
                             runningAgentsTip(
                                 agents: store.runningAgents.allAgents,
                                 activities: store.sessionActivities,
+                                sessionRoutingEvents: store.localReport.sessionRoutingEvents,
                                 preferences: preferences,
                                 l10n: l10n
                             )
@@ -68,6 +69,7 @@ struct ProcessesSectionView: View {
                                 proc: proc,
                                 rowAgents: agentsForProcess(proc),
                                 activities: store.sessionActivities,
+                                sessionRoutingEvents: store.localReport.sessionRoutingEvents,
                                 preferences: preferences,
                                 isTerminating: store.terminatingProcessIds.contains(proc.id),
                                 l10n: l10n,
@@ -111,6 +113,7 @@ private struct ProcessRowView: View {
     let proc: RunningProcessInfo
     let rowAgents: [RunningAgentInfo]
     let activities: [String: SessionActivitySnapshot]
+    let sessionRoutingEvents: [String: [RoutingEvent]]
     let preferences: AppPreferences
     let isTerminating: Bool
     let l10n: L10n
@@ -145,6 +148,7 @@ private struct ProcessRowView: View {
                         runningAgentsTip(
                             agents: rowAgents,
                             activities: activities,
+                            sessionRoutingEvents: sessionRoutingEvents,
                             preferences: preferences,
                             l10n: l10n
                         )
@@ -232,11 +236,15 @@ private struct ProcessRowView: View {
 private func runningAgentsTip(
     agents: [RunningAgentInfo],
     activities: [String: SessionActivitySnapshot],
+    sessionRoutingEvents: [String: [RoutingEvent]],
     preferences: AppPreferences,
     l10n: L10n
 ) -> Tip? {
     guard !agents.isEmpty else { return nil }
     let now = Date()
+    let nowMs = Int64((now.timeIntervalSince1970 * 1000.0).rounded())
+    let recentCutoffMs = nowMs - RoutingAnomalyDetector.summaryRecentWindowMs
+    let readEventKeys = preferences.routingReadEventKeySet
     let rows: [Tip.Row] = agents.prefix(8).enumerated().map { idx, agent in
         let title = agent.title.count > 28 ? String(agent.title.prefix(27)) + "…" : agent.title
         let activity = activities[agent.id]
@@ -314,24 +322,43 @@ private func runningAgentsTip(
                     : "↳ \(modeName) ×\(child.childCount) (drift: \(child.childPrimaryModelDisplayName))"
                 subLines.append(driftText)
             }
+        }
 
-            if let routing = act.routingHealth, routing.status != .ok {
-                let isHard = routing.status == .hard
-                if let latest = routing.latestAnomaly {
-                    let msg = l10n.zh ? latest.summaryZh : latest.summaryEn
-                    subLines.append(l10n.zh
-                        ? (isHard ? "路由异常：\(msg)" : "疑似漂移：\(msg)")
-                        : (isHard ? "Routing anomaly: \(msg)" : "Suspected drift: \(msg)"))
-                } else {
-                    subLines.append(l10n.zh
-                        ? (isHard ? "检测到模型路由异常" : "检测到疑似路由漂移")
-                        : (isHard ? "Routing anomaly detected" : "Suspected routing drift"))
-                }
+        let unreadRouting: SessionRoutingHealth? = {
+            if let events = sessionRoutingEvents[agent.id] {
+                return RoutingAnomalyDetector.unreadSessionRoutingHealth(
+                    conversationId: agent.id,
+                    events: events,
+                    readEventKeys: readEventKeys,
+                    cutoffMs: recentCutoffMs,
+                    evidenceRevision: activity?.routingHealth?.evidenceRevision ?? "0"
+                )
+            }
+            guard let routing = activity?.routingHealth, routing.status != .ok else { return nil }
+            if let latest = routing.latestAnomaly {
+                if latest.anchorTimestampMs < recentCutoffMs { return nil }
+                let key = RoutingAnomalyDetector.eventKey(conversationId: agent.id, event: latest)
+                if readEventKeys.contains(key) { return nil }
+            }
+            return routing
+        }()
+
+        if let routing = unreadRouting {
+            let isHard = routing.status == .hard
+            if let latest = routing.latestAnomaly {
+                let msg = l10n.zh ? latest.summaryZh : latest.summaryEn
+                subLines.append(isHard
+                    ? msg
+                    : (l10n.zh ? "疑似降级：\(msg)" : "Suspected downgrade: \(msg)"))
+            } else {
+                subLines.append(l10n.zh
+                    ? (isHard ? "检测到模型异常" : "疑似模型降级")
+                    : (isHard ? "Model issue detected" : "Suspected model downgrade"))
             }
         }
 
         let subtitle = subLines.isEmpty ? nil : subLines.joined(separator: "\n")
-        let routingStatus = activity?.routingHealth?.status
+        let routingStatus = unreadRouting?.status
         let hasDrift = activity?.childSummary?.hasModelDrift == true
         let resolvedDotColor: Color = routingStatus == .hard
             ? Palette.critical

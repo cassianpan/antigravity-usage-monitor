@@ -182,6 +182,7 @@ public struct RoutingEvent: Sendable, Equatable, Codable {
     public let detailZh: String?
     public let detailEn: String?
     public let withCacheCliff: Bool?
+    public let suspectedTargetModel: String?
 
     public init(
         severity: RoutingEventSeverity,
@@ -194,7 +195,8 @@ public struct RoutingEvent: Sendable, Equatable, Codable {
         summaryEn: String,
         detailZh: String? = nil,
         detailEn: String? = nil,
-        withCacheCliff: Bool? = nil
+        withCacheCliff: Bool? = nil,
+        suspectedTargetModel: String? = nil
     ) {
         self.severity = severity
         self.kind = kind
@@ -207,6 +209,7 @@ public struct RoutingEvent: Sendable, Equatable, Codable {
         self.detailZh = detailZh
         self.detailEn = detailEn
         self.withCacheCliff = withCacheCliff
+        self.suspectedTargetModel = suspectedTargetModel
     }
 }
 
@@ -687,17 +690,22 @@ public enum RoutingAnomalyDetector {
     private static let driftMaxThinkingTokens = 120
     private static let compactionMinPrevTokens = 60_000
     private static let compactionMinDropTokens = 35_000
-    private static let summaryRecentWindowMs: Int64 = 24 * 3600 * 1000
+    public static let summaryRecentWindowMs: Int64 = 24 * 3600 * 1000
 
     public struct ModelBaselineStats: Sendable, Equatable {
+        public let thinkP10: Double?
         public let thinkP25: Double?
         public let thinkP50: Double?
         public let thinkCount: Int
+        public let tpsP10: Double?
         public let tpsP50: Double?
         public let tpsP75: Double?
+        public let tpsP90: Double?
         public let tpsCount: Int
+        public let ttftP10: Double?
         public let ttftP25: Double?
         public let ttftP50: Double?
+        public let ttftP90: Double?
         public let ttftCount: Int
     }
 
@@ -776,23 +784,28 @@ public enum RoutingAnomalyDetector {
         }
 
         fileprivate struct Bucket: Sendable {
+            let identity: ModelIdentity
             var thinkShares = Series()
             var tps = Series()
             var ttft = Series()
         }
 
         private static let emptyStats = ModelBaselineStats(
-            thinkP25: nil, thinkP50: nil, thinkCount: 0,
-            tpsP50: nil, tpsP75: nil, tpsCount: 0,
-            ttftP25: nil, ttftP50: nil, ttftCount: 0
+            thinkP10: nil, thinkP25: nil, thinkP50: nil, thinkCount: 0,
+            tpsP10: nil, tpsP50: nil, tpsP75: nil, tpsP90: nil, tpsCount: 0,
+            ttftP10: nil, ttftP25: nil, ttftP50: nil, ttftP90: nil, ttftCount: 0
         )
 
         public let revision: String
+        public let identities: [ModelIdentity]
         private let buckets: [String: Bucket]
 
         fileprivate init(revision: String, buckets: [String: Bucket]) {
             self.revision = revision
             self.buckets = buckets
+            self.identities = buckets.values
+                .map { $0.identity }
+                .sorted { $0.baselineKey < $1.baselineKey }
         }
 
         public func query(
@@ -857,34 +870,44 @@ public enum RoutingAnomalyDetector {
                 limit: RoutingAnomalyDetector.baselineMaxSamplesPerModel
             )
 
+            var thinkP10: Double? = nil
             var thinkP25: Double? = nil
             var thinkP50: Double? = nil
             if thinkVals.count >= RoutingAnomalyDetector.baselineMinSamples {
                 thinkVals.sort()
+                thinkP10 = RoutingAnomalyDetector.nearestRankPercentile(thinkVals, 0.10)
                 thinkP25 = RoutingAnomalyDetector.nearestRankPercentile(thinkVals, 0.25)
                 thinkP50 = RoutingAnomalyDetector.nearestRankPercentile(thinkVals, 0.50)
             }
 
+            var tpsP10: Double? = nil
             var tpsP50: Double? = nil
             var tpsP75: Double? = nil
+            var tpsP90: Double? = nil
             if tpsVals.count >= RoutingAnomalyDetector.baselineMinSamples {
                 tpsVals.sort()
+                tpsP10 = RoutingAnomalyDetector.nearestRankPercentile(tpsVals, 0.10)
                 tpsP50 = RoutingAnomalyDetector.nearestRankPercentile(tpsVals, 0.50)
                 tpsP75 = RoutingAnomalyDetector.nearestRankPercentile(tpsVals, 0.75)
+                tpsP90 = RoutingAnomalyDetector.nearestRankPercentile(tpsVals, 0.90)
             }
 
+            var ttftP10: Double? = nil
             var ttftP25: Double? = nil
             var ttftP50: Double? = nil
+            var ttftP90: Double? = nil
             if ttftVals.count >= RoutingAnomalyDetector.baselineMinSamples {
                 ttftVals.sort()
+                ttftP10 = RoutingAnomalyDetector.nearestRankPercentile(ttftVals, 0.10)
                 ttftP25 = RoutingAnomalyDetector.nearestRankPercentile(ttftVals, 0.25)
                 ttftP50 = RoutingAnomalyDetector.nearestRankPercentile(ttftVals, 0.50)
+                ttftP90 = RoutingAnomalyDetector.nearestRankPercentile(ttftVals, 0.90)
             }
 
             let stats = ModelBaselineStats(
-                thinkP25: thinkP25, thinkP50: thinkP50, thinkCount: thinkVals.count,
-                tpsP50: tpsP50, tpsP75: tpsP75, tpsCount: tpsVals.count,
-                ttftP25: ttftP25, ttftP50: ttftP50, ttftCount: ttftVals.count
+                thinkP10: thinkP10, thinkP25: thinkP25, thinkP50: thinkP50, thinkCount: thinkVals.count,
+                tpsP10: tpsP10, tpsP50: tpsP50, tpsP75: tpsP75, tpsP90: tpsP90, tpsCount: tpsVals.count,
+                ttftP10: ttftP10, ttftP25: ttftP25, ttftP50: ttftP50, ttftP90: ttftP90, ttftCount: ttftVals.count
             )
             cache.baselineKey = baselineKey
             cache.excludingConversationId = excludingConversationId
@@ -995,11 +1018,11 @@ public enum RoutingAnomalyDetector {
     private static func formatFieldSourceLabel(_ source: String, zh: Bool) -> String {
         switch source {
         case "chatEnum": return zh ? "请求模型" : "Requested model"
-        case "usageEnum": return zh ? "计费返回模型" : "Billed model"
+        case "usageEnum": return zh ? "计费模型" : "Billed model"
         case "execEnum": return zh ? "执行模型" : "Executed model"
-        case "rawModelId": return zh ? "后端模型 ID" : "Backend model ID"
-        case "displayName": return zh ? "界面显示模型" : "Displayed model"
-        case "transcript": return zh ? "会话日志模型" : "Transcript model"
+        case "rawModelId": return zh ? "后端模型" : "Backend model"
+        case "displayName": return zh ? "显示模型" : "Displayed model"
+        case "transcript": return zh ? "日志模型" : "Transcript model"
         default: return source
         }
     }
@@ -1021,10 +1044,10 @@ public enum RoutingAnomalyDetector {
             affectedTurns: [turnIndex],
             anchorTimestampMs: timestampMs,
             modelKey: fallbackModelKey,
-            summaryZh: "同轮模型不一致：\(mismatch.leftLabel) ≠ \(mismatch.rightLabel)",
+            summaryZh: "模型不符：\(mismatch.leftLabel) ≠ \(mismatch.rightLabel)",
             summaryEn: "Model mismatch: \(mismatch.leftLabel) ≠ \(mismatch.rightLabel)",
-            detailZh: "\(leftZh)（\(mismatch.leftLabel)）与\(rightZh)（\(mismatch.rightLabel)）不一致",
-            detailEn: "\(leftEn) (\(mismatch.leftLabel)) disagrees with \(rightEn) (\(mismatch.rightLabel))"
+            detailZh: "\(leftZh)为 \(mismatch.leftLabel)，\(rightZh)为 \(mismatch.rightLabel)",
+            detailEn: "\(leftEn) is \(mismatch.leftLabel), while \(rightEn) is \(mismatch.rightLabel)"
         )
     }
 
@@ -1054,7 +1077,7 @@ public enum RoutingAnomalyDetector {
             if identity.family == "unknown" || identity.isOrchestratorWrapper { continue }
 
             let outTok = max(0, rec.outputTokens)
-            var bucket = buckets[identity.baselineKey] ?? ModelBaselineIndex.Bucket()
+            var bucket = buckets[identity.baselineKey] ?? ModelBaselineIndex.Bucket(identity: identity)
 
             if outTok >= 80 {
                 if let tk = rec.thinkingTokens, tk > 0, tk <= outTok {
@@ -1128,6 +1151,148 @@ public enum RoutingAnomalyDetector {
             }
         }
         return false
+    }
+
+    private static func matchSuspectedTargetModel(
+        currentIdentity: ModelIdentity,
+        baseThinkP50: Double,
+        baseTpsP50: Double?,
+        baseTtftP50: Double?,
+        winThink: Double,
+        winTps: Double?,
+        winTtft: Double?,
+        speedSpiked: Bool,
+        ttftDropped: Bool,
+        baselineIndex: ModelBaselineIndex,
+        conversationId: String,
+        beforeTimestampMs: Int64
+    ) -> String? {
+        guard speedSpiked || ttftDropped else { return nil }
+
+        struct ScoredCandidate {
+            let label: String
+            let score: Double
+            let familyRank: Int
+        }
+
+        var bestByLabel: [String: ScoredCandidate] = [:]
+
+        for cand in baselineIndex.identities {
+            if cand.baselineKey == currentIdentity.baselineKey { continue }
+            if cand.family == "unknown" || cand.isOrchestratorWrapper { continue }
+            if cand.tierGroup != currentIdentity.tierGroup { continue }
+            if compareModelTier(from: currentIdentity, to: cand) != 1 { continue }
+
+            let candStats = baselineIndex.query(
+                baselineKey: cand.baselineKey,
+                excludingConversationId: conversationId,
+                beforeTimestampMs: beforeTimestampMs
+            )
+
+            if speedSpiked {
+                guard let wt = winTps, wt > 0,
+                      let bt = baseTpsP50, bt > 0,
+                      let ct = candStats.tpsP50, ct > 0,
+                      let cP10 = candStats.tpsP10,
+                      let cP90 = candStats.tpsP90 else {
+                    continue
+                }
+                if !(ct > bt * 1.15) { continue }
+                if wt < cP10 || wt > cP90 { continue }
+                let distCand = abs(log(wt / ct))
+                let distBase = abs(log(wt / bt))
+                if !(distCand < distBase * 0.65) { continue }
+            }
+
+            if ttftDropped {
+                guard let wf = winTtft,
+                      let bf = baseTtftP50,
+                      let cf = candStats.ttftP50,
+                      let cP10 = candStats.ttftP10,
+                      let cP90 = candStats.ttftP90 else {
+                    continue
+                }
+                if !(cf < bf * 0.85) { continue }
+                if wf < cP10 || wf > cP90 { continue }
+                let distCand = abs(log((wf + 100.0) / (cf + 100.0)))
+                let distBase = abs(log((wf + 100.0) / (bf + 100.0)))
+                if !(distCand < distBase * 0.65) { continue }
+            }
+
+            // Contradiction guards on non-triggering metrics
+            if !ttftDropped, let wf = winTtft, let cP90 = candStats.ttftP90 {
+                if wf > cP90 * 1.25 { continue }
+            }
+            if !speedSpiked, let wt = winTps, let cP10 = candStats.tpsP10, let cP90 = candStats.tpsP90 {
+                if wt < cP10 * 0.75 || wt > cP90 * 1.25 { continue }
+            }
+            if let cThinkP25 = candStats.thinkP25,
+               let cThinkP10 = candStats.thinkP10,
+               cThinkP25 > baseThinkP50 * 1.1,
+               winThink < cThinkP10 * 0.5 {
+                continue
+            }
+
+            var weightedSum = 0.0
+            var totalWeight = 0.0
+            if let wt = winTps, wt > 0, let ct = candStats.tpsP50, ct > 0 {
+                let w = speedSpiked ? 1.0 : 0.5
+                weightedSum += abs(log(wt / ct)) * w
+                totalWeight += w
+            }
+            if let wf = winTtft, let cf = candStats.ttftP50 {
+                let w = ttftDropped ? 1.0 : 0.5
+                weightedSum += abs(log((wf + 100.0) / (cf + 100.0))) * w
+                totalWeight += w
+            }
+            if let cThinkP50 = candStats.thinkP50 {
+                let w = 0.35
+                weightedSum += abs(winThink - cThinkP50) * w
+                totalWeight += w
+            }
+            guard totalWeight > 0 else { continue }
+            let score = weightedSum / totalWeight
+            if score > 0.45 { continue }
+
+            // Cross-family matches collapse to family label to avoid false effort precision;
+            // same-family effort downgrades keep the explicit effort label.
+            let displayLabel: String
+            if cand.family != currentIdentity.family {
+                displayLabel = familySpecs[cand.family]?.label ?? cand.canonicalLabel
+            } else {
+                displayLabel = cand.canonicalLabel
+            }
+
+            if let existing = bestByLabel[displayLabel] {
+                if score < existing.score {
+                    bestByLabel[displayLabel] = ScoredCandidate(
+                        label: displayLabel,
+                        score: score,
+                        familyRank: cand.familyRank ?? 0
+                    )
+                }
+            } else {
+                bestByLabel[displayLabel] = ScoredCandidate(
+                    label: displayLabel,
+                    score: score,
+                    familyRank: cand.familyRank ?? 0
+                )
+            }
+        }
+
+        let ranked = bestByLabel.values.sorted { a, b in
+            if abs(a.score - b.score) >= 1e-9 { return a.score < b.score }
+            if a.familyRank != b.familyRank { return a.familyRank > b.familyRank }
+            return a.label < b.label
+        }
+        guard let best = ranked.first else { return nil }
+        if ranked.count >= 2 {
+            let second = ranked[1]
+            if second.score <= best.score * 1.15 && (second.score - best.score) < 0.08 {
+                return nil
+            }
+        }
+        return best.label
     }
 
     public static func analyzeSessionRouting(
@@ -1226,13 +1391,17 @@ public enum RoutingAnomalyDetector {
                     anchorTimestampMs: orderedTs[confirmIdx],
                     modelKey: id.baselineKey,
                     summaryZh: len > 1
-                        ? "推理模型连续 \(len) 轮思考归零（\(id.canonicalLabel)）"
-                        : "推理模型长输出思考归零（\(id.canonicalLabel)，输出 \(maxOutput) tok）",
+                        ? "连续 \(len) 轮未思考（\(id.canonicalLabel)）"
+                        : "长回复未思考（\(id.canonicalLabel)，输出 \(maxOutput) tok）",
                     summaryEn: len > 1
-                        ? "Reasoning model emitted 0 thinking tokens for \(len) consecutive turns (\(id.canonicalLabel))"
-                        : "Reasoning model emitted 0 thinking tokens on long reply (\(id.canonicalLabel), \(maxOutput) tok)",
-                    detailZh: "本地 DB 确认思考 Token 为 0，最大输出 \(maxOutput) tok",
-                    detailEn: "Local DB confirmed 0 thinking tokens (max output \(maxOutput) tok)"
+                        ? "No thinking for \(len) consecutive turns (\(id.canonicalLabel))"
+                        : "No thinking on long reply (\(id.canonicalLabel), \(maxOutput) tok)",
+                    detailZh: len > 1
+                        ? "思考量为 0，单轮最多输出 \(maxOutput) tok"
+                        : "思考量为 0，本次输出 \(maxOutput) tok",
+                    detailEn: len > 1
+                        ? "0 thinking tokens recorded (max output \(maxOutput) tok)"
+                        : "0 thinking tokens recorded (output \(maxOutput) tok)"
                 ))
             }
             zeroStreakStart = -1
@@ -1364,10 +1533,10 @@ public enum RoutingAnomalyDetector {
                         affectedTurns: affected,
                         anchorTimestampMs: confirmedTs,
                         modelKey: "\(prev.identity.baselineKey)->\(cur.identity.baselineKey)",
-                        summaryZh: "突发短时回落：\(prev.identity.canonicalLabel) → \(cur.identity.canonicalLabel)（\(runLen) 轮后回切）",
-                        summaryEn: "Transient downgrade dip: \(prev.identity.canonicalLabel) → \(cur.identity.canonicalLabel) (\(runLen) turn\(runLen > 1 ? "s" : ""))",
-                        detailZh: "第 \(turnSpan) 轮短暂落至低档位后又切回原模型",
-                        detailEn: "Briefly dropped to lower tier on turn \(turnSpan) before returning"
+                        summaryZh: "临时降级：\(prev.identity.canonicalLabel) → \(cur.identity.canonicalLabel)（\(runLen) 轮后恢复）",
+                        summaryEn: "Temporary downgrade: \(prev.identity.canonicalLabel) → \(cur.identity.canonicalLabel) (\(runLen) turn\(runLen > 1 ? "s" : ""))",
+                        detailZh: "第 \(turnSpan) 轮短暂切到低档模型，随后恢复原模型",
+                        detailEn: "Briefly dropped to a lower model on turn \(turnSpan) before returning"
                     ))
                 } else if !runs[m].isDip && !runs[m].skipSwitch {
                     let differs = cur.identity.family != prev.identity.family
@@ -1382,8 +1551,8 @@ public enum RoutingAnomalyDetector {
                             affectedTurns: [cur.startIdx + 1],
                             anchorTimestampMs: orderedTs[cur.startIdx],
                             modelKey: "\(prev.identity.baselineKey)->\(cur.identity.baselineKey)",
-                            summaryZh: "会中切模型：\(prev.identity.canonicalLabel) → \(cur.identity.canonicalLabel)",
-                            summaryEn: "Mid-session model switch: \(prev.identity.canonicalLabel) → \(cur.identity.canonicalLabel)"
+                            summaryZh: "切换模型：\(prev.identity.canonicalLabel) → \(cur.identity.canonicalLabel)",
+                            summaryEn: "Switched model: \(prev.identity.canonicalLabel) → \(cur.identity.canonicalLabel)"
                         ))
                     }
                 }
@@ -1424,6 +1593,9 @@ public enum RoutingAnomalyDetector {
                         return
                     }
                     let firstInfo = run[mergedStart]
+                    // Anchor at the 3rd turn (earliest turn that confirms this 3-turn drift run)
+                    // so newly confirmed drifts stay unread and extending a run to 4+ turns keeps a stable key.
+                    let confirmInfo = run[min(mergedStart + 2, mergedEnd)]
                     var affected: [Int] = []
                     for k in mergedStart...mergedEnd {
                         affected.append(run[k].idx + 1)
@@ -1436,34 +1608,53 @@ public enum RoutingAnomalyDetector {
                     )
                     let thinkPct = Int((stats.winThink * 100.0).rounded())
                     let baseThinkPct = Int((stats.baseThinkP50 * 100.0).rounded())
-                    var detailZh = ["思考占比 \(thinkPct)%（基线 \(baseThinkPct)%）"]
-                    var detailEn = ["thinking \(thinkPct)% (baseline \(baseThinkPct)%)"]
+                    var detailZh = ["思考占比 \(thinkPct)%（平时 \(baseThinkPct)%）"]
+                    var detailEn = ["thinking \(thinkPct)% (typical \(baseThinkPct)%)"]
                     if stats.speedSpiked, let wt = stats.winTps, let bt = stats.baseTpsP50 {
-                        detailZh.append("速度 \(Int(wt.rounded())) tok/s（基线 \(Int(bt.rounded()))）")
-                        detailEn.append("speed \(Int(wt.rounded())) tok/s (baseline \(Int(bt.rounded())))")
+                        detailZh.append("速度 \(Int(wt.rounded())) tok/s（平时 \(Int(bt.rounded()))）")
+                        detailEn.append("speed \(Int(wt.rounded())) tok/s (typical \(Int(bt.rounded())))")
                     }
                     if stats.ttftDropped, let wf = stats.winTtft, let bf = stats.baseTtftP50 {
                         let wStr = String(format: "%.1f", wf / 1000.0)
                         let bStr = String(format: "%.1f", bf / 1000.0)
-                        detailZh.append("TTFT \(wStr)s（基线 \(bStr)s）")
-                        detailEn.append("TTFT \(wStr)s (baseline \(bStr)s)")
+                        detailZh.append("首字 \(wStr)s（平时 \(bStr)s）")
+                        detailEn.append("TTFT \(wStr)s (typical \(bStr)s)")
                     }
                     if withCliff {
-                        detailZh.append("伴随短间隔缓存断层")
-                        detailEn.append("with short-gap cache cliff")
+                        detailZh.append("缓存突然失效")
+                        detailEn.append("cache dropped")
                     }
+                    let suspectedTargetModel = matchSuspectedTargetModel(
+                        currentIdentity: identity,
+                        baseThinkP50: stats.baseThinkP50,
+                        baseTpsP50: stats.baseTpsP50,
+                        baseTtftP50: stats.baseTtftP50,
+                        winThink: stats.winThink,
+                        winTps: stats.winTps,
+                        winTtft: stats.winTtft,
+                        speedSpiked: stats.speedSpiked,
+                        ttftDropped: stats.ttftDropped,
+                        baselineIndex: baselineIndex,
+                        conversationId: conversationId,
+                        beforeTimestampMs: orderedTs[firstInfo.idx]
+                    )
                     events.append(RoutingEvent(
                         severity: .suspected,
                         kind: .telemetryDrift,
                         turnIndex: firstInfo.idx + 1,
                         affectedTurns: affected,
-                        anchorTimestampMs: orderedTs[firstInfo.idx],
+                        anchorTimestampMs: orderedTs[confirmInfo.idx],
                         modelKey: identity.baselineKey,
-                        summaryZh: "疑似暗路由漂移：连续 \(affected.count) 轮偏离 \(identity.canonicalLabel) 基线",
-                        summaryEn: "Suspected routing drift: \(affected.count) turns diverged from \(identity.canonicalLabel) baseline",
+                        summaryZh: suspectedTargetModel.map {
+                            "\(identity.canonicalLabel) 连续 \(affected.count) 轮表现接近 \($0)"
+                        } ?? "连续 \(affected.count) 轮与 \(identity.canonicalLabel) 平时表现不符",
+                        summaryEn: suspectedTargetModel.map {
+                            "\(identity.canonicalLabel) behaved like \($0) for \(affected.count) turns"
+                        } ?? "\(affected.count) turns diverged from typical \(identity.canonicalLabel) behavior",
                         detailZh: detailZh.joined(separator: " · "),
                         detailEn: detailEn.joined(separator: " · "),
-                        withCacheCliff: withCliff ? true : nil
+                        withCacheCliff: withCliff ? true : nil,
+                        suspectedTargetModel: suspectedTargetModel
                     ))
                     mergedStart = -1
                     mergedEnd = -1
@@ -1699,6 +1890,133 @@ public enum RoutingAnomalyDetector {
             latestSessionId: best?.id,
             latestSessionTitle: best?.title,
             latestAnomaly: best?.anomaly
+        )
+    }
+
+    /// Stable identity key for a routing event, shared across notification dedup and UI read state.
+    public static func eventKey(conversationId: String, event: RoutingEvent) -> String {
+        "v\(routingRuleVersion)|\(conversationId)|\(event.kind.rawValue)|\(event.anchorTimestampMs)|\(event.modelKey)"
+    }
+
+    public struct UnreadDashboardRoutingSummary: Sendable, Equatable {
+        public let summary: DashboardRoutingSummary
+        public let unreadEventKeys: [String]
+
+        public init(summary: DashboardRoutingSummary, unreadEventKeys: [String]) {
+            self.summary = summary
+            self.unreadEventKeys = unreadEventKeys
+        }
+    }
+
+    /// Computes the 24h dashboard routing summary strictly for anomaly events whose stable `eventKey`
+    /// is not in `readEventKeys`. Because each event is tracked individually by confirmation anchor,
+    /// acknowledging existing events can never silence unseen, late-confirmed, or cross-session anomalies.
+    public static func unreadDashboardRoutingSummary(
+        candidates: [RoutingAlertCandidate],
+        readEventKeys: Set<String>,
+        nowMs: Int64
+    ) -> UnreadDashboardRoutingSummary {
+        let cutoffMs = nowMs - summaryRecentWindowMs
+        var hardCount = 0
+        var suspectedCount = 0
+        var affectedSessionIds = Set<String>()
+        var best: RoutingAlertCandidate? = nil
+        var unreadKeys: [String] = []
+        var seenKeys = Set<String>()
+
+        for cand in candidates {
+            let ev = cand.event
+            guard ev.severity == .hard || ev.severity == .suspected else { continue }
+            guard ev.anchorTimestampMs >= cutoffMs else { continue }
+            let key = eventKey(conversationId: cand.conversationId, event: ev)
+            guard !readEventKeys.contains(key) else { continue }
+
+            switch ev.severity {
+            case .hard: hardCount += 1
+            case .suspected: suspectedCount += 1
+            case .switch: continue
+            }
+            affectedSessionIds.insert(cand.conversationId)
+            if seenKeys.insert(key).inserted {
+                unreadKeys.append(key)
+            }
+
+            if let cur = best {
+                let candP = severityPriority(ev.severity)
+                let curP = severityPriority(cur.event.severity)
+                if candP > curP
+                    || (candP == curP && ev.anchorTimestampMs > cur.event.anchorTimestampMs)
+                    || (candP == curP && ev.anchorTimestampMs == cur.event.anchorTimestampMs && ev.turnIndex >= cur.event.turnIndex) {
+                    best = cand
+                }
+            } else {
+                best = cand
+            }
+        }
+
+        let status: RoutingHealthStatus = hardCount > 0 ? .hard : (suspectedCount > 0 ? .suspected : .ok)
+        let summary = DashboardRoutingSummary(
+            status: status,
+            hardCount: hardCount,
+            suspectedCount: suspectedCount,
+            affectedSessionCount: affectedSessionIds.count,
+            latestSessionId: best?.conversationId,
+            latestSessionTitle: best?.title,
+            latestAnomaly: best?.event
+        )
+        return UnreadDashboardRoutingSummary(summary: summary, unreadEventKeys: unreadKeys)
+    }
+
+    /// Projects unread routing health for a single session by excluding acknowledged `eventKey`s first,
+    /// so an acknowledged hard anomaly cannot resurface when only a newer suspected anomaly is unread.
+    /// When `cutoffMs` is provided, older historical anomalies outside that window are also excluded
+    /// so process tooltips stay aligned with the 24h dashboard acknowledgement scope.
+    public static func unreadSessionRoutingHealth(
+        conversationId: String,
+        events: [RoutingEvent],
+        readEventKeys: Set<String>,
+        cutoffMs: Int64? = nil,
+        evidenceRevision: String = "0"
+    ) -> SessionRoutingHealth? {
+        var hardCount = 0
+        var suspectedCount = 0
+        var latestHard: RoutingEvent? = nil
+        var latestSuspected: RoutingEvent? = nil
+
+        for ev in events {
+            guard ev.severity == .hard || ev.severity == .suspected else { continue }
+            if let cutoffMs, ev.anchorTimestampMs < cutoffMs { continue }
+            let key = eventKey(conversationId: conversationId, event: ev)
+            guard !readEventKeys.contains(key) else { continue }
+            switch ev.severity {
+            case .hard:
+                hardCount += 1
+                if latestHard == nil
+                    || ev.anchorTimestampMs > latestHard!.anchorTimestampMs
+                    || (ev.anchorTimestampMs == latestHard!.anchorTimestampMs && ev.turnIndex >= latestHard!.turnIndex) {
+                    latestHard = ev
+                }
+            case .suspected:
+                suspectedCount += 1
+                if latestSuspected == nil
+                    || ev.anchorTimestampMs > latestSuspected!.anchorTimestampMs
+                    || (ev.anchorTimestampMs == latestSuspected!.anchorTimestampMs && ev.turnIndex >= latestSuspected!.turnIndex) {
+                    latestSuspected = ev
+                }
+            case .switch:
+                continue
+            }
+        }
+
+        guard hardCount > 0 || suspectedCount > 0 else { return nil }
+        let status: RoutingHealthStatus = hardCount > 0 ? .hard : .suspected
+        return SessionRoutingHealth(
+            status: status,
+            hardCount: hardCount,
+            suspectedCount: suspectedCount,
+            switchCount: 0,
+            latestAnomaly: latestHard ?? latestSuspected,
+            evidenceRevision: evidenceRevision
         )
     }
 }

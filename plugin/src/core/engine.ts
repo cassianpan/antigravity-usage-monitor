@@ -413,6 +413,9 @@ export class UsageMonitorEngine {
       switchSignalsByConversationId: scanResult.switchSignalsByConversationId,
       evidenceRevision: scanResult.evidenceRevision,
       calibrationExcludedConversationIds,
+      ...(prefs.routingReadEventKeys && prefs.routingReadEventKeys.length > 0
+        ? { routingReadEventKeys: new Set(prefs.routingReadEventKeys) }
+        : {}),
     });
 
     return {

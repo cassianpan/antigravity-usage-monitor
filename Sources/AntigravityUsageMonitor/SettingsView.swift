@@ -619,15 +619,15 @@ struct SettingsView: View {
 
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(zh ? "模型路由异常提醒" : "Routing anomaly alerts")
+                    Text(zh ? "模型异常提醒" : "Model anomaly alerts")
                         .font(.system(size: 12.5))
                         .foregroundStyle(Palette.text)
-                    Text(zh ? "检测到模型路由冲突、思考归零或短时回落时发送通知（疑似漂移仅在界面提示）" : "Notify on confirmed model mismatch, zero thinking, or transient dip (suspected drift stays in UI)")
+                    Text(zh ? "检测到模型不符、未思考或临时降级时发送通知（疑似降级仅在界面提示）" : "Notify on confirmed model mismatch, missing thinking, or temporary downgrade (suspected cases stay in UI)")
                         .font(.system(size: 10.5))
                         .foregroundStyle(Palette.tertiary)
                 }
                 Spacer()
-                Toggle(zh ? "模型路由异常提醒" : "Routing anomaly alerts", isOn: $preferences.enableRoutingAlerts)
+                Toggle(zh ? "模型异常提醒" : "Model anomaly alerts", isOn: $preferences.enableRoutingAlerts)
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .tint(Palette.accent)

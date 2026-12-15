@@ -20,9 +20,12 @@ const VALID_COLLAPSIBLE_SECTIONS = new Set<CollapsibleSectionId>([
 
 const MAX_PLIST_BYTES = 4 * 1024 * 1024;
 const MAC_DEFAULTS_CACHE_CAP = 16;
+const MAX_ROUTING_READ_EVENT_KEYS = 300;
+const ROUTING_READ_TTL_MS = 30 * 86_400 * 1000;
 const MAC_APP_DOMAIN = 'com.cassian.antigravity-usage-monitor';
 const LIVE_DOMAIN_TTL_MS = 1500;
 const SYSTEM_LANG_TTL_MS = 60_000;
+const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 export const DEFAULT_PREFERENCES: Preferences = {
   language: 'zh',
@@ -52,6 +55,7 @@ export interface MacAppDefaults {
   savedFullWeekTokens: number | null;
   spendTab?: MacSpendTab | null;
   showCollapsedPeakCost?: boolean | null;
+  routingReadEventKeys?: Record<string, number> | null;
 }
 
 interface PreferencesFile {
@@ -63,6 +67,7 @@ interface PreferencesFile {
   cnyRate: number;
   collapsedSections?: CollapsibleSectionId[];
   showCollapsedPeakCost?: boolean;
+  routingReadEventKeys?: Record<string, number>;
   overrides?: PreferencesOverrides;
 }
 
@@ -74,6 +79,8 @@ export interface PreferencesPatch {
   cnyRate?: number;
   collapsedSections?: string[];
   showCollapsedPeakCost?: boolean;
+  /** Mark specific routing anomaly event keys as acknowledged by the user. */
+  markRoutingReadKeys?: string[];
 }
 
 export interface PreferencesStoreOptions {
@@ -199,6 +206,21 @@ export function parseMacAppDefaultsObject(
     showCollapsedPeakCost = false;
   }
 
+  let routingReadEventKeys: Record<string, number> | null = null;
+  const rawReadMap = obj['routing.readEventKeys'];
+  if (rawReadMap && typeof rawReadMap === 'object' && !Array.isArray(rawReadMap)) {
+    const parsedMap: Record<string, number> = {};
+    for (const [k, v] of Object.entries(rawReadMap as Record<string, unknown>)) {
+      if (!isValidRoutingEventKey(k)) continue;
+      if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) continue;
+      // macOS UserDefaults stores epoch seconds; normalize to ms for unified pruning.
+      parsedMap[k] = v > 1e12 ? Math.trunc(v) : Math.trunc(v * 1000);
+    }
+    if (Object.keys(parsedMap).length > 0) {
+      routingReadEventKeys = sanitizeRoutingReadEventMap(parsedMap);
+    }
+  }
+
   if (
     billingDay === null &&
     currency === null &&
@@ -207,7 +229,8 @@ export function parseMacAppDefaultsObject(
     savedFullWeekCostUSD === null &&
     savedFullWeekTokens === null &&
     spendTab === null &&
-    showCollapsedPeakCost === null
+    showCollapsedPeakCost === null &&
+    routingReadEventKeys === null
   ) {
     return null;
   }
@@ -225,6 +248,9 @@ export function parseMacAppDefaultsObject(
   }
   if (showCollapsedPeakCost !== null) {
     out.showCollapsedPeakCost = showCollapsedPeakCost;
+  }
+  if (routingReadEventKeys !== null) {
+    out.routingReadEventKeys = routingReadEventKeys;
   }
   return out;
 }
@@ -346,8 +372,44 @@ function sanitizeCollapsedSections(raw: unknown): CollapsibleSectionId[] {
   return out;
 }
 
+function isValidRoutingEventKey(raw: string): boolean {
+  const key = raw.trim();
+  return (
+    key.length > 0 &&
+    key.length <= 256 &&
+    key === raw &&
+    !FORBIDDEN_RECORD_KEYS.has(key) &&
+    !/[\u0000-\u001f\u007f]/.test(key)
+  );
+}
+
+function sanitizeRoutingReadEventMap(
+  raw: unknown,
+  nowMs?: number,
+): Record<string, number> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const entries: Array<[string, number]> = [];
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!isValidRoutingEventKey(k)) continue;
+    if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) continue;
+    const tsMs = Math.trunc(v);
+    if (nowMs !== undefined && (nowMs - tsMs > ROUTING_READ_TTL_MS || tsMs - nowMs > 86_400_000)) {
+      continue;
+    }
+    entries.push([k, tsMs]);
+  }
+  entries.sort((a, b) => (b[1] !== a[1] ? b[1] - a[1] : a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const out: Record<string, number> = {};
+  for (const [key, ts] of entries.slice(0, MAX_ROUTING_READ_EVENT_KEYS)) {
+    out[key] = ts;
+  }
+  return out;
+}
+
 function sanitizePreferences(
-  raw: Omit<Partial<Preferences>, 'collapsedSections'> & { collapsedSections?: unknown },
+  raw: Omit<Partial<Preferences>, 'collapsedSections' | 'routingReadEventKeys'> & {
+    collapsedSections?: unknown;
+  },
 ): Preferences {
   const language: Language = raw.language === 'en' ? 'en' : 'zh';
   const currency: Currency = raw.currency === 'CNY' ? 'CNY' : 'USD';
@@ -368,7 +430,14 @@ function sanitizePreferences(
     typeof raw.showCollapsedPeakCost === 'boolean'
       ? raw.showCollapsedPeakCost
       : (DEFAULT_PREFERENCES.showCollapsedPeakCost ?? true);
-  return { language, currency, billingDay, cnyRate, collapsedSections, showCollapsedPeakCost };
+  return {
+    language,
+    currency,
+    billingDay,
+    cnyRate,
+    collapsedSections,
+    showCollapsedPeakCost,
+  };
 }
 
 function sanitizeOverrides(raw: unknown, fallbackPrefs: Preferences): PreferencesOverrides {
@@ -408,11 +477,18 @@ function validatePrefsFile(raw: unknown): PreferencesFile | null {
     collapsedSections: obj.collapsedSections,
     showCollapsedPeakCost: obj.showCollapsedPeakCost as boolean | undefined,
   });
+  const routingReadEventKeys = sanitizeRoutingReadEventMap(obj.routingReadEventKeys);
   const overrides = sanitizeOverrides(obj.overrides, sanitized);
   return {
     version: 1,
     updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : new Date().toISOString(),
-    ...sanitized,
+    language: sanitized.language,
+    currency: sanitized.currency,
+    billingDay: sanitized.billingDay,
+    cnyRate: sanitized.cnyRate,
+    collapsedSections: sanitized.collapsedSections,
+    showCollapsedPeakCost: sanitized.showCollapsedPeakCost,
+    ...(Object.keys(routingReadEventKeys).length > 0 ? { routingReadEventKeys } : {}),
     overrides,
   };
 }
@@ -423,6 +499,7 @@ export class PreferencesStore {
   private readonly platform: NodeJS.Platform;
   private readonly macDefaultsReader: (() => MacAppDefaults | null) | null;
   private stored: Preferences | null = null;
+  private storedRoutingReadEventKeys: Record<string, number> = {};
   private overrides: PreferencesOverrides = {};
   private readOnlyFutureVersion = false;
 
@@ -442,7 +519,7 @@ export class PreferencesStore {
 
   public load(now: Date = new Date()): Preferences {
     this.ensureDiskLoaded(now);
-    return this.resolveEffective();
+    return this.resolveEffective(now);
   }
 
   public update(patch: PreferencesPatch, now: Date = new Date()): Preferences {
@@ -476,6 +553,20 @@ export class PreferencesStore {
       nextOverrides.showCollapsedPeakCost = true;
     }
 
+    let nextReadEventKeys: Record<string, number> = sanitizeRoutingReadEventMap(
+      this.storedRoutingReadEventKeys,
+      now.getTime(),
+    );
+    if (Array.isArray(patch.markRoutingReadKeys) && patch.markRoutingReadKeys.length > 0) {
+      const nowMs = now.getTime();
+      for (const rawKey of patch.markRoutingReadKeys) {
+        if (typeof rawKey === 'string' && isValidRoutingEventKey(rawKey)) {
+          nextReadEventKeys[rawKey] = nowMs;
+        }
+      }
+      nextReadEventKeys = sanitizeRoutingReadEventMap(nextReadEventKeys, nowMs);
+    }
+
     const next = sanitizePreferences({
       language: patch.language ?? current.language,
       currency: patch.currency ?? current.currency,
@@ -486,19 +577,28 @@ export class PreferencesStore {
     });
 
     this.stored = next;
+    this.storedRoutingReadEventKeys = nextReadEventKeys;
     this.overrides = nextOverrides;
 
     if (!this.readOnlyFutureVersion) {
       const payload: PreferencesFile = {
         version: 1,
         updatedAt: now.toISOString(),
-        ...next,
+        language: next.language,
+        currency: next.currency,
+        billingDay: next.billingDay,
+        cnyRate: next.cnyRate,
+        collapsedSections: next.collapsedSections,
+        showCollapsedPeakCost: next.showCollapsedPeakCost,
+        ...(Object.keys(nextReadEventKeys).length > 0
+          ? { routingReadEventKeys: nextReadEventKeys }
+          : {}),
         overrides: nextOverrides,
       };
       savePrivateFileAtomic(this.filePath, JSON.stringify(payload, null, 2));
     }
 
-    return this.resolveEffective();
+    return this.resolveEffective(now);
   }
 
   private ensureDiskLoaded(now: Date): void {
@@ -506,6 +606,10 @@ export class PreferencesStore {
     const res = loadVersionedJson<PreferencesFile>(this.filePath, 1, validatePrefsFile, { now });
     if (res.kind === 'loaded') {
       this.stored = sanitizePreferences(res.data);
+      this.storedRoutingReadEventKeys = sanitizeRoutingReadEventMap(
+        res.data.routingReadEventKeys,
+        now.getTime(),
+      );
       this.overrides = { ...(res.data.overrides ?? {}) };
       return;
     }
@@ -513,10 +617,11 @@ export class PreferencesStore {
       this.readOnlyFutureVersion = true;
     }
     this.stored = { ...DEFAULT_PREFERENCES, collapsedSections: [] };
+    this.storedRoutingReadEventKeys = {};
     this.overrides = {};
   }
 
-  private resolveEffective(): Preferences {
+  private resolveEffective(now: Date = new Date()): Preferences {
     const base = this.stored ?? { ...DEFAULT_PREFERENCES, collapsedSections: [] };
     const mac = this.getMacAppDefaults();
 
@@ -541,6 +646,21 @@ export class PreferencesStore {
       collapsedSections: [...(base.collapsedSections ?? [])],
       showCollapsedPeakCost,
     };
+
+    const mergedReadMap: Record<string, number> = {
+      ...sanitizeRoutingReadEventMap(this.storedRoutingReadEventKeys, now.getTime()),
+    };
+    if (mac?.routingReadEventKeys) {
+      for (const [k, ts] of Object.entries(
+        sanitizeRoutingReadEventMap(mac.routingReadEventKeys, now.getTime()),
+      )) {
+        mergedReadMap[k] = Math.max(mergedReadMap[k] ?? 0, ts);
+      }
+    }
+    const mergedKeys = Object.keys(sanitizeRoutingReadEventMap(mergedReadMap, now.getTime()));
+    if (mergedKeys.length > 0) {
+      resolved.routingReadEventKeys = mergedKeys;
+    }
 
     if (mac !== null && mac.billingDay !== null) {
       resolved.billingDaySource = followsMacBillingDay ? 'mac_app' : 'plugin';

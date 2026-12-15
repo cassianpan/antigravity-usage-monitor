@@ -73,6 +73,7 @@ export interface RoutingEvent {
   detailZh?: string;
   detailEn?: string;
   withCacheCliff?: boolean;
+  suspectedTargetModel?: string;
 }
 
 export interface SessionRoutingHealth {
@@ -81,6 +82,15 @@ export interface SessionRoutingHealth {
   suspectedCount: number;
   switchCount: number;
   latestAnomaly?: RoutingEvent;
+  /** Stable event keys for all hard and suspected anomalies in this session. */
+  anomalyEventKeys?: string[];
+  /** Unread projection computed against acknowledged event keys when read state is active. */
+  unreadStatus?: 'ok' | 'suspected' | 'hard';
+  unreadHardCount?: number;
+  unreadSuspectedCount?: number;
+  unreadLatestAnomaly?: RoutingEvent;
+  /** Stable event keys for currently unread hard and suspected anomalies. */
+  unreadEventKeys?: string[];
   /** Monotonic signature incorporating DB evidence + baseline revision for UI cache invalidation. */
   evidenceRevision: string;
 }
@@ -104,6 +114,8 @@ export interface Preferences {
   billingDaySource?: BillingDaySource;
   macAppBillingDay?: number;
   showCollapsedPeakCost?: boolean;
+  /** Stable event keys of routing anomalies acknowledged by the user (plugin + macOS app union). */
+  routingReadEventKeys?: string[];
 }
 
 export interface QuotaBucketItem {

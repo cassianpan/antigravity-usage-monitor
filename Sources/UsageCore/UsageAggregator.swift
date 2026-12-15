@@ -87,7 +87,9 @@ public struct UsageAggregator: Sendable {
         let outputSpeed = estimateOutputSpeed(records: records, now: now)
 
         var sessionRoutingHealth: [String: SessionRoutingHealth] = [:]
+        var sessionRoutingEvents: [String: [RoutingEvent]] = [:]
         var hardAlertCandidates: [RoutingAnomalyDetector.RoutingAlertCandidate] = []
+        var recentRoutingAnomalies: [RoutingAnomalyDetector.RoutingAlertCandidate] = []
         var routingSummary: DashboardRoutingSummary? = nil
 
         if includeRoutingAnalysis {
@@ -131,15 +133,36 @@ public struct UsageAggregator: Sendable {
                     lastUpdatedMs: lastUpdatedMsByConv[cid] ?? 0,
                     health: analysis.health
                 ))
-                for ev in analysis.events where ev.severity == .hard {
-                    hardAlertCandidates.append(RoutingAnomalyDetector.RoutingAlertCandidate(
-                        conversationId: cid,
-                        title: resolvedTitle,
-                        event: ev
-                    ))
+                let recentCutoffMs = nowMs - 24 * 3600 * 1000
+                var anomalyEvents: [RoutingEvent] = []
+                for ev in analysis.events {
+                    if ev.severity == .hard {
+                        anomalyEvents.append(ev)
+                        let cand = RoutingAnomalyDetector.RoutingAlertCandidate(
+                            conversationId: cid,
+                            title: resolvedTitle,
+                            event: ev
+                        )
+                        hardAlertCandidates.append(cand)
+                        if ev.anchorTimestampMs >= recentCutoffMs {
+                            recentRoutingAnomalies.append(cand)
+                        }
+                    } else if ev.severity == .suspected {
+                        anomalyEvents.append(ev)
+                        if ev.anchorTimestampMs >= recentCutoffMs {
+                            recentRoutingAnomalies.append(RoutingAnomalyDetector.RoutingAlertCandidate(
+                                conversationId: cid,
+                                title: resolvedTitle,
+                                event: ev
+                            ))
+                        }
+                    }
+                }
+                if !anomalyEvents.isEmpty {
+                    sessionRoutingEvents[cid] = anomalyEvents
                 }
             }
-            hardAlertCandidates.sort { lhs, rhs in
+            let sortCandidates: (RoutingAnomalyDetector.RoutingAlertCandidate, RoutingAnomalyDetector.RoutingAlertCandidate) -> Bool = { lhs, rhs in
                 if lhs.event.anchorTimestampMs != rhs.event.anchorTimestampMs {
                     return lhs.event.anchorTimestampMs < rhs.event.anchorTimestampMs
                 }
@@ -148,6 +171,8 @@ public struct UsageAggregator: Sendable {
                 }
                 return lhs.event.turnIndex < rhs.event.turnIndex
             }
+            hardAlertCandidates.sort(by: sortCandidates)
+            recentRoutingAnomalies.sort(by: sortCandidates)
             routingSummary = RoutingAnomalyDetector.summarizeDashboardRouting(
                 sessions: summaryInputs,
                 nowMs: nowMs
@@ -174,7 +199,9 @@ public struct UsageAggregator: Sendable {
             trailing7dTokens: trailing7dSummary.totalTokens,
             routingSummary: routingSummary,
             sessionRoutingHealth: sessionRoutingHealth,
-            hardRoutingAlertCandidates: hardAlertCandidates
+            sessionRoutingEvents: sessionRoutingEvents,
+            hardRoutingAlertCandidates: hardAlertCandidates,
+            recentRoutingAnomalies: recentRoutingAnomalies
         )
     }
 

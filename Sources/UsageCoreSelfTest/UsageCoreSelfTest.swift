@@ -3158,6 +3158,319 @@ struct UsageCoreSelfTest {
                   "Tool-only exit_plan_mode cancels previous turn enter_plan_mode even when return is USER_INPUT")
         }
 
+        runner.runCase("Routing Anomaly T5: suspected target model matching, cross-family collapse, contradiction & ambiguity guards") {
+            let baseDate = ISO8601DateParser.parse("2026-12-10T00:00:00Z")!
+            let eventDate = ISO8601DateParser.parse("2026-12-12T10:00:00Z")!
+            func makeRec(
+                cid: String,
+                date: Date,
+                model: String,
+                outputTokens: Int,
+                thinkingTokens: Int,
+                tps: Double,
+                ttftMs: Int
+            ) -> TranscriptRecord {
+                TranscriptRecord(
+                    timestamp: date,
+                    model: model,
+                    inputTokens: 2000,
+                    cacheReadTokens: 48_000,
+                    outputTokens: outputTokens,
+                    conversationId: cid,
+                    thinkingTokens: thinkingTokens,
+                    ttftMs: ttftMs,
+                    streamingMs: Int((Double(outputTokens) / tps * 1000.0).rounded())
+                )
+            }
+
+            // 1. Cross-family match: Neon XHigh -> Hydrogen (High & XHigh collapse to "Gemini 4 Hydrogen")
+            var hist1: [TranscriptRecord] = []
+            for i in 0..<25 {
+                let jitter = Double((i % 5) - 2)
+                let d = baseDate.addingTimeInterval(Double(i) * 60.0)
+                hist1.append(makeRec(cid: "hist-neon", date: d, model: "gemini-4-neon-xhigh", outputTokens: 400, thinkingTokens: 200, tps: 180.0 + jitter * 8.0, ttftMs: 6000 + Int(jitter) * 200))
+                hist1.append(makeRec(cid: "hist-h-hi", date: d, model: "gemini-4-hydrogen-high", outputTokens: 400, thinkingTokens: 160, tps: 360.0 + jitter * 15.0, ttftMs: 4000 + Int(jitter) * 150))
+                hist1.append(makeRec(cid: "hist-h-xh", date: d, model: "gemini-4-hydrogen-xhigh", outputTokens: 400, thinkingTokens: 180, tps: 355.0 + jitter * 15.0, ttftMs: 3900 + Int(jitter) * 150))
+            }
+            let idx1 = RoutingAnomalyDetector.buildModelBaselineIndex(
+                allRecords: hist1,
+                nowMs: Int64((eventDate.addingTimeInterval(3600).timeIntervalSince1970 * 1000.0).rounded())
+            )
+
+            let hitTurns = (0..<3).map { k in
+                makeRec(cid: "target-hit", date: eventDate.addingTimeInterval(Double(k) * 30.0), model: "gemini-4-neon-xhigh", outputTokens: 400, thinkingTokens: 32, tps: 360.0, ttftMs: 4100)
+            }
+            let hitRes = RoutingAnomalyDetector.analyzeSessionRouting(
+                conversationId: "target-hit",
+                records: hitTurns,
+                baselineIndex: idx1
+            )
+            check(hitRes.events.count == 1
+                    && hitRes.events[0].suspectedTargetModel == "Gemini 4 Hydrogen"
+                    && hitRes.events[0].summaryZh.contains("表现接近 Gemini 4 Hydrogen")
+                    && hitRes.events[0].summaryEn.contains("behaved like Gemini 4 Hydrogen"),
+                  "Cross-family match labels Gemini 4 Hydrogen without false effort precision")
+
+            // 2a. Out-of-envelope speed -> silent
+            let overshootTurns = (0..<3).map { k in
+                makeRec(cid: "target-over", date: eventDate.addingTimeInterval(Double(k) * 30.0), model: "gemini-4-neon-xhigh", outputTokens: 400, thinkingTokens: 32, tps: 1200.0, ttftMs: 4100)
+            }
+            let overshootRes = RoutingAnomalyDetector.analyzeSessionRouting(
+                conversationId: "target-over",
+                records: overshootTurns,
+                baselineIndex: idx1
+            )
+            check(overshootRes.events.count == 1 && overshootRes.events[0].suspectedTargetModel == nil,
+                  "Speed far above candidate P90 leaves suspectedTargetModel nil")
+
+            // 2b. Contradictory TTFT -> silent
+            let slowTtftTurns = (0..<3).map { k in
+                makeRec(cid: "target-slow-ttft", date: eventDate.addingTimeInterval(Double(k) * 30.0), model: "gemini-4-neon-xhigh", outputTokens: 400, thinkingTokens: 32, tps: 360.0, ttftMs: 25_000)
+            }
+            let slowTtftRes = RoutingAnomalyDetector.analyzeSessionRouting(
+                conversationId: "target-slow-ttft",
+                records: slowTtftTurns,
+                baselineIndex: idx1
+            )
+            check(slowTtftRes.events.count == 1 && slowTtftRes.events[0].suspectedTargetModel == nil,
+                  "Contradictory slow TTFT leaves suspectedTargetModel nil")
+
+            // 3. Future-only lower-tier samples & cross-tier (Claude) must not match
+            var histFuture: [TranscriptRecord] = []
+            for i in 0..<25 {
+                let d = baseDate.addingTimeInterval(Double(i) * 60.0)
+                let df = eventDate.addingTimeInterval(3600.0 + Double(i) * 60.0)
+                histFuture.append(makeRec(cid: "hist-neon", date: d, model: "gemini-4-neon-xhigh", outputTokens: 400, thinkingTokens: 200, tps: 180.0, ttftMs: 6000))
+                histFuture.append(makeRec(cid: "hist-claude", date: d, model: "claude-haiku-4.5", outputTokens: 400, thinkingTokens: 40, tps: 360.0, ttftMs: 4000))
+                histFuture.append(makeRec(cid: "hist-h-future", date: df, model: "gemini-4-hydrogen-high", outputTokens: 400, thinkingTokens: 160, tps: 360.0, ttftMs: 4000))
+            }
+            let idxFuture = RoutingAnomalyDetector.buildModelBaselineIndex(
+                allRecords: histFuture,
+                nowMs: Int64((eventDate.addingTimeInterval(7200).timeIntervalSince1970 * 1000.0).rounded())
+            )
+            let futureTurns = (0..<3).map { k in
+                makeRec(cid: "target-future", date: eventDate.addingTimeInterval(Double(k) * 30.0), model: "gemini-4-neon-xhigh", outputTokens: 400, thinkingTokens: 32, tps: 360.0, ttftMs: 4100)
+            }
+            let futureRes = RoutingAnomalyDetector.analyzeSessionRouting(
+                conversationId: "target-future",
+                records: futureTurns,
+                baselineIndex: idxFuture
+            )
+            check(futureRes.events.count == 1 && futureRes.events[0].suspectedTargetModel == nil,
+                  "Future-only lower-tier samples and cross-tier models never match")
+
+            // 4. Ambiguous tie between two distinct lower-tier families -> silent
+            var histTie: [TranscriptRecord] = []
+            for i in 0..<25 {
+                let jitter = Double((i % 5) - 2)
+                let d = baseDate.addingTimeInterval(Double(i) * 60.0)
+                histTie.append(makeRec(cid: "hist-neon", date: d, model: "gemini-4-neon-xhigh", outputTokens: 400, thinkingTokens: 200, tps: 180.0 + jitter * 8.0, ttftMs: 6000 + Int(jitter) * 200))
+                histTie.append(makeRec(cid: "hist-h", date: d, model: "gemini-4-hydrogen-high", outputTokens: 400, thinkingTokens: 60, tps: 360.0 + jitter * 10.0, ttftMs: 4000 + Int(jitter) * 120))
+                histTie.append(makeRec(cid: "hist-f", date: d, model: "gemini-3.5-flash", outputTokens: 400, thinkingTokens: 60, tps: 362.0 + jitter * 10.0, ttftMs: 4020 + Int(jitter) * 120))
+            }
+            let idxTie = RoutingAnomalyDetector.buildModelBaselineIndex(
+                allRecords: histTie,
+                nowMs: Int64((eventDate.addingTimeInterval(3600).timeIntervalSince1970 * 1000.0).rounded())
+            )
+            let tieTurns = (0..<3).map { k in
+                makeRec(cid: "target-tie", date: eventDate.addingTimeInterval(Double(k) * 30.0), model: "gemini-4-neon-xhigh", outputTokens: 400, thinkingTokens: 32, tps: 360.0, ttftMs: 4100)
+            }
+            let tieRes = RoutingAnomalyDetector.analyzeSessionRouting(
+                conversationId: "target-tie",
+                records: tieTurns,
+                baselineIndex: idxTie
+            )
+            check(tieRes.events.count == 1 && tieRes.events[0].suspectedTargetModel == nil,
+                  "Ambiguous tie between two lower-tier families leaves suspectedTargetModel nil")
+
+            // 5. Same-family lower effort retains explicit effort label
+            var histEffort: [TranscriptRecord] = []
+            for i in 0..<25 {
+                let jitter = Double((i % 5) - 2)
+                let d = baseDate.addingTimeInterval(Double(i) * 60.0)
+                histEffort.append(makeRec(cid: "hist-neon-xh", date: d, model: "gemini-4-neon-xhigh", outputTokens: 400, thinkingTokens: 200, tps: 180.0 + jitter * 8.0, ttftMs: 6000 + Int(jitter) * 200))
+                histEffort.append(makeRec(cid: "hist-neon-lo", date: d, model: "gemini-4-neon-low", outputTokens: 400, thinkingTokens: 40, tps: 340.0 + jitter * 12.0, ttftMs: 3200 + Int(jitter) * 120))
+            }
+            let idxEffort = RoutingAnomalyDetector.buildModelBaselineIndex(
+                allRecords: histEffort,
+                nowMs: Int64((eventDate.addingTimeInterval(3600).timeIntervalSince1970 * 1000.0).rounded())
+            )
+            let effortTurns = (0..<3).map { k in
+                makeRec(cid: "target-effort", date: eventDate.addingTimeInterval(Double(k) * 30.0), model: "gemini-4-neon-xhigh", outputTokens: 400, thinkingTokens: 32, tps: 340.0, ttftMs: 3300)
+            }
+            let effortRes = RoutingAnomalyDetector.analyzeSessionRouting(
+                conversationId: "target-effort",
+                records: effortTurns,
+                baselineIndex: idxEffort
+            )
+            check(effortRes.events.count == 1
+                    && effortRes.events[0].suspectedTargetModel == "Gemini 4 Neon (Low)"
+                    && effortRes.events[0].summaryZh.contains("表现接近 Gemini 4 Neon (Low)"),
+                  "Same-family effort downgrade keeps explicit effort label")
+        }
+
+        runner.runCase("Routing Anomaly T6: event-key unread 24h summary, late-confirmed drift survival, and unread session projection") {
+            let nowMs: Int64 = 1_797_300_000_000
+            let tOld: Int64 = nowMs - 26 * 3600 * 1000 // > 24h old
+            let t1: Int64 = nowMs - 3600 * 1000 // earlier hard
+            let t2: Int64 = nowMs - 1800 * 1000 // later suspected
+            let t3: Int64 = nowMs - 2400 * 1000 // unseen late-confirmed event with earlier timestamp than t2
+
+            let oldEv = RoutingEvent(
+                severity: .hard, kind: .thinkingDropped, turnIndex: 1, affectedTurns: [1],
+                anchorTimestampMs: tOld, modelKey: "gemini-4-neon:xhigh",
+                summaryZh: "old", summaryEn: "old"
+            )
+            let hardEv = RoutingEvent(
+                severity: .hard, kind: .modelFieldMismatch, turnIndex: 2, affectedTurns: [2],
+                anchorTimestampMs: t1, modelKey: "gemini-4-neon:xhigh",
+                summaryZh: "hard", summaryEn: "hard"
+            )
+            let suspEv = RoutingEvent(
+                severity: .suspected, kind: .telemetryDrift, turnIndex: 5, affectedTurns: [5, 6, 7],
+                anchorTimestampMs: t2, modelKey: "gemini-4-neon:xhigh",
+                summaryZh: "suspected", summaryEn: "suspected"
+            )
+            let lateConfirmedEv = RoutingEvent(
+                severity: .suspected, kind: .telemetryDrift, turnIndex: 9, affectedTurns: [9, 10, 11],
+                anchorTimestampMs: t3, modelKey: "gemini-4-neon:xhigh",
+                summaryZh: "late-confirmed", summaryEn: "late-confirmed"
+            )
+
+            let cands = [
+                RoutingAnomalyDetector.RoutingAlertCandidate(conversationId: "s-old", title: "Old", event: oldEv),
+                RoutingAnomalyDetector.RoutingAlertCandidate(conversationId: "s-a", title: "Session A", event: hardEv),
+                RoutingAnomalyDetector.RoutingAlertCandidate(conversationId: "s-b", title: "Session B", event: suspEv),
+            ]
+
+            let initial = RoutingAnomalyDetector.unreadDashboardRoutingSummary(
+                candidates: cands,
+                readEventKeys: [],
+                nowMs: nowMs
+            )
+            check(initial.summary.status == .hard
+                    && initial.summary.hardCount == 1
+                    && initial.summary.suspectedCount == 1
+                    && initial.summary.affectedSessionCount == 2
+                    && initial.summary.latestAnomaly?.anchorTimestampMs == t1
+                    && initial.unreadEventKeys.count == 2,
+                  "Unread 24h summary excludes >24h events, prioritizes hard latest, and collects exact unread event keys")
+
+            // Clicking header pill acknowledges initial.unreadEventKeys -> completely hidden
+            let readSet = Set(initial.unreadEventKeys)
+            let afterRead = RoutingAnomalyDetector.unreadDashboardRoutingSummary(
+                candidates: cands,
+                readEventKeys: readSet,
+                nowMs: nowMs
+            )
+            check(afterRead.summary.status == .ok
+                    && afterRead.summary.hardCount == 0
+                    && afterRead.summary.suspectedCount == 0
+                    && afterRead.unreadEventKeys.isEmpty,
+                  "Acknowledging unreadEventKeys clears both earlier hard and later suspected items")
+
+            // Unseen late-confirmed event (even with timestamp t3 < t2!) stays unread because its key is not acknowledged
+            let resurfaced = RoutingAnomalyDetector.unreadDashboardRoutingSummary(
+                candidates: cands + [
+                    RoutingAnomalyDetector.RoutingAlertCandidate(conversationId: "s-c", title: "Session C", event: lateConfirmedEv)
+                ],
+                readEventKeys: readSet,
+                nowMs: nowMs
+            )
+            check(resurfaced.summary.status == .suspected
+                    && resurfaced.summary.hardCount == 0
+                    && resurfaced.summary.suspectedCount == 1
+                    && resurfaced.summary.latestAnomaly?.anchorTimestampMs == t3,
+                  "Unseen late-confirmed event survives prior acknowledgements even with an earlier timestamp")
+
+            // Finding 2 regression: unreadSessionRoutingHealth must NOT resurrect acknowledged hard event when newer suspected is unread
+            let hardOnlyKey = RoutingAnomalyDetector.eventKey(conversationId: "s-mix", event: hardEv)
+            let projected = RoutingAnomalyDetector.unreadSessionRoutingHealth(
+                conversationId: "s-mix",
+                events: [hardEv, suspEv],
+                readEventKeys: [hardOnlyKey]
+            )
+            check(projected?.status == .suspected
+                    && projected?.hardCount == 0
+                    && projected?.suspectedCount == 1
+                    && projected?.latestAnomaly?.kind == .telemetryDrift,
+                  "Unread session projection downgrades status to .suspected and hides acknowledged hard anomaly")
+
+            let allAck = RoutingAnomalyDetector.unreadSessionRoutingHealth(
+                conversationId: "s-mix",
+                events: [oldEv, hardEv, suspEv],
+                readEventKeys: [
+                    hardOnlyKey,
+                    RoutingAnomalyDetector.eventKey(conversationId: "s-mix", event: suspEv),
+                ],
+                cutoffMs: nowMs - RoutingAnomalyDetector.summaryRecentWindowMs
+            )
+            check(allAck == nil, "Unread session projection excludes >24h anomalies and returns nil once all 24h anomalies are acknowledged")
+
+            // Verify telemetry_drift anchors at the 3rd confirming turn (not the 1st turn) and stays stable when extended to 4 turns
+            let baseDate = ISO8601DateParser.parse("2026-12-10T00:00:00Z")!
+            let dStart = ISO8601DateParser.parse("2026-12-12T10:00:00Z")!
+            var hist: [TranscriptRecord] = []
+            for i in 0..<25 {
+                hist.append(TranscriptRecord(
+                    timestamp: baseDate.addingTimeInterval(Double(i) * 60.0),
+                    model: "gemini-4-neon-xhigh",
+                    inputTokens: 2000,
+                    cacheReadTokens: 48_000,
+                    outputTokens: 400,
+                    conversationId: "h-anchor",
+                    thinkingTokens: 200,
+                    ttftMs: 6000,
+                    streamingMs: 2222
+                ))
+            }
+            let bIdx = RoutingAnomalyDetector.buildModelBaselineIndex(
+                allRecords: hist,
+                nowMs: Int64((dStart.addingTimeInterval(3600).timeIntervalSince1970 * 1000.0).rounded())
+            )
+            let dTurns3 = [0.0, 30.0, 90.0].map { off in
+                TranscriptRecord(
+                    timestamp: dStart.addingTimeInterval(off),
+                    model: "gemini-4-neon-xhigh",
+                    inputTokens: 2000,
+                    cacheReadTokens: 48_000,
+                    outputTokens: 400,
+                    conversationId: "s-drift-anchor",
+                    thinkingTokens: 28,
+                    ttftMs: 2000,
+                    streamingMs: 952
+                )
+            }
+            let r3 = RoutingAnomalyDetector.analyzeSessionRouting(
+                conversationId: "s-drift-anchor",
+                records: dTurns3,
+                baselineIndex: bIdx
+            )
+            let expectedConfirmMs = Int64((dStart.addingTimeInterval(90.0).timeIntervalSince1970 * 1000.0).rounded())
+            check(r3.events.count == 1 && r3.events[0].anchorTimestampMs == expectedConfirmMs,
+                  "Swift telemetry_drift anchors at the 3rd confirming turn")
+            let dTurns4 = dTurns3 + [
+                TranscriptRecord(
+                    timestamp: dStart.addingTimeInterval(120.0),
+                    model: "gemini-4-neon-xhigh",
+                    inputTokens: 2000,
+                    cacheReadTokens: 48_000,
+                    outputTokens: 400,
+                    conversationId: "s-drift-anchor",
+                    thinkingTokens: 28,
+                    ttftMs: 2000,
+                    streamingMs: 952
+                )
+            ]
+            let r4 = RoutingAnomalyDetector.analyzeSessionRouting(
+                conversationId: "s-drift-anchor",
+                records: dTurns4,
+                baselineIndex: bIdx
+            )
+            check(r4.events.count == 1 && r4.events[0].anchorTimestampMs == expectedConfirmMs,
+                  "Extending a drift run to 4 turns keeps the same confirmation anchor and eventKey")
+        }
+
         runner.runCase("ExternalSourceStore: lifecycle, symlink ancestor rejection, 0600 perms, futureVersion read-only") {
             let fm = FileManager.default
             let tmp = fm.temporaryDirectory

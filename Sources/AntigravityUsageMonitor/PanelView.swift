@@ -15,6 +15,7 @@ struct PanelView: View {
     @LocalState private var headerHeight: CGFloat = 40
     @LocalState private var bodyContentHeight: CGFloat = 0
     @LocalState private var footerHeight: CGFloat = 38
+    @LocalState private var routingPillHovered = false
 
     private var isBodyOverflowing: Bool {
         let budget = max(240, interaction.maxCardHeight)
@@ -128,33 +129,55 @@ struct PanelView: View {
 
             Spacer()
 
-            if let routing = store.localReport.routingSummary, routing.status != .ok {
+            let nowMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
+            let unreadRouting = RoutingAnomalyDetector.unreadDashboardRoutingSummary(
+                candidates: store.localReport.recentRoutingAnomalies,
+                readEventKeys: preferences.routingReadEventKeySet,
+                nowMs: nowMs
+            )
+            let routing = unreadRouting.summary
+            if routing.status != .ok {
                 let isHard = routing.status == .hard
                 let tint = isHard ? Palette.critical : Palette.warning
                 let totalCount = isHard ? routing.hardCount : routing.suspectedCount
                 let pillLabel: String = {
                     if l10n.zh {
-                        let base = isHard ? "路由异常" : "疑似漂移"
+                        let base = isHard ? "模型异常" : "疑似降级"
                         return totalCount > 1 ? "\(base) \(totalCount)" : base
                     }
-                    let base = isHard ? "Routing" : "Drift"
+                    let base = isHard ? "Model issue" : "Suspected"
                     return totalCount > 1 ? "\(base) \(totalCount)" : base
                 }()
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(tint)
-                        .frame(width: 5.5, height: 5.5)
-                    Text(pillLabel)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(tint)
+                let keysToMarkRead = unreadRouting.unreadEventKeys
+                Button {
+                    preferences.markRoutingEventsRead(keysToMarkRead)
+                    tipCenter.exit("header.routing")
+                    routingPillHovered = false
+                } label: {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(tint)
+                            .frame(width: 5.5, height: 5.5)
+                        Text(pillLabel)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(tint)
+                    }
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2.5)
+                    .background(tint.opacity(routingPillHovered ? 0.22 : 0.14), in: Capsule())
+                    .overlay(Capsule().strokeBorder(tint.opacity(routingPillHovered ? 0.50 : 0.32), lineWidth: 0.75))
+                    .contentShape(Capsule())
                 }
-                .padding(.horizontal, 6.5)
-                .padding(.vertical, 2.5)
-                .background(tint.opacity(0.14), in: Capsule())
-                .overlay(Capsule().strokeBorder(tint.opacity(0.32), lineWidth: 0.75))
-                .contentShape(Capsule())
+                .buttonStyle(.plain)
+                .onHover { inside in
+                    routingPillHovered = inside
+                }
+                .onChange(of: interaction.hoverResetToken) { _, _ in
+                    routingPillHovered = false
+                }
                 .accessibilityLabel(pillLabel)
+                .accessibilityHint(l10n.zh ? "点击标为已读并隐藏" : "Click to mark as read and hide")
                 .panelTip("header.routing", center: tipCenter, alignment: .trailing) {
                     var rows: [Tip.Row] = []
                     if routing.hardCount > 0 {
@@ -167,7 +190,7 @@ struct PanelView: View {
                     }
                     if routing.suspectedCount > 0 {
                         rows.append(Tip.Row(
-                            l10n.zh ? "疑似漂移" : "Suspected",
+                            l10n.zh ? "疑似降级" : "Suspected",
                             l10n.zh ? "\(routing.suspectedCount) 次" : "\(routing.suspectedCount)",
                             color: Palette.warning,
                             dot: Palette.warning
@@ -180,7 +203,7 @@ struct PanelView: View {
                             ? ([ev.summaryZh, ev.detailZh].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n"))
                             : ([ev.summaryEn, ev.detailEn].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n"))
                         rows.append(Tip.Row(
-                            shortTitle.isEmpty ? (l10n.zh ? "最近异常" : "Latest") : shortTitle,
+                            shortTitle.isEmpty ? (l10n.zh ? "最近一次" : "Latest") : shortTitle,
                             "#\(ev.turnIndex)",
                             color: ev.severity == .hard ? Palette.critical : Palette.warning,
                             separated: true,
@@ -189,9 +212,9 @@ struct PanelView: View {
                         ))
                     }
                     return Tip(
-                        title: l10n.zh ? "近 24 小时路由检测" : "Routing check (24h)",
+                        title: l10n.zh ? "近 24 小时模型状态" : "Model status (24h)",
                         rows: rows,
-                        note: l10n.zh ? "可在 Antigravity 插件查看逐轮详情" : "Inspect per-turn details in the Antigravity plugin"
+                        note: l10n.zh ? "点击标为已读并隐藏，明细可在插件查看" : "Click to mark as read · Details in plugin"
                     )
                 }
             }

@@ -181,6 +181,38 @@ final class AppPreferences {
         didSet { defaults.set(routingAlertsEnabledAt, forKey: Keys.routingAlertsEnabledAt) }
     }
 
+    /// Map of acknowledged routing anomaly event keys to acknowledgement epoch seconds (30d TTL, max 300 entries).
+    var routingReadEventKeys: [String: TimeInterval] {
+        didSet { defaults.set(routingReadEventKeys, forKey: Keys.routingReadEventKeys) }
+    }
+
+    var routingReadEventKeySet: Set<String> {
+        Set(routingReadEventKeys.keys)
+    }
+
+    func markRoutingEventsRead(_ keys: [String], now: Date = Date()) {
+        guard !keys.isEmpty else { return }
+        let nowEpoch = now.timeIntervalSince1970
+        let ttlSeconds: TimeInterval = 30 * 86_400
+        let maxEntries = 300
+        var updated: [String: TimeInterval] = [:]
+        for (k, ts) in routingReadEventKeys {
+            guard ts.isFinite, nowEpoch - ts <= ttlSeconds, nowEpoch - ts >= -86_400 else { continue }
+            updated[k] = ts
+        }
+        for key in keys where !key.isEmpty && key.count <= 256 {
+            updated[key] = nowEpoch
+        }
+        if updated.count > maxEntries {
+            let trimmed = updated.sorted { lhs, rhs in
+                if lhs.value != rhs.value { return lhs.value > rhs.value }
+                return lhs.key < rhs.key
+            }.prefix(maxEntries)
+            updated = Dictionary(uniqueKeysWithValues: trimmed.map { ($0.key, $0.value) })
+        }
+        routingReadEventKeys = updated
+    }
+
     var autoCheckUpdates: Bool {
         didSet { defaults.set(autoCheckUpdates, forKey: Keys.autoCheckUpdates) }
     }
@@ -285,6 +317,7 @@ final class AppPreferences {
         static let enableBillingReminders = "alerts.billing"
         static let enableRoutingAlerts = "alerts.routing"
         static let routingAlertsEnabledAt = "alerts.routingEnabledAt"
+        static let routingReadEventKeys = "routing.readEventKeys"
         static let autoCheckUpdates = "updates.autoCheck"
         static let dismissedUpdateVersion = "updates.dismissedVersion"
         static let savedFullWeekCostUSD = "quota.savedFullWeekCostUSD"
@@ -358,6 +391,21 @@ final class AppPreferences {
             let nowEpoch = Date().timeIntervalSince1970
             self.routingAlertsEnabledAt = nowEpoch
             defaults.set(nowEpoch, forKey: Keys.routingAlertsEnabledAt)
+        }
+        if let savedMap = defaults.dictionary(forKey: Keys.routingReadEventKeys) {
+            let nowEpoch = Date().timeIntervalSince1970
+            let ttlSeconds: TimeInterval = 30 * 86_400
+            var restored: [String: TimeInterval] = [:]
+            for (k, rawVal) in savedMap {
+                guard !k.isEmpty, k.count <= 256,
+                      let num = rawVal as? NSNumber else { continue }
+                let ts = num.doubleValue
+                guard ts.isFinite, nowEpoch - ts <= ttlSeconds, nowEpoch - ts >= -86_400 else { continue }
+                restored[k] = ts
+            }
+            self.routingReadEventKeys = restored
+        } else {
+            self.routingReadEventKeys = [:]
         }
         self.autoCheckUpdates = defaults.bool(forKey: Keys.autoCheckUpdates)
         self.dismissedUpdateVersion = defaults.string(forKey: Keys.dismissedUpdateVersion) ?? ""

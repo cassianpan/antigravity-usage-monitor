@@ -39,7 +39,7 @@ public enum RoutingAlertEvaluator {
     public static let dedupTTLSeconds: TimeInterval = 48 * 3600
 
     public static func dedupKey(conversationId: String, event: RoutingEvent) -> String {
-        "v\(RoutingAnomalyDetector.routingRuleVersion)|\(conversationId)|\(event.kind.rawValue)|\(event.anchorTimestampMs)|\(event.modelKey)"
+        RoutingAnomalyDetector.eventKey(conversationId: conversationId, event: event)
     }
 
     public static func evaluate(
@@ -100,9 +100,9 @@ public enum RoutingAlertEvaluator {
                 conversationId: candidate.conversationId,
                 title: shortTitle,
                 event: ev,
-                notificationTitleZh: "Antigravity 路由异常",
+                notificationTitleZh: "Antigravity 模型异常",
                 notificationBodyZh: "「\(shortTitle)」\(ev.summaryZh)",
-                notificationTitleEn: "Antigravity routing anomaly",
+                notificationTitleEn: "Antigravity model alert",
                 notificationBodyEn: "\"\(shortTitle)\": \(ev.summaryEn)"
             ))
         }
