@@ -17,11 +17,17 @@ import {
 import { UsageMonitorEngine } from '../src/core/engine.ts';
 import { UsageLedger } from '../src/core/ledger.ts';
 import {
+  parseMacAppDefaultsObject,
+  PreferencesStore,
+} from '../src/core/preferences.ts';
+import {
   analyzeSessionRouting,
+  applySessionRoutingReadKeys,
   buildModelBaselineIndex,
   compareModelTier,
   detectFieldMismatch,
   parseStrictModelIdentity,
+  routingEventKey,
   summarizeDashboardRouting,
 } from '../src/core/routingAnomaly.ts';
 import { TranscriptIndex } from '../src/core/transcript.ts';
@@ -1440,6 +1446,299 @@ test('T4 intentional USER_INPUT and Plan Mode switch suppression works increment
     const cpeSess = r3Dash.sessions.find((s) => s.conversationId === cpeCid);
     assert.equal(cpeSess?.routingHealth?.status, 'hard');
     assert.equal(cpeSess?.routingHealth?.hardCount, 1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('T5 suspected target model: matches lower-tier envelope, collapses cross-family effort, and stays silent on mismatch/ambiguity/future', () => {
+  const baseTs = Date.parse('2026-12-10T00:00:00Z');
+  const eventTs = Date.parse('2026-12-12T10:00:00Z');
+  const makeRec = (
+    cid: string,
+    tsMs: number,
+    model: string,
+    outputTokens: number,
+    thinkingTokens: number,
+    tps: number,
+    ttftMs: number,
+  ): TranscriptRecord => ({
+    conversationId: cid,
+    timestampMs: tsMs,
+    model,
+    inputTokens: 2000,
+    cacheReadTokens: 48000,
+    outputTokens,
+    thinkingTokens,
+    streamingMs: Math.round((outputTokens / tps) * 1000),
+    ttftMs,
+  });
+
+  // 1. Cross-family match: Neon XHigh drifts into Hydrogen (both High & XHigh present -> collapses to "Gemini 4 Hydrogen")
+  const hist1: TranscriptRecord[] = [];
+  for (let i = 0; i < 25; i += 1) {
+    const jitter = (i % 5) - 2; // -2..2
+    hist1.push(makeRec('hist-neon', baseTs + i * 60_000, 'gemini-4-neon-xhigh', 400, 200, 180 + jitter * 8, 6000 + jitter * 200));
+    hist1.push(makeRec('hist-h-hi', baseTs + i * 60_000, 'gemini-4-hydrogen-high', 400, 160, 360 + jitter * 15, 4000 + jitter * 150));
+    hist1.push(makeRec('hist-h-xh', baseTs + i * 60_000, 'gemini-4-hydrogen-xhigh', 400, 180, 355 + jitter * 15, 3900 + jitter * 150));
+  }
+  const idx1 = buildModelBaselineIndex(hist1, eventTs + 3600_000, undefined, KNOWN_MODEL_ENUMS);
+
+  const hitTurns = [0, 1, 2].map((k) =>
+    makeRec('target-hit', eventTs + k * 30_000, 'gemini-4-neon-xhigh', 400, 32, 360, 4100),
+  );
+  const hitRes = analyzeSessionRouting({
+    conversationId: 'target-hit',
+    records: hitTurns,
+    baselineIndex: idx1,
+    knownEnums: KNOWN_MODEL_ENUMS,
+  });
+  assert.equal(hitRes.events.length, 1);
+  assert.equal(hitRes.events[0]?.kind, 'telemetry_drift');
+  assert.equal(hitRes.events[0]?.suspectedTargetModel, 'Gemini 4 Hydrogen');
+  assert.match(hitRes.events[0]?.summaryZh ?? '', /Gemini 4 Neon \(XHigh\) 连续 3 轮表现接近 Gemini 4 Hydrogen/);
+  assert.match(hitRes.events[0]?.summaryEn ?? '', /Gemini 4 Neon \(XHigh\) behaved like Gemini 4 Hydrogen for 3 turns/);
+
+  // 2a. Out-of-envelope speed (1200 tok/s >> Hydrogen P90) -> must stay silent
+  const overshootTurns = [0, 1, 2].map((k) =>
+    makeRec('target-over', eventTs + k * 30_000, 'gemini-4-neon-xhigh', 400, 32, 1200, 4100),
+  );
+  const overshootRes = analyzeSessionRouting({
+    conversationId: 'target-over',
+    records: overshootTurns,
+    baselineIndex: idx1,
+    knownEnums: KNOWN_MODEL_ENUMS,
+  });
+  assert.equal(overshootRes.events.length, 1);
+  assert.equal(overshootRes.events[0]?.suspectedTargetModel, undefined);
+  assert.match(overshootRes.events[0]?.summaryZh ?? '', /平时表现不符/);
+
+  // 2b. Contradictory TTFT (25s >> Hydrogen P90 * 1.25) -> must stay silent
+  const slowTtftTurns = [0, 1, 2].map((k) =>
+    makeRec('target-slow-ttft', eventTs + k * 30_000, 'gemini-4-neon-xhigh', 400, 32, 360, 25_000),
+  );
+  const slowTtftRes = analyzeSessionRouting({
+    conversationId: 'target-slow-ttft',
+    records: slowTtftTurns,
+    baselineIndex: idx1,
+    knownEnums: KNOWN_MODEL_ENUMS,
+  });
+  assert.equal(slowTtftRes.events.length, 1);
+  assert.equal(slowTtftRes.events[0]?.suspectedTargetModel, undefined);
+
+  // 3. Future-only lower-tier samples & cross-tier (Claude) must not match
+  const histFuture: TranscriptRecord[] = [];
+  for (let i = 0; i < 25; i += 1) {
+    histFuture.push(makeRec('hist-neon', baseTs + i * 60_000, 'gemini-4-neon-xhigh', 400, 200, 180, 6000));
+    histFuture.push(makeRec('hist-claude', baseTs + i * 60_000, 'claude-haiku-4.5', 400, 40, 360, 4000));
+    // Hydrogen samples appear AFTER eventTs -> must be invisible due to beforeTimestampMs guard
+    histFuture.push(makeRec('hist-h-future', eventTs + 3600_000 + i * 60_000, 'gemini-4-hydrogen-high', 400, 160, 360, 4000));
+  }
+  const idxFuture = buildModelBaselineIndex(histFuture, eventTs + 7200_000, undefined, KNOWN_MODEL_ENUMS);
+  const futureRes = analyzeSessionRouting({
+    conversationId: 'target-future',
+    records: hitTurns.map((r) => ({ ...r, conversationId: 'target-future' })),
+    baselineIndex: idxFuture,
+    knownEnums: KNOWN_MODEL_ENUMS,
+  });
+  assert.equal(futureRes.events.length, 1);
+  assert.equal(futureRes.events[0]?.suspectedTargetModel, undefined);
+
+  // 4. Ambiguous tie between two distinct lower-tier families -> must stay silent
+  const histTie: TranscriptRecord[] = [];
+  for (let i = 0; i < 25; i += 1) {
+    const jitter = (i % 5) - 2;
+    histTie.push(makeRec('hist-neon', baseTs + i * 60_000, 'gemini-4-neon-xhigh', 400, 200, 180 + jitter * 8, 6000 + jitter * 200));
+    histTie.push(makeRec('hist-h', baseTs + i * 60_000, 'gemini-4-hydrogen-high', 400, 60, 360 + jitter * 10, 4000 + jitter * 120));
+    histTie.push(makeRec('hist-f', baseTs + i * 60_000, 'gemini-3.5-flash', 400, 60, 362 + jitter * 10, 4020 + jitter * 120));
+  }
+  const idxTie = buildModelBaselineIndex(histTie, eventTs + 3600_000, undefined, KNOWN_MODEL_ENUMS);
+  const tieRes = analyzeSessionRouting({
+    conversationId: 'target-tie',
+    records: hitTurns.map((r) => ({ ...r, conversationId: 'target-tie' })),
+    baselineIndex: idxTie,
+    knownEnums: KNOWN_MODEL_ENUMS,
+  });
+  assert.equal(tieRes.events.length, 1);
+  assert.equal(tieRes.events[0]?.suspectedTargetModel, undefined);
+
+  // 5. Same-family lower effort keeps explicit effort label ("Gemini 4 Neon (Low)")
+  const histEffort: TranscriptRecord[] = [];
+  for (let i = 0; i < 25; i += 1) {
+    const jitter = (i % 5) - 2;
+    histEffort.push(makeRec('hist-neon-xh', baseTs + i * 60_000, 'gemini-4-neon-xhigh', 400, 200, 180 + jitter * 8, 6000 + jitter * 200));
+    histEffort.push(makeRec('hist-neon-lo', baseTs + i * 60_000, 'gemini-4-neon-low', 400, 40, 340 + jitter * 12, 3200 + jitter * 120));
+  }
+  const idxEffort = buildModelBaselineIndex(histEffort, eventTs + 3600_000, undefined, KNOWN_MODEL_ENUMS);
+  const effortTurns = [0, 1, 2].map((k) =>
+    makeRec('target-effort', eventTs + k * 30_000, 'gemini-4-neon-xhigh', 400, 32, 340, 3300),
+  );
+  const effortRes = analyzeSessionRouting({
+    conversationId: 'target-effort',
+    records: effortTurns,
+    baselineIndex: idxEffort,
+    knownEnums: KNOWN_MODEL_ENUMS,
+  });
+  assert.equal(effortRes.events.length, 1);
+  assert.equal(effortRes.events[0]?.suspectedTargetModel, 'Gemini 4 Neon (Low)');
+  assert.match(effortRes.events[0]?.summaryZh ?? '', /表现接近 Gemini 4 Neon \(Low\)/);
+});
+
+test('T6 routing read state: confirmation-anchored event keys, late-confirmed drift stays unread, PreferencesStore persistence & macOS inheritance', () => {
+  const baseTs = Date.parse('2026-12-10T00:00:00Z');
+  const t1 = Date.parse('2026-12-12T10:00:00Z');
+  const t2 = Date.parse('2026-12-12T10:10:00Z');
+  const makeRec = (
+    cid: string,
+    tsMs: number,
+    model: string,
+    outputTokens: number,
+    thinkingTokens: number,
+    tps: number,
+    ttftMs: number,
+  ): TranscriptRecord => ({
+    conversationId: cid,
+    timestampMs: tsMs,
+    model,
+    inputTokens: 2000,
+    cacheReadTokens: 48000,
+    outputTokens,
+    thinkingTokens,
+    streamingMs: Math.round((outputTokens / tps) * 1000),
+    ttftMs,
+  });
+
+  const hist: TranscriptRecord[] = [];
+  for (let i = 0; i < 25; i += 1) {
+    hist.push(makeRec('hist-neon', baseTs + i * 60_000, 'gemini-4-neon-xhigh', 400, 200, 180, 6000));
+  }
+  const idx = buildModelBaselineIndex(hist, t2 + 3600_000, undefined, KNOWN_MODEL_ENUMS);
+
+  // Reproduce Finding 1: user acknowledges a hard anomaly occurring between turn 2 and turn 3 of a drift run.
+  // Drift turns are at t2, t2+30s, t2+90s; hard anomaly is at t2+60s (after turn 2, before turn 3 confirms drift).
+  const driftTurn1 = makeRec('sess-mix', t2, 'gemini-4-neon-xhigh', 400, 28, 420, 2000);
+  const driftTurn2 = makeRec('sess-mix', t2 + 30_000, 'gemini-4-neon-xhigh', 400, 28, 420, 2000);
+  const driftTurn3 = makeRec('sess-mix', t2 + 90_000, 'gemini-4-neon-xhigh', 400, 28, 420, 2000);
+  const recHardEarly = makeRec('sess-mix', t1, 'gemini-4-neon-xhigh', 300, 0, 180, 6000);
+  const evMap = new Map<string, TurnTelemetryEvidence>();
+  evMap.set(turnEvidenceKey(recHardEarly), {
+    matchConfidence: 'exact_unique',
+    nominalModel: 'gemini-4-neon-xhigh',
+    thinkingState: 'explicit_zero',
+    thinkingTokens: 0,
+  });
+  for (const r of [driftTurn1, driftTurn2, driftTurn3]) {
+    evMap.set(turnEvidenceKey(r), {
+      matchConfidence: 'exact_unique',
+      nominalModel: 'gemini-4-neon-xhigh',
+      thinkingState: 'positive',
+      thinkingTokens: r.thinkingTokens,
+    });
+  }
+
+  // Before turn 3 arrives, only hard anomaly exists; user acknowledges it
+  const beforeTurn3 = analyzeSessionRouting({
+    conversationId: 'sess-mix',
+    records: [recHardEarly, driftTurn1, driftTurn2],
+    evidenceByKey: evMap,
+    baselineIndex: idx,
+    knownEnums: KNOWN_MODEL_ENUMS,
+  });
+  assert.equal(beforeTurn3.events.length, 1);
+  const hardKey = routingEventKey('sess-mix', beforeTurn3.events[0]!);
+  assert.deepEqual(beforeTurn3.health.anomalyEventKeys, [hardKey]);
+
+  // Turn 3 arrives -> drift is now confirmed with anchor at turn 3 (t2 + 90s)
+  const afterTurn3 = analyzeSessionRouting({
+    conversationId: 'sess-mix',
+    records: [recHardEarly, driftTurn1, driftTurn2, driftTurn3],
+    evidenceByKey: evMap,
+    baselineIndex: idx,
+    knownEnums: KNOWN_MODEL_ENUMS,
+  });
+  assert.equal(afterTurn3.health.status, 'hard');
+  assert.equal(afterTurn3.health.hardCount, 1);
+  assert.equal(afterTurn3.health.suspectedCount, 1);
+  const driftEv = afterTurn3.events.find((e) => e.kind === 'telemetry_drift')!;
+  assert.equal(driftEv.anchorTimestampMs, t2 + 90_000);
+  const driftKey = routingEventKey('sess-mix', driftEv);
+
+  // Extending the same drift run with a 4th turn keeps the exact same stable anchor & eventKey
+  const driftTurn4 = makeRec('sess-mix', t2 + 120_000, 'gemini-4-neon-xhigh', 400, 28, 420, 2000);
+  evMap.set(turnEvidenceKey(driftTurn4), {
+    matchConfidence: 'exact_unique',
+    nominalModel: 'gemini-4-neon-xhigh',
+    thinkingState: 'positive',
+    thinkingTokens: driftTurn4.thinkingTokens,
+  });
+  const afterTurn4 = analyzeSessionRouting({
+    conversationId: 'sess-mix',
+    records: [recHardEarly, driftTurn1, driftTurn2, driftTurn3, driftTurn4],
+    evidenceByKey: evMap,
+    baselineIndex: idx,
+    knownEnums: KNOWN_MODEL_ENUMS,
+  });
+  const extendedDriftEv = afterTurn4.events.find((e) => e.kind === 'telemetry_drift')!;
+  assert.equal(routingEventKey('sess-mix', extendedDriftEv), driftKey);
+
+  // With only hardKey acknowledged, newly confirmed drift stays unread (and raw totals stay intact)
+  const afterHardRead = applySessionRoutingReadKeys('sess-mix', afterTurn3, new Set([hardKey]));
+  assert.equal(afterHardRead.status, 'hard');
+  assert.equal(afterHardRead.hardCount, 1);
+  assert.equal(afterHardRead.unreadStatus, 'suspected');
+  assert.equal(afterHardRead.unreadHardCount, 0);
+  assert.equal(afterHardRead.unreadSuspectedCount, 1);
+  assert.equal(afterHardRead.unreadLatestAnomaly?.kind, 'telemetry_drift');
+  assert.deepEqual(afterHardRead.unreadEventKeys, [driftKey]);
+
+  // Acknowledging driftKey as well marks everything read (even when extended to 4 turns)
+  const afterBothRead = applySessionRoutingReadKeys('sess-mix', afterTurn4, new Set([hardKey, driftKey]));
+  assert.equal(afterBothRead.unreadStatus, 'ok');
+  assert.equal(afterBothRead.unreadHardCount, 0);
+  assert.equal(afterBothRead.unreadSuspectedCount, 0);
+  assert.deepEqual(afterBothRead.unreadEventKeys, []);
+
+  // PreferencesStore persistence, prototype guard, 300-entry cap, and macOS readEventKeys inheritance
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aum-routing-read-'));
+  try {
+    const now = new Date('2026-12-12T12:00:00Z');
+    const prefsPath = path.join(tmp, 'preferences.json');
+    const parsedMac = parseMacAppDefaultsObject({
+      'routing.readEventKeys': { [hardKey]: Math.floor(now.getTime() / 1000) - 60 },
+    });
+    assert.ok(parsedMac?.routingReadEventKeys?.[hardKey]);
+
+    const store = new PreferencesStore(prefsPath, {
+      platform: 'darwin',
+      macDefaultsReader: () => parsedMac,
+    });
+    let prefs = store.update({ markRoutingReadKeys: [driftKey, '__proto__'] }, now);
+    assert.ok(prefs.routingReadEventKeys?.includes(driftKey));
+    assert.ok(prefs.routingReadEventKeys?.includes(hardKey));
+    assert.equal(prefs.routingReadEventKeys?.includes('__proto__'), false);
+
+    // Reload from disk preserves persisted keys and merges macOS keys
+    const reloaded = new PreferencesStore(prefsPath, {
+      platform: 'darwin',
+      macDefaultsReader: () => parsedMac,
+    }).load(now);
+    assert.ok(reloaded.routingReadEventKeys?.includes(driftKey));
+    assert.ok(reloaded.routingReadEventKeys?.includes(hardKey));
+
+    // Cap at 300 entries keeping the newest acknowledgements
+    for (let i = 0; i < 310; i += 1) {
+      store.update(
+        { markRoutingReadKeys: [`v1|cap-${i}|telemetry_drift|${baseTs + i * 1000}|gemini-4-neon:xhigh`] },
+        new Date(now.getTime() + (i + 1) * 1000),
+      );
+    }
+    const cappedKeys = store.load(new Date(now.getTime() + 320_000)).routingReadEventKeys ?? [];
+    assert.equal(cappedKeys.length, 300);
+    assert.equal(cappedKeys.includes(`v1|cap-0|telemetry_drift|${baseTs}|gemini-4-neon:xhigh`), false);
+    assert.equal(
+      cappedKeys.includes(`v1|cap-309|telemetry_drift|${baseTs + 309_000}|gemini-4-neon:xhigh`),
+      true,
+    );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

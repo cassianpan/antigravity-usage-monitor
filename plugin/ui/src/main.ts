@@ -34,6 +34,7 @@ import {
   resolveFocusedSession,
   resolveHoverTip,
   resolveSelectSpec,
+  resolveVisibleRoutingHealth,
 } from './render';
 import type {
   AuxRequestListMode,
@@ -1096,6 +1097,57 @@ function mount(): void {
     }
   }
 
+  function markFocusedRoutingRead(): void {
+    if (!payload) {
+      return;
+    }
+    const { session: sel } = resolveFocusedSession(payload, state.selectedSessionId);
+    const visible = resolveVisibleRoutingHealth(
+      sel?.routingHealth,
+      sel?.conversationId,
+      payload.preferences,
+      state.localReadRoutingEventKeys,
+    );
+    if (!sel || !visible || visible.status === 'ok') {
+      return;
+    }
+    const keys =
+      visible.unreadEventKeys ??
+      visible.anomalyEventKeys ??
+      (visible.latestAnomaly
+        ? [
+            `v1|${sel.conversationId}|${visible.latestAnomaly.kind}|${visible.latestAnomaly.anchorTimestampMs}|${visible.latestAnomaly.modelKey}`,
+          ]
+        : []);
+    if (keys.length === 0) {
+      return;
+    }
+    for (const key of keys) {
+      state.localReadRoutingEventKeys.add(key);
+    }
+    hideTip();
+    const currentViewMode = payload.viewMode ?? 'dashboard';
+    const inlineConvId =
+      currentViewMode === 'inline_session'
+        ? payload.activeSession?.conversationId
+        : undefined;
+    const BATCH_SIZE = 64;
+    void (async () => {
+      for (let i = 0; i < keys.length; i += BATCH_SIZE) {
+        const chunk = keys.slice(i, i + BATCH_SIZE);
+        const persistArgs: Record<string, unknown> = {
+          markRoutingReadKeys: chunk,
+          period: state.period,
+          viewMode: currentViewMode,
+        };
+        if (inlineConvId) {
+          persistArgs.conversationId = inlineConvId;
+        }
+        await callAppTool('app_set_preferences', persistArgs, true);
+      }
+    })();
+  }
+
   async function savePreferences(patch: {
     billingDay?: number;
   }): Promise<void> {
@@ -1631,6 +1683,7 @@ function mount(): void {
         break;
       }
       case 'wide-open-anomalies': {
+        markFocusedRoutingRead();
         state.wideRequestsExpanded = true;
         state.requestFilterMode = 'anomalies';
         state.selectedRequestTurn = null;
@@ -1640,6 +1693,7 @@ function mount(): void {
         break;
       }
       case 'aux-open-anomalies': {
+        markFocusedRoutingRead();
         state.auxRequestsExpanded = true;
         state.auxRequestListMode = 'anomalies';
         render();
@@ -1874,6 +1928,7 @@ function mount(): void {
           copiedSessionId: state.copiedSessionId,
           groupingMode: state.sessionGroupingMode,
           expandedTrees: state.expandedSessionTrees,
+          localReadRoutingEventKeys: state.localReadRoutingEventKeys,
         },
       );
       const tbody = root.querySelector<HTMLElement>('[data-sessions-table-body]');

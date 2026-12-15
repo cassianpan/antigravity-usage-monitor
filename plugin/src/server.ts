@@ -75,6 +75,7 @@ const SetPreferencesArgs = z.object({
   cnyRate: z.number().finite().positive().max(1000).optional(),
   collapsedSections: z.array(z.string().max(40)).max(16).optional(),
   showCollapsedPeakCost: z.boolean().optional(),
+  markRoutingReadKeys: z.array(z.string().min(1).max(256)).min(1).max(64).optional(),
   period: PeriodEnum.optional(),
   viewMode: ViewModeEnum.optional(),
   conversationId: z.string().max(200).optional(),
@@ -282,6 +283,14 @@ export function getToolDefinitions(): Tool[] {
             type: 'boolean',
             description:
               'Whether to show the peak single-request cost summary on the collapsed request details bar.',
+          },
+          markRoutingReadKeys: {
+            type: 'array',
+            items: { type: 'string', minLength: 1, maxLength: 256 },
+            minItems: 1,
+            maxItems: 64,
+            description:
+              'Stable routing anomaly event keys to mark as read for the current user.',
           },
           period: { type: 'string', enum: ['5h', 'today', 'week', 'month'] },
           viewMode: {
@@ -516,6 +525,7 @@ export function createUsageMonitorServer(options?: {
         cnyRate: args.cnyRate,
         collapsedSections: args.collapsedSections,
         showCollapsedPeakCost: args.showCollapsedPeakCost,
+        markRoutingReadKeys: args.markRoutingReadKeys,
       });
       const payload = attachPendingVersion(
         await engine.buildPayload({

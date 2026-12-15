@@ -854,15 +854,15 @@ function formatFieldSourceLabel(source: string, zh: boolean): string {
     case 'chatEnum':
       return zh ? '请求模型' : 'Requested model';
     case 'usageEnum':
-      return zh ? '计费返回模型' : 'Billed model';
+      return zh ? '计费模型' : 'Billed model';
     case 'execEnum':
       return zh ? '执行模型' : 'Executed model';
     case 'rawModelId':
-      return zh ? '后端模型 ID' : 'Backend model ID';
+      return zh ? '后端模型' : 'Backend model';
     case 'displayName':
-      return zh ? '界面显示模型' : 'Displayed model';
+      return zh ? '显示模型' : 'Displayed model';
     case 'transcript':
-      return zh ? '会话日志模型' : 'Transcript model';
+      return zh ? '日志模型' : 'Transcript model';
     default:
       return source;
   }
@@ -885,10 +885,10 @@ export function buildFieldMismatchEvent(
     affectedTurns: [turnIndex],
     anchorTimestampMs: timestampMs,
     modelKey: fallbackModelKey,
-    summaryZh: `同轮模型不一致：${mismatch.leftLabel} ≠ ${mismatch.rightLabel}`,
+    summaryZh: `模型不符：${mismatch.leftLabel} ≠ ${mismatch.rightLabel}`,
     summaryEn: `Model mismatch: ${mismatch.leftLabel} ≠ ${mismatch.rightLabel}`,
-    detailZh: `${leftZh}（${mismatch.leftLabel}）与${rightZh}（${mismatch.rightLabel}）不一致`,
-    detailEn: `${leftEn} (${mismatch.leftLabel}) disagrees with ${rightEn} (${mismatch.rightLabel})`,
+    detailZh: `${leftZh}为 ${mismatch.leftLabel}，${rightZh}为 ${mismatch.rightLabel}`,
+    detailEn: `${leftEn} is ${mismatch.leftLabel}, while ${rightEn} is ${mismatch.rightLabel}`,
   };
 }
 
@@ -908,6 +908,14 @@ const COMPACTION_MIN_DROP_TOKENS = 35_000;
 const SUMMARY_RECENT_WINDOW_MS = 24 * 3600 * 1000;
 
 export const ROUTING_RULE_VERSION = 1;
+
+/** Stable identity key for a routing event, matching Swift `RoutingAnomalyDetector.eventKey`. */
+export function routingEventKey(
+  conversationId: string,
+  event: Pick<RoutingEvent, 'kind' | 'anchorTimestampMs' | 'modelKey'>,
+): string {
+  return `v${ROUTING_RULE_VERSION}|${conversationId}|${event.kind}|${event.anchorTimestampMs}|${event.modelKey}`;
+}
 
 function makeTurnKey(rec: TranscriptRecord): string {
   const ts = Math.round(Number.isFinite(rec.timestampMs) ? rec.timestampMs : 0);
@@ -1002,20 +1010,26 @@ interface BaselineSeries {
 }
 
 interface ModelBaselineBucket {
+  identity: ModelIdentity;
   thinkShares: BaselineSeries;
   tps: BaselineSeries;
   ttft: BaselineSeries;
 }
 
 export interface ModelBaselineStats {
+  thinkP10: number | null;
   thinkP25: number | null;
   thinkP50: number | null;
   thinkCount: number;
+  tpsP10: number | null;
   tpsP50: number | null;
   tpsP75: number | null;
+  tpsP90: number | null;
   tpsCount: number;
+  ttftP10: number | null;
   ttftP25: number | null;
   ttftP50: number | null;
+  ttftP90: number | null;
   ttftCount: number;
 }
 
@@ -1030,6 +1044,7 @@ export interface BaselineQueryCache {
 
 export interface ModelBaselineIndex {
   readonly revision: string;
+  readonly identities: readonly ModelIdentity[];
   query(
     baselineKey: string,
     excludingConversationId: string,
@@ -1097,14 +1112,19 @@ function collectEligibleTailValues(
 }
 
 const EMPTY_BASELINE_STATS: ModelBaselineStats = {
+  thinkP10: null,
   thinkP25: null,
   thinkP50: null,
   thinkCount: 0,
+  tpsP10: null,
   tpsP50: null,
   tpsP75: null,
+  tpsP90: null,
   tpsCount: 0,
+  ttftP10: null,
   ttftP25: null,
   ttftP50: null,
+  ttftP90: null,
   ttftCount: 0,
 };
 
@@ -1136,6 +1156,7 @@ export function buildModelBaselineIndex(
     let bucket = buckets.get(identity.baselineKey);
     if (!bucket) {
       bucket = {
+        identity,
         thinkShares: { samples: [], prevOtherIdx: [] },
         tps: { samples: [], prevOtherIdx: [] },
         ttft: { samples: [], prevOtherIdx: [] },
@@ -1192,9 +1213,13 @@ export function buildModelBaselineIndex(
   }
 
   const revision = `v${ROUTING_RULE_VERSION}:m${buckets.size}:s${sampleCountTotal}`;
+  const identities = [...buckets.values()]
+    .map((b) => b.identity)
+    .sort((a, b) => (a.baselineKey < b.baselineKey ? -1 : a.baselineKey > b.baselineKey ? 1 : 0));
 
   return {
     revision,
+    identities,
     query(
       baselineKey: string,
       excludingConversationId: string,
@@ -1253,39 +1278,54 @@ export function buildModelBaselineIndex(
         BASELINE_MAX_SAMPLES_PER_MODEL,
       );
 
+      let thinkP10: number | null = null;
       let thinkP25: number | null = null;
       let thinkP50: number | null = null;
       if (thinkVals.length >= BASELINE_MIN_SAMPLES) {
         thinkVals.sort((a, b) => a - b);
+        thinkP10 = nearestRankPercentile(thinkVals, 0.1);
         thinkP25 = nearestRankPercentile(thinkVals, 0.25);
         thinkP50 = nearestRankPercentile(thinkVals, 0.5);
       }
 
+      let tpsP10: number | null = null;
       let tpsP50: number | null = null;
       let tpsP75: number | null = null;
+      let tpsP90: number | null = null;
       if (tpsVals.length >= BASELINE_MIN_SAMPLES) {
         tpsVals.sort((a, b) => a - b);
+        tpsP10 = nearestRankPercentile(tpsVals, 0.1);
         tpsP50 = nearestRankPercentile(tpsVals, 0.5);
         tpsP75 = nearestRankPercentile(tpsVals, 0.75);
+        tpsP90 = nearestRankPercentile(tpsVals, 0.9);
       }
 
+      let ttftP10: number | null = null;
       let ttftP25: number | null = null;
       let ttftP50: number | null = null;
+      let ttftP90: number | null = null;
       if (ttftVals.length >= BASELINE_MIN_SAMPLES) {
         ttftVals.sort((a, b) => a - b);
+        ttftP10 = nearestRankPercentile(ttftVals, 0.1);
         ttftP25 = nearestRankPercentile(ttftVals, 0.25);
         ttftP50 = nearestRankPercentile(ttftVals, 0.5);
+        ttftP90 = nearestRankPercentile(ttftVals, 0.9);
       }
 
       const stats: ModelBaselineStats = {
+        thinkP10,
         thinkP25,
         thinkP50,
         thinkCount: thinkVals.length,
+        tpsP10,
         tpsP50,
         tpsP75,
+        tpsP90,
         tpsCount: tpsVals.length,
+        ttftP10,
         ttftP25,
         ttftP50,
+        ttftP90,
         ttftCount: ttftVals.length,
       };
       if (cache) {
@@ -1338,6 +1378,155 @@ function hasCacheCliffAround(
     }
   }
   return false;
+}
+
+function matchSuspectedTargetModel(params: {
+  currentIdentity: ModelIdentity;
+  baseThinkP50: number;
+  baseTpsP50: number | null;
+  baseTtftP50: number | null;
+  winThink: number;
+  winTps: number | null;
+  winTtft: number | null;
+  speedSpiked: boolean;
+  ttftDropped: boolean;
+  baselineIndex: ModelBaselineIndex;
+  conversationId: string;
+  beforeTimestampMs: number;
+}): string | null {
+  const {
+    currentIdentity,
+    baseThinkP50,
+    baseTpsP50,
+    baseTtftP50,
+    winThink,
+    winTps,
+    winTtft,
+    speedSpiked,
+    ttftDropped,
+    baselineIndex,
+    conversationId,
+    beforeTimestampMs,
+  } = params;
+  if (!speedSpiked && !ttftDropped) return null;
+
+  const bestByLabel = new Map<string, { label: string; score: number; familyRank: number }>();
+
+  for (const cand of baselineIndex.identities) {
+    if (cand.baselineKey === currentIdentity.baselineKey) continue;
+    if (cand.family === 'unknown' || cand.isOrchestratorWrapper) continue;
+    if (cand.tierGroup !== currentIdentity.tierGroup) continue;
+    if (compareModelTier(currentIdentity, cand) !== 1) continue;
+
+    const candStats = baselineIndex.query(cand.baselineKey, conversationId, beforeTimestampMs);
+
+    if (speedSpiked) {
+      if (
+        winTps === null ||
+        winTps <= 0 ||
+        baseTpsP50 === null ||
+        baseTpsP50 <= 0 ||
+        candStats.tpsP50 === null ||
+        candStats.tpsP50 <= 0 ||
+        candStats.tpsP10 === null ||
+        candStats.tpsP90 === null
+      ) {
+        continue;
+      }
+      if (!(candStats.tpsP50 > baseTpsP50 * 1.15)) continue;
+      if (winTps < candStats.tpsP10 || winTps > candStats.tpsP90) continue;
+      const distCand = Math.abs(Math.log(winTps / candStats.tpsP50));
+      const distBase = Math.abs(Math.log(winTps / baseTpsP50));
+      if (!(distCand < distBase * 0.65)) continue;
+    }
+
+    if (ttftDropped) {
+      if (
+        winTtft === null ||
+        baseTtftP50 === null ||
+        candStats.ttftP50 === null ||
+        candStats.ttftP10 === null ||
+        candStats.ttftP90 === null
+      ) {
+        continue;
+      }
+      if (!(candStats.ttftP50 < baseTtftP50 * 0.85)) continue;
+      if (winTtft < candStats.ttftP10 || winTtft > candStats.ttftP90) continue;
+      const distCand = Math.abs(Math.log((winTtft + 100) / (candStats.ttftP50 + 100)));
+      const distBase = Math.abs(Math.log((winTtft + 100) / (baseTtftP50 + 100)));
+      if (!(distCand < distBase * 0.65)) continue;
+    }
+
+    // Contradiction guards on non-triggering metrics
+    if (!ttftDropped && winTtft !== null && candStats.ttftP90 !== null) {
+      if (winTtft > candStats.ttftP90 * 1.25) continue;
+    }
+    if (!speedSpiked && winTps !== null && candStats.tpsP10 !== null && candStats.tpsP90 !== null) {
+      if (winTps < candStats.tpsP10 * 0.75 || winTps > candStats.tpsP90 * 1.25) continue;
+    }
+    if (
+      candStats.thinkP25 !== null &&
+      candStats.thinkP10 !== null &&
+      candStats.thinkP25 > baseThinkP50 * 1.1 &&
+      winThink < candStats.thinkP10 * 0.5
+    ) {
+      continue;
+    }
+
+    let weightedSum = 0;
+    let totalWeight = 0;
+    if (winTps !== null && winTps > 0 && candStats.tpsP50 !== null && candStats.tpsP50 > 0) {
+      const w = speedSpiked ? 1.0 : 0.5;
+      weightedSum += Math.abs(Math.log(winTps / candStats.tpsP50)) * w;
+      totalWeight += w;
+    }
+    if (winTtft !== null && candStats.ttftP50 !== null) {
+      const w = ttftDropped ? 1.0 : 0.5;
+      weightedSum += Math.abs(Math.log((winTtft + 100) / (candStats.ttftP50 + 100))) * w;
+      totalWeight += w;
+    }
+    if (candStats.thinkP50 !== null) {
+      const w = 0.35;
+      weightedSum += Math.abs(winThink - candStats.thinkP50) * w;
+      totalWeight += w;
+    }
+    if (totalWeight <= 0) continue;
+    const score = weightedSum / totalWeight;
+    if (score > 0.45) continue;
+
+    // Cross-family matches collapse to family label to avoid false effort precision;
+    // same-family effort downgrades keep the explicit effort label.
+    const displayLabel =
+      cand.family !== currentIdentity.family
+        ? (FAMILY_SPECS[cand.family]?.label ?? cand.canonicalLabel)
+        : cand.canonicalLabel;
+
+    const existing = bestByLabel.get(displayLabel);
+    if (!existing || score < existing.score) {
+      bestByLabel.set(displayLabel, {
+        label: displayLabel,
+        score,
+        familyRank: cand.familyRank ?? 0,
+      });
+    }
+  }
+
+  const ranked = [...bestByLabel.values()];
+  if (ranked.length === 0) return null;
+  ranked.sort((a, b) => {
+    if (Math.abs(a.score - b.score) >= 1e-9) return a.score - b.score;
+    if (a.familyRank !== b.familyRank) return b.familyRank - a.familyRank;
+    return a.label < b.label ? -1 : a.label > b.label ? 1 : 0;
+  });
+
+  const best = ranked[0]!;
+  if (ranked.length >= 2) {
+    const second = ranked[1]!;
+    if (second.score <= best.score * 1.15 && second.score - best.score < 0.08) {
+      return null;
+    }
+  }
+  return best.label;
 }
 
 export function analyzeSessionRouting(params: {
@@ -1440,14 +1629,20 @@ export function analyzeSessionRouting(params: {
         modelKey: id.baselineKey,
         summaryZh:
           len > 1
-            ? `推理模型连续 ${len} 轮思考归零（${id.canonicalLabel}）`
-            : `推理模型长输出思考归零（${id.canonicalLabel}，输出 ${maxOutput} tok）`,
+            ? `连续 ${len} 轮未思考（${id.canonicalLabel}）`
+            : `长回复未思考（${id.canonicalLabel}，输出 ${maxOutput} tok）`,
         summaryEn:
           len > 1
-            ? `Reasoning model emitted 0 thinking tokens for ${len} consecutive turns (${id.canonicalLabel})`
-            : `Reasoning model emitted 0 thinking tokens on long reply (${id.canonicalLabel}, ${maxOutput} tok)`,
-        detailZh: `本地 DB 确认思考 Token 为 0，最大输出 ${maxOutput} tok`,
-        detailEn: `Local DB confirmed 0 thinking tokens (max output ${maxOutput} tok)`,
+            ? `No thinking for ${len} consecutive turns (${id.canonicalLabel})`
+            : `No thinking on long reply (${id.canonicalLabel}, ${maxOutput} tok)`,
+        detailZh:
+          len > 1
+            ? `思考量为 0，单轮最多输出 ${maxOutput} tok`
+            : `思考量为 0，本次输出 ${maxOutput} tok`,
+        detailEn:
+          len > 1
+            ? `0 thinking tokens recorded (max output ${maxOutput} tok)`
+            : `0 thinking tokens recorded (output ${maxOutput} tok)`,
       });
     }
     zeroStreakStart = -1;
@@ -1598,10 +1793,10 @@ export function analyzeSessionRouting(params: {
         affectedTurns: affected,
         anchorTimestampMs: confirmedTs,
         modelKey: `${prev.identity.baselineKey}->${cur.identity.baselineKey}`,
-        summaryZh: `突发短时回落：${prev.identity.canonicalLabel} → ${cur.identity.canonicalLabel}（${runLen} 轮后回切）`,
-        summaryEn: `Transient downgrade dip: ${prev.identity.canonicalLabel} → ${cur.identity.canonicalLabel} (${runLen} turn${runLen > 1 ? 's' : ''})`,
-        detailZh: `第 ${cur.startIdx + 1}${runLen > 1 ? `–${cur.endIdx + 1}` : ''} 轮短暂落至低档位后又切回原模型`,
-        detailEn: `Briefly dropped to lower tier on turn ${cur.startIdx + 1}${runLen > 1 ? `–${cur.endIdx + 1}` : ''} before returning`,
+        summaryZh: `临时降级：${prev.identity.canonicalLabel} → ${cur.identity.canonicalLabel}（${runLen} 轮后恢复）`,
+        summaryEn: `Temporary downgrade: ${prev.identity.canonicalLabel} → ${cur.identity.canonicalLabel} (${runLen} turn${runLen > 1 ? 's' : ''})`,
+        detailZh: `第 ${cur.startIdx + 1}${runLen > 1 ? `–${cur.endIdx + 1}` : ''} 轮短暂切到低档模型，随后恢复原模型`,
+        detailEn: `Briefly dropped to a lower model on turn ${cur.startIdx + 1}${runLen > 1 ? `–${cur.endIdx + 1}` : ''} before returning`,
       });
     } else if (!cur.isDip && !cur.skipSwitch) {
       const differs =
@@ -1617,8 +1812,8 @@ export function analyzeSessionRouting(params: {
           affectedTurns: [cur.startIdx + 1],
           anchorTimestampMs: ordered[cur.startIdx]!.timestampMs,
           modelKey: `${prev.identity.baselineKey}->${cur.identity.baselineKey}`,
-          summaryZh: `会中切模型：${prev.identity.canonicalLabel} → ${cur.identity.canonicalLabel}`,
-          summaryEn: `Mid-session model switch: ${prev.identity.canonicalLabel} → ${cur.identity.canonicalLabel}`,
+          summaryZh: `切换模型：${prev.identity.canonicalLabel} → ${cur.identity.canonicalLabel}`,
+          summaryEn: `Switched model: ${prev.identity.canonicalLabel} → ${cur.identity.canonicalLabel}`,
         });
       }
     }
@@ -1651,6 +1846,9 @@ export function analyzeSessionRouting(params: {
       const emitMerged = () => {
         if (mergedStart < 0 || mergedEnd < mergedStart || !bestSummaryStats) return;
         const firstInfo = run[mergedStart]!;
+        // Anchor at the 3rd turn (earliest turn that confirms this 3-turn drift run)
+        // so newly confirmed drifts stay unread and extending a run to 4+ turns keeps a stable key.
+        const confirmInfo = run[Math.min(mergedStart + 2, mergedEnd)]!;
         const affected: number[] = [];
         for (let k = mergedStart; k <= mergedEnd; k += 1) {
           affected.push(run[k]!.idx + 1);
@@ -1658,18 +1856,18 @@ export function analyzeSessionRouting(params: {
         const withCliff = hasCacheCliffAround(ordered, compactions, firstInfo.idx);
         const thinkPct = Math.round(bestSummaryStats.winThink * 100);
         const baseThinkPct = Math.round(bestSummaryStats.baseThinkP50 * 100);
-        const detailPartsZh: string[] = [`思考占比 ${thinkPct}%（基线 ${baseThinkPct}%）`];
-        const detailPartsEn: string[] = [`thinking ${thinkPct}% (baseline ${baseThinkPct}%)`];
+        const detailPartsZh: string[] = [`思考占比 ${thinkPct}%（平时 ${baseThinkPct}%）`];
+        const detailPartsEn: string[] = [`thinking ${thinkPct}% (typical ${baseThinkPct}%)`];
         if (
           bestSummaryStats.speedSpiked &&
           bestSummaryStats.winTps !== null &&
           bestSummaryStats.baseTpsP50 !== null
         ) {
           detailPartsZh.push(
-            `速度 ${Math.round(bestSummaryStats.winTps)} tok/s（基线 ${Math.round(bestSummaryStats.baseTpsP50)}）`,
+            `速度 ${Math.round(bestSummaryStats.winTps)} tok/s（平时 ${Math.round(bestSummaryStats.baseTpsP50)}）`,
           );
           detailPartsEn.push(
-            `speed ${Math.round(bestSummaryStats.winTps)} tok/s (baseline ${Math.round(bestSummaryStats.baseTpsP50)})`,
+            `speed ${Math.round(bestSummaryStats.winTps)} tok/s (typical ${Math.round(bestSummaryStats.baseTpsP50)})`,
           );
         }
         if (
@@ -1678,28 +1876,47 @@ export function analyzeSessionRouting(params: {
           bestSummaryStats.baseTtftP50 !== null
         ) {
           detailPartsZh.push(
-            `TTFT ${(bestSummaryStats.winTtft / 1000).toFixed(1)}s（基线 ${(bestSummaryStats.baseTtftP50 / 1000).toFixed(1)}s）`,
+            `首字 ${(bestSummaryStats.winTtft / 1000).toFixed(1)}s（平时 ${(bestSummaryStats.baseTtftP50 / 1000).toFixed(1)}s）`,
           );
           detailPartsEn.push(
-            `TTFT ${(bestSummaryStats.winTtft / 1000).toFixed(1)}s (baseline ${(bestSummaryStats.baseTtftP50 / 1000).toFixed(1)}s)`,
+            `TTFT ${(bestSummaryStats.winTtft / 1000).toFixed(1)}s (typical ${(bestSummaryStats.baseTtftP50 / 1000).toFixed(1)}s)`,
           );
         }
         if (withCliff) {
-          detailPartsZh.push('伴随短间隔缓存断层');
-          detailPartsEn.push('with short-gap cache cliff');
+          detailPartsZh.push('缓存突然失效');
+          detailPartsEn.push('cache dropped');
         }
+        const suspectedTargetModel = matchSuspectedTargetModel({
+          currentIdentity: identity,
+          baseThinkP50: bestSummaryStats.baseThinkP50,
+          baseTpsP50: bestSummaryStats.baseTpsP50,
+          baseTtftP50: bestSummaryStats.baseTtftP50,
+          winThink: bestSummaryStats.winThink,
+          winTps: bestSummaryStats.winTps,
+          winTtft: bestSummaryStats.winTtft,
+          speedSpiked: bestSummaryStats.speedSpiked,
+          ttftDropped: bestSummaryStats.ttftDropped,
+          baselineIndex,
+          conversationId,
+          beforeTimestampMs: ordered[firstInfo.idx]!.timestampMs,
+        });
         events.push({
           severity: 'suspected',
           kind: 'telemetry_drift',
           turnIndex: firstInfo.idx + 1,
           affectedTurns: affected,
-          anchorTimestampMs: ordered[firstInfo.idx]!.timestampMs,
+          anchorTimestampMs: ordered[confirmInfo.idx]!.timestampMs,
           modelKey: identity.baselineKey,
-          summaryZh: `疑似暗路由漂移：连续 ${affected.length} 轮偏离 ${identity.canonicalLabel} 基线`,
-          summaryEn: `Suspected routing drift: ${affected.length} turns diverged from ${identity.canonicalLabel} baseline`,
+          summaryZh: suspectedTargetModel
+            ? `${identity.canonicalLabel} 连续 ${affected.length} 轮表现接近 ${suspectedTargetModel}`
+            : `连续 ${affected.length} 轮与 ${identity.canonicalLabel} 平时表现不符`,
+          summaryEn: suspectedTargetModel
+            ? `${identity.canonicalLabel} behaved like ${suspectedTargetModel} for ${affected.length} turns`
+            : `${affected.length} turns diverged from typical ${identity.canonicalLabel} behavior`,
           detailZh: detailPartsZh.join(' · '),
           detailEn: detailPartsEn.join(' · '),
           ...(withCliff ? { withCacheCliff: true } : {}),
+          ...(suspectedTargetModel ? { suspectedTargetModel } : {}),
         });
         mergedStart = -1;
         mergedEnd = -1;
@@ -1897,6 +2114,16 @@ export function analyzeSessionRouting(params: {
   const status: SessionRoutingHealth['status'] =
     hardCount > 0 ? 'hard' : suspectedCount > 0 ? 'suspected' : 'ok';
   const latestAnomaly = latestHard ?? latestSuspected;
+  const anomalyEventKeys: string[] = [];
+  const seenAnomalyKeys = new Set<string>();
+  for (const ev of events) {
+    if (ev.severity !== 'hard' && ev.severity !== 'suspected') continue;
+    const key = routingEventKey(conversationId, ev);
+    if (!seenAnomalyKeys.has(key)) {
+      seenAnomalyKeys.add(key);
+      anomalyEventKeys.push(key);
+    }
+  }
 
   return {
     health: {
@@ -1905,10 +2132,77 @@ export function analyzeSessionRouting(params: {
       suspectedCount,
       switchCount,
       ...(latestAnomaly ? { latestAnomaly } : {}),
+      ...(anomalyEventKeys.length > 0 ? { anomalyEventKeys } : {}),
       evidenceRevision: revToken,
     },
     events,
     eventsByTurn,
+  };
+}
+
+/**
+ * Projects unread routing counts & status onto a session's health record against acknowledged `readEventKeys`,
+ * while preserving the raw totals so per-turn request filters remain intact.
+ */
+export function applySessionRoutingReadKeys(
+  conversationId: string,
+  analysis: SessionRoutingAnalysis,
+  readEventKeys: ReadonlySet<string> | undefined,
+): SessionRoutingHealth {
+  const base = analysis.health;
+  if (!readEventKeys || readEventKeys.size === 0 || base.status === 'ok') {
+    return base;
+  }
+
+  let unreadHardCount = 0;
+  let unreadSuspectedCount = 0;
+  let latestUnreadHard: RoutingEvent | undefined;
+  let latestUnreadSuspected: RoutingEvent | undefined;
+  const unreadEventKeys: string[] = [];
+  const seenUnreadKeys = new Set<string>();
+
+  for (const ev of analysis.events) {
+    if (ev.severity !== 'hard' && ev.severity !== 'suspected') continue;
+    const key = routingEventKey(conversationId, ev);
+    if (readEventKeys.has(key)) continue;
+    if (!seenUnreadKeys.has(key)) {
+      seenUnreadKeys.add(key);
+      unreadEventKeys.push(key);
+    }
+    if (ev.severity === 'hard') {
+      unreadHardCount += 1;
+      if (
+        !latestUnreadHard ||
+        ev.anchorTimestampMs > latestUnreadHard.anchorTimestampMs ||
+        (ev.anchorTimestampMs === latestUnreadHard.anchorTimestampMs &&
+          ev.turnIndex >= latestUnreadHard.turnIndex)
+      ) {
+        latestUnreadHard = ev;
+      }
+    } else {
+      unreadSuspectedCount += 1;
+      if (
+        !latestUnreadSuspected ||
+        ev.anchorTimestampMs > latestUnreadSuspected.anchorTimestampMs ||
+        (ev.anchorTimestampMs === latestUnreadSuspected.anchorTimestampMs &&
+          ev.turnIndex >= latestUnreadSuspected.turnIndex)
+      ) {
+        latestUnreadSuspected = ev;
+      }
+    }
+  }
+
+  const unreadStatus: SessionRoutingHealth['status'] =
+    unreadHardCount > 0 ? 'hard' : unreadSuspectedCount > 0 ? 'suspected' : 'ok';
+  const unreadLatestAnomaly = latestUnreadHard ?? latestUnreadSuspected;
+
+  return {
+    ...base,
+    unreadStatus,
+    unreadHardCount,
+    unreadSuspectedCount,
+    ...(unreadLatestAnomaly ? { unreadLatestAnomaly } : {}),
+    unreadEventKeys,
   };
 }
 

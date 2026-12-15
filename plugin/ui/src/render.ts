@@ -29,6 +29,7 @@ import type {
   OutputSpeedSamplePayload,
   PeriodKey,
   PeriodSummaryPayload,
+  PreferencesPayload,
   QuotaBucketPayload,
   RequestFilterMode,
   RequestSortKey,
@@ -185,6 +186,7 @@ export function createInitialUIState(viewportWidth = 400): UIState {
     requestSortDir: 'desc',
     selectedRequestTurn: null,
     requestsByConversationId: {},
+    localReadRoutingEventKeys: new Set<string>(),
     isLoading: true,
     isRefreshing: false,
     isSavingPref: false,
@@ -1343,7 +1345,15 @@ function renderNarrowCurrentSessionSection(
         </div>
         ${renderGroupChevron(pickerOpen)}
       </button>
-      ${renderNarrowRoutingHealthBar(s.routingHealth, zh)}
+      ${renderNarrowRoutingHealthBar(
+        resolveVisibleRoutingHealth(
+          s.routingHealth,
+          s.conversationId,
+          payload.preferences,
+          state.localReadRoutingEventKeys,
+        ),
+        zh,
+      )}
       ${pickerHtml}
       <div class="aux-sess-amount-row">
         <span class="aux-amount mono">${escapeHtml(
@@ -1469,7 +1479,16 @@ export function renderWideFocusSession(
       <div class="focus-title-group">
         ${sel.isRunning ? `<span class="live-dot"></span>` : ''}
         <h2 class="focus-title truncate" title="${escapeHtml(title)}">${escapeHtml(title)}</h2>
-        ${renderRoutingHealthBadge(sel.routingHealth, zh, { action: 'wide-open-anomalies', tipKey: 'routing:focus' })}
+        ${renderRoutingHealthBadge(
+          resolveVisibleRoutingHealth(
+            sel.routingHealth,
+            sel.conversationId,
+            payload.preferences,
+            state.localReadRoutingEventKeys,
+          ),
+          zh,
+          { action: 'wide-open-anomalies', tipKey: 'routing:focus' },
+        )}
         ${
           isManualLock
             ? `<button type="button" class="inline-link" data-action="follow-latest">${escapeHtml(
@@ -1613,15 +1632,15 @@ function isRoutingAnomalyRequest(item: SessionRequestItemPayload): boolean {
 function routingEventBadgeLabel(ev: RoutingEventPayload, zh: boolean): string {
   switch (ev.kind) {
     case 'model_field_mismatch':
-      return zh ? '路由冲突' : 'Mismatch';
+      return zh ? '模型不符' : 'Mismatch';
     case 'thinking_dropped':
-      return zh ? '思考归零' : '0 Thinking';
+      return zh ? '未思考' : 'No thinking';
     case 'transient_downgrade_dip':
-      return zh ? '短时回落' : 'Dip';
+      return zh ? '临时降级' : 'Downgrade';
     case 'telemetry_drift':
-      return zh ? '疑似漂移' : 'Drift';
+      return zh ? '疑似降级' : 'Suspected';
     case 'model_switch':
-      return zh ? '切模型' : 'Switch';
+      return zh ? '切换模型' : 'Switched';
   }
 }
 
@@ -1640,6 +1659,59 @@ function renderRoutingEventBadge(ev: RoutingEventPayload, zh: boolean): string {
   )}</span>`;
 }
 
+export function resolveVisibleRoutingHealth(
+  health: SessionRoutingHealthPayload | undefined,
+  conversationId: string | undefined,
+  prefs: PreferencesPayload | undefined,
+  localReadEventKeys?: ReadonlySet<string>,
+): SessionRoutingHealthPayload | undefined {
+  if (!health || health.status === 'ok') {
+    return undefined;
+  }
+  const cid = conversationId ?? '';
+  const hasServerProjection = health.unreadStatus !== undefined;
+  const projected: SessionRoutingHealthPayload | undefined = hasServerProjection
+    ? health.unreadStatus === 'ok'
+      ? undefined
+      : {
+          ...health,
+          status: health.unreadStatus!,
+          hardCount: health.unreadHardCount ?? health.hardCount,
+          suspectedCount: health.unreadSuspectedCount ?? health.suspectedCount,
+          latestAnomaly: health.unreadLatestAnomaly ?? health.latestAnomaly,
+        }
+    : health;
+  if (!projected) {
+    return undefined;
+  }
+
+  const visibleKeys =
+    projected.unreadEventKeys ??
+    projected.anomalyEventKeys ??
+    (projected.latestAnomaly && cid
+      ? [
+          `v1|${cid}|${projected.latestAnomaly.kind}|${projected.latestAnomaly.anchorTimestampMs}|${projected.latestAnomaly.modelKey}`,
+        ]
+      : []);
+
+  if (visibleKeys.length > 0) {
+    const prefReadSet =
+      prefs?.routingReadEventKeys && prefs.routingReadEventKeys.length > 0
+        ? new Set(prefs.routingReadEventKeys)
+        : null;
+    const remainingKeys = visibleKeys.filter(
+      (k) => !(localReadEventKeys?.has(k) || prefReadSet?.has(k)),
+    );
+    if (remainingKeys.length === 0) {
+      return undefined;
+    }
+    if (remainingKeys.length !== visibleKeys.length) {
+      return { ...projected, unreadEventKeys: remainingKeys };
+    }
+  }
+  return projected;
+}
+
 function renderRoutingHealthBadge(
   health: SessionRoutingHealthPayload | undefined,
   zh: boolean,
@@ -1650,7 +1722,7 @@ function renderRoutingHealthBadge(
   }
   const isHard = health.status === 'hard';
   const count = isHard ? health.hardCount : health.suspectedCount;
-  const baseLabel = zh ? (isHard ? '路由异常' : '疑似漂移') : isHard ? 'Routing' : 'Drift';
+  const baseLabel = zh ? (isHard ? '模型异常' : '疑似降级') : isHard ? 'Model issue' : 'Suspected';
   const label = count > 1 ? `${baseLabel} ${count}` : baseLabel;
   const cls = isHard ? 'routing-badge routing-hard' : 'routing-badge routing-suspected';
   const latest = health.latestAnomaly;
@@ -2185,10 +2257,10 @@ export function renderWideSessionRequests(
           'anomalies',
           anomalyCount > 0
             ? zh
-              ? `路由异常 (${anomalyCount})`
-              : `Anomalies (${anomalyCount})`
+              ? `模型异常 (${anomalyCount})`
+              : `Issues (${anomalyCount})`
             : zh
-              ? `切模型 (${routingEventCount})`
+              ? `切换模型 (${routingEventCount})`
               : `Switches (${routingEventCount})`,
         ]);
       }
@@ -2516,9 +2588,9 @@ function renderNarrowSessionRequests(
                   anomalyCount > 0
                     ? zh
                       ? `异常 (${anomalyCount})`
-                      : `Anomalies (${anomalyCount})`
+                      : `Issues (${anomalyCount})`
                     : zh
-                      ? `切模型 (${routingEventCount})`
+                      ? `切换模型 (${routingEventCount})`
                       : `Switches (${routingEventCount})`,
                 )}</button>`
               : ''
@@ -2629,6 +2701,7 @@ export interface SessionsTableBodyOptions {
   copiedSessionId?: string | null;
   groupingMode?: 'grouped' | 'flat';
   expandedTrees?: Set<string>;
+  localReadRoutingEventKeys?: ReadonlySet<string>;
 }
 
 export function renderSessionsTableBody(
@@ -2790,7 +2863,15 @@ export function renderSessionsTableBody(
                 : `Root ${modelLabel} → Child ${s.childPrimaryDisplayModel}`,
             )}">${escapeHtml(zh ? '模型不一致' : 'Drift')}</span>`
           : '';
-      const routingBadgeHtml = renderRoutingHealthBadge(s.routingHealth, zh);
+      const routingBadgeHtml = renderRoutingHealthBadge(
+        resolveVisibleRoutingHealth(
+          s.routingHealth,
+          s.conversationId,
+          payload.preferences,
+          options.localReadRoutingEventKeys,
+        ),
+        zh,
+      );
 
       const rootRow = `<tr class="${isSelected ? 'selected' : ''}" data-action="select-session" data-session-id="${escapeHtml(
         s.conversationId,
@@ -2844,7 +2925,15 @@ export function renderSessionsTableBody(
                 <div class="cell-sess-top">
                   ${ch.agentName ? `<span class="child-agent-tag mono">${escapeHtml(ch.agentName)}</span>` : ''}
                   <span class="cell-sess-title truncate" title="${escapeHtml(chTitle)}">${escapeHtml(chTitle)}</span>
-                  ${renderRoutingHealthBadge(ch.routingHealth, zh)}
+                  ${renderRoutingHealthBadge(
+                    resolveVisibleRoutingHealth(
+                      ch.routingHealth,
+                      ch.conversationId,
+                      payload.preferences,
+                      options.localReadRoutingEventKeys,
+                    ),
+                    zh,
+                  )}
                 </div>
                 <span class="cell-sess-sub mono">
                   <span>${escapeHtml(ch.shortId)}</span>
@@ -2900,6 +2989,7 @@ function renderWideSessionsSection(
       copiedSessionId: state.copiedSessionId,
       groupingMode: state.sessionGroupingMode,
       expandedTrees: state.expandedSessionTrees,
+      localReadRoutingEventKeys: state.localReadRoutingEventKeys,
     },
   );
   const isGrouped = state.sessionGroupingMode === 'grouped';
@@ -4009,28 +4099,33 @@ export function resolveHoverTip(
   // 6. Focused session routing anomaly hover summary
   if (tipKey === 'routing:focus') {
     const { session: sel } = resolveFocusedSession(payload, state.selectedSessionId);
-    const health = sel?.routingHealth;
+    const health = resolveVisibleRoutingHealth(
+      sel?.routingHealth,
+      sel?.conversationId,
+      payload.preferences,
+      state.localReadRoutingEventKeys,
+    );
     if (!sel || !health || health.status === 'ok') {
       return null;
     }
     const rows: HoverTipRow[] = [];
     if (health.hardCount > 0) {
       rows.push({
-        label: zh ? '确认异常' : 'Confirmed anomalies',
+        label: zh ? '确认异常' : 'Confirmed',
         value: zh ? `${health.hardCount} 次` : `${health.hardCount}`,
         tone: 'crit',
       });
     }
     if (health.suspectedCount > 0) {
       rows.push({
-        label: zh ? '疑似漂移' : 'Suspected drift',
+        label: zh ? '疑似降级' : 'Suspected',
         value: zh ? `${health.suspectedCount} 次` : `${health.suspectedCount}`,
         tone: 'warn',
       });
     }
     if (health.switchCount > 0) {
       rows.push({
-        label: zh ? '会中切模型' : 'Model switches',
+        label: zh ? '切换模型' : 'Model switches',
         value: zh ? `${health.switchCount} 次` : `${health.switchCount}`,
       });
     }
@@ -4039,7 +4134,7 @@ export function resolveHoverTip(
       const summary = zh ? ev.summaryZh : ev.summaryEn;
       const detail = zh ? ev.detailZh : ev.detailEn;
       rows.push({
-        label: zh ? `最近事件 (#${ev.turnIndex})` : `Latest (#${ev.turnIndex})`,
+        label: zh ? `最近一次 (#${ev.turnIndex})` : `Latest (#${ev.turnIndex})`,
         value: routingEventBadgeLabel(ev, zh),
         tone: ev.severity === 'hard' ? 'crit' : 'warn',
         separated: true,
@@ -4048,9 +4143,9 @@ export function resolveHoverTip(
       });
     }
     return {
-      title: zh ? '模型路由检测' : 'Model routing check',
+      title: zh ? '模型状态' : 'Model status',
       rows,
-      note: zh ? '点击胶囊展开并筛选异常轮次' : 'Click badge to filter anomalous turns',
+      note: zh ? '点击展开异常请求并标为已读' : 'Click to view & mark as read',
     };
   }
 

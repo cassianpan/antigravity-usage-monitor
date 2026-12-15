@@ -48,6 +48,7 @@ import {
   resolveBillingDaySelectSpec,
   resolveHoverTip,
   resolveSelectSpec,
+  resolveVisibleRoutingHealth,
   sortSessions,
 } from '../src/render';
 import type {
@@ -2463,10 +2464,10 @@ test('T4 routing anomaly UI: zero noise when ok, badges/filters/tips in wide & n
     affectedTurns: [2],
     anchorTimestampMs: Date.parse('2026-12-01T09:50:00Z'),
     modelKey: 'gemini-4-neon:xhigh',
-    summaryZh: '同轮模型字段冲突：<script>alert(1)</script> ≠ Hydrogen',
-    summaryEn: 'Model field conflict: <script> ≠ Hydrogen',
-    detailZh: 'chatEnum 与 usageEnum 不一致',
-    detailEn: 'chatEnum disagrees with usageEnum',
+    summaryZh: '模型不符：<script>alert(1)</script> ≠ Hydrogen',
+    summaryEn: 'Model mismatch: <script> ≠ Hydrogen',
+    detailZh: '请求模型为 <script>，计费模型为 Hydrogen',
+    detailEn: 'Requested model is <script>, while Billed model is Hydrogen',
   };
   const suspectedEv = {
     severity: 'suspected' as const,
@@ -2475,10 +2476,10 @@ test('T4 routing anomaly UI: zero noise when ok, badges/filters/tips in wide & n
     affectedTurns: [3],
     anchorTimestampMs: Date.parse('2026-12-01T09:55:00Z'),
     modelKey: 'gemini-4-neon:xhigh',
-    summaryZh: '疑似暗路由漂移：连续 3 轮偏离基线',
-    summaryEn: 'Suspected drift: 3 turns diverged',
-    detailZh: '思考占比 7%（基线 50%）· 伴随短间隔缓存断层',
-    detailEn: 'thinking 7% (baseline 50%) · with short-gap cache cliff',
+    summaryZh: '连续 3 轮与 Gemini 4 Neon (XHigh) 平时表现不符',
+    summaryEn: '3 turns diverged from typical Gemini 4 Neon (XHigh) behavior',
+    detailZh: '思考占比 7%（平时 50%）· 缓存突然失效',
+    detailEn: 'thinking 7% (typical 50%) · cache dropped',
     withCacheCliff: true,
   };
   const switchEv = {
@@ -2488,8 +2489,8 @@ test('T4 routing anomaly UI: zero noise when ok, badges/filters/tips in wide & n
     affectedTurns: [4],
     anchorTimestampMs: Date.parse('2026-12-01T09:58:00Z'),
     modelKey: 'gemini-4-neon:xhigh->gemini-4-carbon:high',
-    summaryZh: '会中切模型：Neon → Carbon',
-    summaryEn: 'Mid-session switch: Neon → Carbon',
+    summaryZh: '切换模型：Neon → Carbon',
+    summaryEn: 'Switched model: Neon → Carbon',
   };
 
   const anomalousSession = {
@@ -2612,11 +2613,11 @@ test('T4 routing anomaly UI: zero noise when ok, badges/filters/tips in wide & n
   assert.match(wideHtml, /routing-badge routing-hard is-interactive/);
   assert.match(wideHtml, /data-action="wide-open-anomalies"/);
   assert.match(wideHtml, /data-filter="anomalies"/);
-  assert.match(wideHtml, /路由异常 \(2\)/);
+  assert.match(wideHtml, /模型异常 \(2\)/);
   assert.match(wideHtml, /req-badge-routing-hard/);
-  assert.match(wideHtml, /路由冲突/);
+  assert.match(wideHtml, /模型不符/);
   assert.match(wideHtml, /req-badge-routing-suspected/);
-  assert.match(wideHtml, /疑似漂移/);
+  assert.match(wideHtml, /疑似降级/);
   assert.match(wideHtml, /req-routing-detail is-hard/);
   // XSS strictly escaped
   assert.doesNotMatch(wideHtml, /<script>alert\(1\)<\/script>/);
@@ -2652,12 +2653,85 @@ test('T4 routing anomaly UI: zero noise when ok, badges/filters/tips in wide & n
   // Hover tip for focused routing badge
   const routingTip = resolveHoverTip(payload, wideState, 'routing:focus');
   assert.ok(routingTip);
-  assert.equal(routingTip.title, '模型路由检测');
+  assert.equal(routingTip.title, '模型状态');
   const tipHtml = renderTipBubble(routingTip);
   assert.match(tipHtml, /确认异常/);
-  assert.match(tipHtml, /疑似漂移/);
-  assert.match(tipHtml, /会中切模型/);
+  assert.match(tipHtml, /疑似降级/);
+  assert.match(tipHtml, /切换模型/);
+  assert.match(tipHtml, /最近一次 \(#2\)/);
+  assert.match(tipHtml, /点击展开异常请求并标为已读/);
   assert.doesNotMatch(tipHtml, /<script>/);
+
+  // Marking session read hides header badge, narrow strip, table badge, and hover tip,
+  // while keeping per-request anomaly filter and row badges accessible in request details
+  const hardKey = `v1|${anomalousSession.conversationId}|${hardEv.kind}|${hardEv.anchorTimestampMs}|${hardEv.modelKey}`;
+  const suspectedKey = `v1|${anomalousSession.conversationId}|${suspectedEv.kind}|${suspectedEv.anchorTimestampMs}|${suspectedEv.modelKey}`;
+  const keyedSession = {
+    ...anomalousSession,
+    routingHealth: {
+      ...anomalousSession.routingHealth,
+      anomalyEventKeys: [hardKey, suspectedKey],
+    },
+  };
+  const keyedPayload = makePayload({
+    ...payload,
+    activeSession: keyedSession,
+    sessions: [keyedSession, base.sessions[1]!],
+  });
+  const readWideState = {
+    ...wideState,
+    localReadRoutingEventKeys: new Set([hardKey, suspectedKey]),
+  };
+  const readWideHtml = renderDashboard(keyedPayload, readWideState);
+  assert.doesNotMatch(readWideHtml, /routing-badge routing-hard/);
+  assert.doesNotMatch(readWideHtml, /data-action="wide-open-anomalies"/);
+  assert.match(readWideHtml, /data-filter="anomalies"/);
+  assert.match(readWideHtml, /模型异常 \(2\)/);
+  assert.equal(resolveHoverTip(keyedPayload, readWideState, 'routing:focus'), null);
+
+  const readNarrowHtml = renderDashboard(keyedPayload, {
+    ...narrowState,
+    localReadRoutingEventKeys: new Set([hardKey, suspectedKey]),
+  });
+  assert.doesNotMatch(readNarrowHtml, /aux-routing-strip/);
+
+  // Inherited persisted readEventKeys (plugin + macOS app) also hide acknowledged anomalies
+  const persistedReadPayload = makePayload({
+    ...keyedPayload,
+    preferences: { ...keyedPayload.preferences, routingReadEventKeys: [hardKey, suspectedKey] },
+  });
+  assert.equal(
+    resolveVisibleRoutingHealth(
+      keyedSession.routingHealth,
+      keyedSession.conversationId,
+      persistedReadPayload.preferences,
+    ),
+    undefined,
+  );
+
+  // Unseen newer anomaly (or late-confirmed anomaly with a new key) re-surfaces with unread projection
+  const newerSuspectedTs = suspectedEv.anchorTimestampMs + 60_000;
+  const newerSuspectedEv = { ...suspectedEv, turnIndex: 5, anchorTimestampMs: newerSuspectedTs };
+  const newerKey = `v1|${keyedSession.conversationId}|${newerSuspectedEv.kind}|${newerSuspectedTs}|${newerSuspectedEv.modelKey}`;
+  const resurfaced = resolveVisibleRoutingHealth(
+    {
+      ...keyedSession.routingHealth,
+      anomalyEventKeys: [hardKey, suspectedKey, newerKey],
+      unreadStatus: 'suspected',
+      unreadHardCount: 0,
+      unreadSuspectedCount: 1,
+      unreadLatestAnomaly: newerSuspectedEv,
+      unreadEventKeys: [newerKey],
+    },
+    keyedSession.conversationId,
+    persistedReadPayload.preferences,
+  );
+  assert.ok(resurfaced);
+  assert.equal(resurfaced.status, 'suspected');
+  assert.equal(resurfaced.hardCount, 0);
+  assert.equal(resurfaced.suspectedCount, 1);
+  assert.equal(resurfaced.latestAnomaly?.turnIndex, 5);
+  assert.deepEqual(resurfaced.unreadEventKeys, [newerKey]);
 });
 
 test('renders external source badge safely, filters sessions by sourceLabel, and shows external agent tooltip', () => {
