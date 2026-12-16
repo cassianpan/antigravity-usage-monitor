@@ -281,6 +281,11 @@ export function renderSessionSourceTag(
     return `<span class="source-tag source-external" title="${escapeHtml(tip)}">${escapeHtml(cleanLabel)}</span>`;
   }
   if (source === 'cli') {
+    const cleanLabel = sourceLabel?.trim();
+    if (cleanLabel && cleanLabel.toLowerCase() !== 'cli' && cleanLabel.toLowerCase() !== 'agy cli') {
+      const tip = zh ? `来源：agy CLI（${cleanLabel}）` : `Source: agy CLI (${cleanLabel})`;
+      return `<span class="source-tag source-cli mono" title="${escapeHtml(tip)}">${escapeHtml(`CLI · ${cleanLabel}`)}</span>`;
+    }
     const tip = zh ? '来源：agy CLI' : 'Source: agy CLI';
     return `<span class="source-tag source-cli mono" title="${escapeHtml(tip)}">CLI</span>`;
   }
@@ -1213,7 +1218,7 @@ export function renderAuxPickerList(
           ${dot}
           <span class="aux-picker-name truncate" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
           ${renderSessionSourceTag(item.source, zh, item.sourceLabel)}
-          ${isDefault ? `<span class="current-text-mark">${escapeHtml(zh ? '当前' : 'Active')}</span>` : ''}
+          ${isDefault ? `<span class="current-text-mark">${escapeHtml(payload.activeSessionExplicit ? (zh ? '当前' : 'Current') : (zh ? '最新' : 'Latest'))}</span>` : ''}
         </div>
         <div class="aux-picker-right mono">
           <span class="subtle">${turns}${escapeHtml(zh ? '轮' : 't')}</span>
@@ -1247,7 +1252,7 @@ function renderNarrowCurrentSessionSection(
       <div class="section-head">
         <button type="button" class="section-toggle section-toggle-full" data-action="toggle-section" data-section-id="sessions" aria-expanded="${!collapsed}">
           <span class="section-title">
-            <span>${escapeHtml(zh ? '当前会话' : 'Current session')}</span>
+            <span>${escapeHtml(payload.activeSessionExplicit ? (zh ? '当前会话' : 'Current session') : (zh ? '最近会话' : 'Recent session'))}</span>
             ${renderChevron(collapsed)}
           </span>
           <span class="section-meta tabular">0</span>
@@ -1410,11 +1415,23 @@ function renderNarrowCurrentSessionSection(
       ${renderSessionContextBlock(s.contextSummary, lang, 'narrow')}
       ${renderNarrowSessionRequests(payload, state, s)}`;
 
+  const narrowSectionTitle = isManualLock
+    ? zh
+      ? '已选会话'
+      : 'Selected session'
+    : payload.activeSessionExplicit
+      ? zh
+        ? '当前会话'
+        : 'Current session'
+      : zh
+        ? '最近会话'
+        : 'Recent session';
+
   return `<section class="section${collapsed ? ' is-collapsed' : ''}" data-section="sessions">
     <div class="section-head">
       <button type="button" class="section-toggle" data-action="toggle-section" data-section-id="sessions" aria-expanded="${!collapsed}">
         <span class="section-title">
-          <span>${escapeHtml(zh ? '当前会话' : 'Current session')}</span>
+          <span>${escapeHtml(narrowSectionTitle)}</span>
           ${renderChevron(collapsed)}
         </span>
       </button>
@@ -2882,7 +2899,7 @@ export function renderSessionsTableBody(
               ${treeToggleHtml}
               ${s.isRunning ? '<span class="live-dot" style="width:5px;height:5px"></span>' : ''}
               <span class="cell-sess-title truncate" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
-              ${isDefault ? `<span class="current-text-mark">${escapeHtml(zh ? '当前' : 'Active')}</span>` : ''}
+              ${isDefault ? `<span class="current-text-mark">${escapeHtml(payload.activeSessionExplicit ? (zh ? '当前' : 'Current') : (zh ? '最新' : 'Latest'))}</span>` : ''}
               ${modeBadgeHtml}
               ${driftBadgeHtml}
               ${routingBadgeHtml}
@@ -3607,7 +3624,13 @@ function renderInlineView(payload: DashboardPayload, state: UIState): string {
   const primaryBucket = quota.buckets[0] ?? null;
   const secondaryBucket = quota.buckets[1] ?? null;
 
-  const col1Title = zh ? '当前会话估算' : 'Active Session';
+  const col1Title = payload.activeSessionExplicit
+    ? zh
+      ? '当前会话估算'
+      : 'Current Session'
+    : zh
+      ? '最近会话估算'
+      : 'Recent Session';
   const col1Value = active
     ? formatMoney(active.estimatedCostUSD, currency, cnyRate)
     : formatMoney(0, currency, cnyRate);

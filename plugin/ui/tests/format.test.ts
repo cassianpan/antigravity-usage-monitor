@@ -2819,5 +2819,82 @@ test('renders external source badge safely, filters sessions by sourceLabel, and
   const tableRes = renderSessionsTableBody(payload, 't3 code');
   assert.match(tableRes.tbodyHtml, /source-tag source-external/);
   assert.match(tableRes.tbodyHtml, />T3 Code</);
+});
 
+test('Honest focus copy (最新/最近会话/已选会话 vs explicit 当前) and CLI caller source tag', () => {
+  const cliSession = {
+    conversationId: '8b9b7296-0000-4000-8000-000000000001',
+    shortId: '8b9b7296',
+    title: '8b9b7296',
+    source: 'cli' as const,
+    sourceLabel: 'task-review',
+    primaryModel: 'claude-opus-5-5-high',
+    displayModel: 'Claude Opus 5.5 (High)',
+    estimatedCostUSD: 1.45,
+    cacheSavingsUSD: 0.4,
+    uncachedInputTokens: 2000,
+    cacheReadTokens: 10000,
+    outputTokens: 400,
+    totalTokens: 12400,
+    cacheHitRate: 0.83,
+    turnCount: 11,
+    lastUpdatedAt: '2026-12-16T06:10:00.000Z',
+    isRunning: true,
+    subagentCount: 2,
+  };
+  const deskSession = {
+    conversationId: '1b4fe8b6-0000-4000-8000-000000000002',
+    shortId: '1b4fe8b6',
+    title: '减少 AI 痕迹优化文本',
+    source: 'desktop' as const,
+    primaryModel: 'gemini-4-neon-xhigh',
+    displayModel: 'Gemini 4 Neon (XHigh)',
+    estimatedCostUSD: 3.2,
+    cacheSavingsUSD: 1.1,
+    uncachedInputTokens: 5000,
+    cacheReadTokens: 40000,
+    outputTokens: 1200,
+    totalTokens: 46200,
+    cacheHitRate: 0.89,
+    turnCount: 24,
+    lastUpdatedAt: '2026-12-16T06:09:00.000Z',
+    isRunning: false,
+    subagentCount: 0,
+  };
+
+  // Auto-followed (non-explicit) side pane: shows 最新 / 最近会话, and CLI caller tag CLI · task-review
+  const autoPayload = makePayload({
+    activeSession: deskSession,
+    sessions: [deskSession, cliSession],
+  });
+  const narrowAutoState = createInitialUIState();
+  narrowAutoState.viewportWidth = 420;
+  const narrowAutoHtml = renderDashboard(autoPayload, narrowAutoState);
+  assert.match(narrowAutoHtml, />最近会话</);
+  assert.doesNotMatch(narrowAutoHtml, />当前会话</);
+
+  const wideTableAuto = renderSessionsTableBody(autoPayload, '');
+  assert.match(wideTableAuto.tbodyHtml, />最新</);
+  assert.doesNotMatch(wideTableAuto.tbodyHtml, />当前</);
+  assert.match(wideTableAuto.tbodyHtml, /CLI · task-review/);
+  assert.match(wideTableAuto.tbodyHtml, /来源：agy CLI（task-review）/);
+
+  // Manual selection lock switches narrow header to 已选会话
+  const narrowLockedState = createInitialUIState();
+  narrowLockedState.viewportWidth = 420;
+  narrowLockedState.selectedSessionId = cliSession.conversationId;
+  const narrowLockedHtml = renderDashboard(autoPayload, narrowLockedState);
+  assert.match(narrowLockedHtml, />已选会话</);
+  assert.match(narrowLockedHtml, /CLI · task-review/);
+
+  // Explicitly focused dashboard (conversationId passed): shows 当前 / 当前会话
+  const explicitPayload = makePayload({
+    activeSession: deskSession,
+    activeSessionExplicit: true,
+    sessions: [deskSession, cliSession],
+  });
+  const narrowExplicitHtml = renderDashboard(explicitPayload, narrowAutoState);
+  assert.match(narrowExplicitHtml, />当前会话</);
+  const wideTableExplicit = renderSessionsTableBody(explicitPayload, '');
+  assert.match(wideTableExplicit.tbodyHtml, />当前</);
 });

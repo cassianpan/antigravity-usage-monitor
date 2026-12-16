@@ -70,6 +70,7 @@ export interface AggregationResult {
   dailyTrend: DailyTrendPoint[];
   sessions: SessionUsageItem[];
   activeSession: SessionUsageItem | null;
+  activeSessionExplicit: boolean;
   routingSummary: DashboardRoutingSummary;
   baselineRevision: string;
 }
@@ -692,6 +693,7 @@ function buildSessions(
 ): {
   sessions: SessionUsageItem[];
   activeSession: SessionUsageItem | null;
+  activeSessionExplicit: boolean;
   routingSummary: DashboardRoutingSummary;
 } {
   interface SessionAcc {
@@ -812,7 +814,7 @@ function buildSessions(
       shortId,
       title,
       ...(source ? { source } : {}),
-      ...(source === 'external' && sourceLabel ? { sourceLabel } : {}),
+      ...((source === 'external' || source === 'cli') && sourceLabel ? { sourceLabel } : {}),
       primaryModel,
       displayModel: displayName(primaryModel),
       estimatedCostUSD: acc.costUSD,
@@ -969,6 +971,7 @@ function buildSessions(
     });
 
   let activeSession: SessionUsageItem | null = null;
+  let activeSessionExplicit = false;
   if (focusConversationId) {
     const needle = focusConversationId
       .trim()
@@ -980,21 +983,44 @@ function buildSessions(
         allSessions.find((s) => s.conversationId.toLowerCase().startsWith(needle)) ??
         allSessions.find((s) => s.title.toLowerCase().includes(needle)) ??
         null;
+      if (activeSession) {
+        activeSessionExplicit = true;
+      }
     }
-  }
-  if (!activeSession && snapshotConversationId) {
-    activeSession =
-      allSessions.find((s) => s.conversationId === snapshotConversationId) ?? null;
   }
   if (!activeSession) {
     const topLevelSessions = rootOrOrphanSessions.filter((s) => {
       const meta = conversationsById.get(s.conversationId);
       return (meta?.nestingDepth ?? 0) === 0;
     });
+    const DESKTOP_RECENT_PREFERENCE_MS = 2 * 3600 * 1000;
+    const isSubtreeRunning = (s: SessionUsageItem): boolean =>
+      s.isRunning || Boolean(s.childSessions?.some((c) => c.isRunning));
+    const isRecentDesktop = (s: SessionUsageItem): boolean => {
+      if (s.source !== 'desktop') return false;
+      const subtreeMs = s.subtreeLastUpdatedAt ? Date.parse(s.subtreeLastUpdatedAt) : NaN;
+      const ownMs = byConv.get(s.conversationId)?.lastUpdatedMs ?? Date.parse(s.lastUpdatedAt);
+      const updatedMs = Number.isFinite(subtreeMs)
+        ? Number.isFinite(ownMs)
+          ? Math.max(ownMs, subtreeMs)
+          : subtreeMs
+        : ownMs;
+      return Number.isFinite(updatedMs) && nowMs - updatedMs <= DESKTOP_RECENT_PREFERENCE_MS;
+    };
+    const snapshotSession = snapshotConversationId
+      ? (allSessions.find((s) => s.conversationId === snapshotConversationId) ?? null)
+      : null;
+
+    // Prefer Desktop running -> recently active Desktop (within 2h, including derived/subagent children)
+    // so background CLI scripts do not hijack the Desktop side pane, while CLI-only users still auto-follow live CLI runs.
     activeSession =
-      topLevelSessions.find((s) => s.isRunning) ??
+      topLevelSessions.find((s) => s.source === 'desktop' && isSubtreeRunning(s)) ??
+      topLevelSessions.find((s) => isRecentDesktop(s)) ??
+      topLevelSessions.find((s) => isSubtreeRunning(s)) ??
+      snapshotSession ??
       topLevelSessions[0] ??
-      rootOrOrphanSessions.find((s) => s.isRunning) ??
+      rootOrOrphanSessions.find((s) => s.source === 'desktop' && isSubtreeRunning(s)) ??
+      rootOrOrphanSessions.find((s) => isSubtreeRunning(s)) ??
       rootOrOrphanSessions[0] ??
       allSessions.find((s) => s.isRunning) ??
       allSessions[0] ??
@@ -1052,7 +1078,7 @@ function buildSessions(
     nowMs,
   );
 
-  return { sessions: limited, activeSession, routingSummary };
+  return { sessions: limited, activeSession, activeSessionExplicit, routingSummary };
 }
 
 export function aggregateUsage(input: AggregationInput): AggregationResult {
@@ -1335,7 +1361,7 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
     input.evidenceByConversationId,
     KNOWN_MODEL_ENUMS,
   );
-  const { sessions, activeSession, routingSummary } = buildSessions(
+  const { sessions, activeSession, activeSessionExplicit, routingSummary } = buildSessions(
     input.records,
     nowMs,
     convMap,
@@ -1359,6 +1385,7 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
     dailyTrend,
     sessions,
     activeSession,
+    activeSessionExplicit,
     routingSummary,
     baselineRevision: baselineIndex.revision,
   };

@@ -276,7 +276,7 @@ public struct ConversationGenMetadataRow: Sendable, Equatable {
 }
 
 public enum ConversationDBReadResult: Sendable, Equatable {
-    case loaded(rows: [ConversationGenMetadataRow], signature: String)
+    case loaded(rows: [ConversationGenMetadataRow], signature: String, derivedParentId: String? = nil)
     case missing(signature: String)
     case transientFailure
 }
@@ -428,7 +428,70 @@ public struct ConversationTelemetryReader: Sendable {
             }
         }
 
-        return .loaded(rows: rows, signature: sig)
+        let derivedParentId = Self.readDerivedParentId(from: db, conversationId: conversationId)
+        return .loaded(rows: rows, signature: sig, derivedParentId: derivedParentId)
+    }
+
+    private static let derivedParentWanted: Set<Int> = [6]
+    private static let derivedTrajectoryType: Int64 = 22
+
+    /// Decodes the parent `cascade_id` UUID from `parent_references.data` protobuf field 6.
+    /// Validates strict canonical 36-character UUID format so non-ID bytes are never accepted.
+    public static func decodeDerivedParentCascadeId(_ blob: Data) -> String? {
+        blob.withUnsafeBytes { decodeDerivedParentCascadeId($0) }
+    }
+
+    private static func decodeDerivedParentCascadeId(_ rawBuf: UnsafeRawBufferPointer) -> String? {
+        guard let fields = WireProtobuf.decodeBuffer(rawBuf, depth: 1, wantedFields: derivedParentWanted),
+              let rawId = WireProtobuf.firstString(fields, 6) else {
+            return nil
+        }
+        return Self.isValidCanonicalUUID(rawId) ? rawId : nil
+    }
+
+    private static func isValidCanonicalUUID(_ value: String) -> Bool {
+        let utf8 = Array(value.utf8)
+        guard utf8.count == 36 else { return false }
+        for (i, b) in utf8.enumerated() {
+            if i == 8 || i == 13 || i == 18 || i == 23 {
+                guard b == 45 else { return false } // '-'
+            } else {
+                let isHex = (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+                guard isHex else { return false }
+            }
+        }
+        return true
+    }
+
+    private static func readDerivedParentId(from db: OpaquePointer, conversationId: String) -> String? {
+        var metaStmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT trajectory_type FROM trajectory_meta LIMIT 1;", -1, &metaStmt, nil) == SQLITE_OK,
+              let metaStmt else {
+            return nil
+        }
+        defer { sqlite3_finalize(metaStmt) }
+        guard sqlite3_step(metaStmt) == SQLITE_ROW else { return nil }
+        let trajectoryType = sqlite3_column_int64(metaStmt, 0)
+        guard trajectoryType == derivedTrajectoryType else { return nil }
+
+        var refStmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT data FROM parent_references ORDER BY idx ASC LIMIT 1;", -1, &refStmt, nil) == SQLITE_OK,
+              let refStmt else {
+            return nil
+        }
+        defer { sqlite3_finalize(refStmt) }
+        guard sqlite3_step(refStmt) == SQLITE_ROW,
+              let ptr = sqlite3_column_blob(refStmt, 0) else {
+            return nil
+        }
+        let count = Int(sqlite3_column_bytes(refStmt, 0))
+        guard count > 0 else { return nil }
+        let rawBuf = UnsafeRawBufferPointer(start: ptr, count: count)
+        guard let parentId = decodeDerivedParentCascadeId(rawBuf),
+              parentId.caseInsensitiveCompare(conversationId) != .orderedSame else {
+            return nil
+        }
+        return parentId
     }
 
     private static let generationWanted: Set<Int> = [1, 3]

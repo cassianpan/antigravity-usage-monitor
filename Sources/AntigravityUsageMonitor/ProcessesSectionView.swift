@@ -63,11 +63,12 @@ struct ProcessesSectionView: View {
                         .font(.system(size: 10.5))
                         .foregroundStyle(Palette.tertiary)
                 } else {
+                    let attribution = buildProcessAttribution()
                     VStack(alignment: .leading, spacing: 2) {
                         ForEach(store.runningProcesses) { proc in
                             ProcessRowView(
                                 proc: proc,
-                                rowAgents: agentsForProcess(proc),
+                                rowAgents: attribution.agentsByPID[proc.id] ?? [],
                                 activities: store.sessionActivities,
                                 sessionRoutingEvents: store.localReport.sessionRoutingEvents,
                                 preferences: preferences,
@@ -76,6 +77,16 @@ struct ProcessesSectionView: View {
                                 tipCenter: tipCenter,
                                 hoverResetToken: hoverResetToken,
                                 onTerminate: { store.terminateProcess(proc) }
+                            )
+                        }
+                        ForEach(attribution.unattributedGroups) { group in
+                            UnattributedSourceAgentsRowView(
+                                group: group,
+                                activities: store.sessionActivities,
+                                sessionRoutingEvents: store.localReport.sessionRoutingEvents,
+                                preferences: preferences,
+                                l10n: l10n,
+                                tipCenter: tipCenter
                             )
                         }
                     }
@@ -91,21 +102,114 @@ struct ProcessesSectionView: View {
         }
     }
 
-    private func agentsForProcess(_ proc: RunningProcessInfo) -> [RunningAgentInfo] {
-        if proc.name == "Antigravity" {
-            return store.runningAgents.desktopAgents
+    private struct ProcessAttributionSnapshot {
+        let agentsByPID: [Int32: [RunningAgentInfo]]
+        let unattributedGroups: [UnattributedAgentGroup]
+    }
+
+    private func buildProcessAttribution() -> ProcessAttributionSnapshot {
+        var byPID: [Int32: [RunningAgentInfo]] = [:]
+        var unattributedGroups: [UnattributedAgentGroup] = []
+
+        for proc in store.runningProcesses where proc.name == "Antigravity" {
+            byPID[proc.id] = store.runningAgents.desktopAgents
         }
-        if proc.name == "agy CLI" {
-            if let isolatedRoot = proc.isolatedDataRoot,
-               let matched = store.externalSources.first(where: { $0.status == .enabled && $0.rootPath == isolatedRoot }) {
-                return store.runningAgents.externalAgents.filter { $0.sourceId == matched.id }
-            }
-            if proc.isolatedDataRoot != nil {
-                return []
-            }
-            return store.runningAgents.cliAgents
+
+        func runnerDescriptor(for proc: RunningProcessInfo) -> ActiveCLIRunnerDescriptor {
+            ActiveCLIRunnerDescriptor(
+                pid: proc.id,
+                isolatedDataRoot: proc.isolatedDataRoot,
+                callerLabel: proc.isolatedSourceLabel ?? proc.callerLabel,
+                workingDirectory: proc.detail,
+                conversationId: proc.conversationId,
+                isHeadlessRunner: proc.isHeadlessRunner
+            )
         }
-        return []
+
+        let defaultCLIProcs = store.runningProcesses.filter { $0.name == "agy CLI" && $0.isolatedDataRoot == nil }
+        let defaultAttr = RunningAgentDetector.attributeCLIAgentsToProcesses(
+            agents: store.runningAgents.cliAgents,
+            runners: defaultCLIProcs.map(runnerDescriptor)
+        )
+        for (pid, agents) in defaultAttr.agentsByPID {
+            byPID[pid] = agents
+        }
+        if !defaultAttr.unattributedAgents.isEmpty {
+            unattributedGroups.append(
+                UnattributedAgentGroup(
+                    id: "cli",
+                    label: "agy CLI",
+                    agents: defaultAttr.unattributedAgents
+                )
+            )
+        }
+
+        let enabledExternalSources = store.externalSources.filter { $0.status == .enabled }
+        for source in enabledExternalSources {
+            let sourceProcs = store.runningProcesses.filter { $0.name == "agy CLI" && $0.isolatedDataRoot == source.rootPath }
+            let sourceAgents = store.runningAgents.externalAgents.filter { $0.sourceId == source.id }
+            let extAttr = RunningAgentDetector.attributeCLIAgentsToProcesses(
+                agents: sourceAgents,
+                runners: sourceProcs.map(runnerDescriptor)
+            )
+            for (pid, agents) in extAttr.agentsByPID {
+                byPID[pid] = agents
+            }
+            if !extAttr.unattributedAgents.isEmpty {
+                unattributedGroups.append(
+                    UnattributedAgentGroup(
+                        id: "ext-\(source.id)",
+                        label: source.label,
+                        agents: extAttr.unattributedAgents
+                    )
+                )
+            }
+        }
+
+        return ProcessAttributionSnapshot(agentsByPID: byPID, unattributedGroups: unattributedGroups)
+    }
+}
+
+private struct UnattributedAgentGroup: Identifiable {
+    let id: String
+    let label: String
+    let agents: [RunningAgentInfo]
+}
+
+private struct UnattributedSourceAgentsRowView: View {
+    let group: UnattributedAgentGroup
+    let activities: [String: SessionActivitySnapshot]
+    let sessionRoutingEvents: [String: [RoutingEvent]]
+    let preferences: AppPreferences
+    let l10n: L10n
+    let tipCenter: TipCenter
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(Palette.accent)
+                .frame(width: 5, height: 5)
+            Text(group.label)
+                .font(.system(size: 11))
+                .foregroundStyle(Palette.secondary)
+            Text(l10n.zh ? "未绑定单进程" : "Unassigned")
+                .font(.system(size: 9.5))
+                .foregroundStyle(Palette.tertiary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            runningAgentBadge(count: group.agents.count, l10n: l10n)
+                .panelTip("proc.agents.unassigned.\(group.id)", center: tipCenter, alignment: .trailing) {
+                    runningAgentsTip(
+                        agents: group.agents,
+                        activities: activities,
+                        sessionRoutingEvents: sessionRoutingEvents,
+                        preferences: preferences,
+                        l10n: l10n
+                    )
+                }
+        }
+        .padding(.vertical, 3)
+        .padding(.horizontal, 5)
     }
 }
 
@@ -132,7 +236,8 @@ private struct ProcessRowView: View {
             Text(proc.name)
                 .font(.system(size: 11))
                 .foregroundStyle(Palette.text)
-            if let sourceLabel = proc.isolatedSourceLabel, !sourceLabel.isEmpty {
+            let rowBadgeLabel = proc.isolatedSourceLabel ?? proc.callerLabel
+            if let sourceLabel = rowBadgeLabel, !sourceLabel.isEmpty {
                 Text(sourceLabel)
                     .font(.system(size: 9, weight: .medium))
                     .foregroundStyle(Palette.accent)
@@ -246,7 +351,21 @@ private func runningAgentsTip(
     let recentCutoffMs = nowMs - RoutingAnomalyDetector.summaryRecentWindowMs
     let readEventKeys = preferences.routingReadEventKeySet
     let rows: [Tip.Row] = agents.prefix(8).enumerated().map { idx, agent in
-        let title = agent.title.count > 28 ? String(agent.title.prefix(27)) + "…" : agent.title
+        let displayTitleRaw: String = {
+            let isShortHexFallback = agent.source == .cli
+                && !agent.id.hasPrefix("cli-runner-")
+                && agent.title == String(agent.id.prefix(8))
+            if isShortHexFallback {
+                if let label = agent.sourceLabel, !label.isEmpty {
+                    return "\(label) · \(agent.title)"
+                }
+                if let cwd = agent.workingDirectory, !cwd.isEmpty, cwd != "~" {
+                    return "\(cwd) · \(agent.title)"
+                }
+            }
+            return agent.title
+        }()
+        let title = displayTitleRaw.count > 28 ? String(displayTitleRaw.prefix(27)) + "…" : displayTitleRaw
         let activity = activities[agent.id]
         let refTime = activity?.lastResponseAt ?? agent.lastModifiedAt
         let ageSeconds: TimeInterval? = refTime.map { max(0, now.timeIntervalSince($0)) }
@@ -269,7 +388,20 @@ private func runningAgentsTip(
 
         var subLines: [String] = []
         if agent.source == .external, let sourceLabel = agent.sourceLabel, !sourceLabel.isEmpty {
-            subLines.append(l10n.zh ? "来源：\(sourceLabel)" : "Source: \(sourceLabel)")
+            let cwd = agent.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !cwd.isEmpty && cwd != "~" && cwd.lowercased() != sourceLabel.lowercased() {
+                subLines.append(l10n.zh ? "来源：\(sourceLabel)（\(cwd)）" : "Source: \(sourceLabel) (\(cwd))")
+            } else {
+                subLines.append(l10n.zh ? "来源：\(sourceLabel)" : "Source: \(sourceLabel)")
+            }
+        } else if agent.source == .cli {
+            subLines.append(
+                CLIRunnerClassifier.formatCLISourceDetail(
+                    callerLabel: agent.sourceLabel,
+                    workingDirectory: agent.workingDirectory,
+                    zh: l10n.zh
+                )
+            )
         }
         if let act = activity {
             var line1: [String] = []

@@ -386,6 +386,7 @@ public final class TranscriptIndex: Sendable {
         var pendingEnterPlanMode: Bool = false
         var pendingExitPlanMode: Bool = false
         var evidenceByKey: [TurnEvidenceKey: TurnTelemetryEvidence] = [:]
+        var derivedParentId: String? = nil
     }
 
     private struct State: Sendable {
@@ -870,10 +871,11 @@ public final class TranscriptIndex: Sendable {
                 for (idx, job) in pendingDBChecks.enumerated() {
                     guard var cursor = cursors[job.path] else { continue }
                     switch dbResults[idx] {
-                    case .loaded(let rows, let sig):
+                    case .loaded(let rows, let sig, let derivedParentId):
                         cursor.dbSignature = sig
                         cursor.dbFailureCount = 0
                         cursor.lastFailedDBSignature = nil
+                        cursor.derivedParentId = derivedParentId
                         if !rows.isEmpty {
                             let enriched = ConversationTelemetryReader.enrichRecordsWithEvidence(
                                 cursor.records,
@@ -899,6 +901,7 @@ public final class TranscriptIndex: Sendable {
                         cursor.dbSignature = sig
                         cursor.dbFailureCount = 0
                         cursor.lastFailedDBSignature = nil
+                        cursor.derivedParentId = nil
                         if !cursor.evidenceByKey.isEmpty {
                             cursor.evidenceByKey = [:]
                             evidenceChanged = true
@@ -1157,6 +1160,29 @@ public final class TranscriptIndex: Sendable {
             out[cid] = cursor.evidenceByKey
         }
         return (out, snap.evidenceRevision)
+    }
+
+    /// Returns derived parent cascade IDs decoded from `conversations/<id>.db` (`trajectory_type = 22` -> `parent_references`).
+    public func derivedParentSnapshot() -> [String: String] {
+        let cursors = state.withLock { $0.cursors }
+        var byConv: [String: FileCursor] = [:]
+        for cursor in cursors.values where !cursor.records.isEmpty {
+            let cid = cursor.conversationId
+            if let existing = byConv[cid] {
+                if Self.shouldPreferRecords(cursor.records, over: existing.records) {
+                    byConv[cid] = cursor
+                }
+            } else {
+                byConv[cid] = cursor
+            }
+        }
+        var out: [String: String] = [:]
+        for (cid, cursor) in byConv {
+            if let parentId = cursor.derivedParentId, !parentId.isEmpty {
+                out[cid] = parentId
+            }
+        }
+        return out
     }
 
     /// Returns non-persisted per-conversation switch signals (`USER_INPUT` / Plan Mode tool boundaries) keyed by turn identity.

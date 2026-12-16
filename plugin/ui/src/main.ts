@@ -229,6 +229,7 @@ function mount(): void {
   const root: HTMLElement = rootEl;
 
   let payload: DashboardPayload | null = null;
+  let explicitFocusConversationId: string | null = null;
   let fallbackLang: Language = inferLanguageFromLocale(navigator.language);
   let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
   let autoRefreshTimer: ReturnType<typeof setTimeout> | null = null;
@@ -773,6 +774,10 @@ function mount(): void {
     state.isLoading = false;
     state.errorMessage = null;
     if (!preserveLocalTabs) {
+      explicitFocusConversationId =
+        next.activeSessionExplicit && next.activeSession?.conversationId
+          ? next.activeSession.conversationId
+          : null;
       state.period = normalizeDashboardPeriod(next.selectedPeriod);
       if (Array.isArray(next.preferences.collapsedSections)) {
         state.collapsedSections = new Set(
@@ -1042,11 +1047,13 @@ function mount(): void {
         forceRescan,
         viewMode: currentViewMode,
       };
-      if (
-        currentViewMode === 'inline_session' &&
-        payload?.activeSession?.conversationId
-      ) {
-        args.conversationId = payload.activeSession.conversationId;
+      const pinnedConvId =
+        explicitFocusConversationId ??
+        (currentViewMode === 'inline_session'
+          ? payload?.activeSession?.conversationId ?? null
+          : null);
+      if (pinnedConvId) {
+        args.conversationId = pinnedConvId;
       }
       await callAppTool('app_refresh_data', args, true);
       if (forceRescan && isActiveRequestsExpanded()) {
@@ -1078,13 +1085,17 @@ function mount(): void {
     isSilentRefreshing = true;
     inFlightToolCalls += 1;
     try {
+      const silentArgs: Record<string, unknown> = {
+        period: state.period,
+        forceRescan: false,
+        viewMode: 'dashboard',
+      };
+      if (explicitFocusConversationId) {
+        silentArgs.conversationId = explicitFocusConversationId;
+      }
       const result = await callServerToolWithTimeout({
         name: 'app_refresh_data',
-        arguments: {
-          period: state.period,
-          forceRescan: false,
-          viewMode: 'dashboard',
-        },
+        arguments: silentArgs,
       });
       if (!result.isError && isDashboardPayload(result.structuredContent)) {
         applyPayload(result.structuredContent, true);
@@ -1128,9 +1139,10 @@ function mount(): void {
     hideTip();
     const currentViewMode = payload.viewMode ?? 'dashboard';
     const inlineConvId =
-      currentViewMode === 'inline_session'
+      explicitFocusConversationId ??
+      (currentViewMode === 'inline_session'
         ? payload.activeSession?.conversationId
-        : undefined;
+        : undefined);
     const BATCH_SIZE = 64;
     void (async () => {
       for (let i = 0; i < keys.length; i += BATCH_SIZE) {
@@ -1162,11 +1174,13 @@ function mount(): void {
         ...patch,
         viewMode: currentViewMode,
       };
-      if (
-        currentViewMode === 'inline_session' &&
-        payload?.activeSession?.conversationId
-      ) {
-        args.conversationId = payload.activeSession.conversationId;
+      const pinnedConvId =
+        explicitFocusConversationId ??
+        (currentViewMode === 'inline_session'
+          ? payload?.activeSession?.conversationId ?? null
+          : null);
+      if (pinnedConvId) {
+        args.conversationId = pinnedConvId;
       }
       await callAppTool('app_set_preferences', args, true);
     } finally {
@@ -1606,6 +1620,8 @@ function mount(): void {
         break;
       }
       case 'follow-latest': {
+        const hadExplicitFocus = explicitFocusConversationId !== null;
+        explicitFocusConversationId = null;
         const prevFocusedId = payload
           ? resolveFocusedSession(payload, state.selectedSessionId).session?.conversationId ?? null
           : null;
@@ -1620,7 +1636,9 @@ function mount(): void {
           resetSessionRequestViewState();
         }
         render();
-        if (isActiveRequestsExpanded()) {
+        if (hadExplicitFocus && connected && hasServerTools) {
+          void refreshData(false);
+        } else if (isActiveRequestsExpanded()) {
           ensureFocusedSessionRequestsLoaded();
         }
         break;
@@ -1829,11 +1847,13 @@ function mount(): void {
             period: state.period,
             viewMode: currentViewMode,
           };
-          if (
-            currentViewMode === 'inline_session' &&
-            payload?.activeSession?.conversationId
-          ) {
-            persistArgs.conversationId = payload.activeSession.conversationId;
+          const pinnedSecConvId =
+            explicitFocusConversationId ??
+            (currentViewMode === 'inline_session'
+              ? payload?.activeSession?.conversationId ?? null
+              : null);
+          if (pinnedSecConvId) {
+            persistArgs.conversationId = pinnedSecConvId;
           }
           void callAppTool('app_set_preferences', persistArgs, true);
         }
