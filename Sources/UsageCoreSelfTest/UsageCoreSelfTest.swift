@@ -3211,9 +3211,9 @@ struct UsageCoreSelfTest {
                     && hitRes.events[0].summaryEn.contains("behaved like Gemini 4 Hydrogen"),
                   "Cross-family match labels Gemini 4 Hydrogen without false effort precision")
 
-            // 2a. Out-of-envelope speed -> silent
+            // 2a. Out-of-envelope speed (sustained >= 1000ms stream) -> silent
             let overshootTurns = (0..<3).map { k in
-                makeRec(cid: "target-over", date: eventDate.addingTimeInterval(Double(k) * 30.0), model: "gemini-4-neon-xhigh", outputTokens: 400, thinkingTokens: 32, tps: 1200.0, ttftMs: 4100)
+                makeRec(cid: "target-over", date: eventDate.addingTimeInterval(Double(k) * 30.0), model: "gemini-4-neon-xhigh", outputTokens: 1500, thinkingTokens: 90, tps: 1200.0, ttftMs: 4100)
             }
             let overshootRes = RoutingAnomalyDetector.analyzeSessionRouting(
                 conversationId: "target-over",
@@ -3434,11 +3434,11 @@ struct UsageCoreSelfTest {
                     model: "gemini-4-neon-xhigh",
                     inputTokens: 2000,
                     cacheReadTokens: 48_000,
-                    outputTokens: 400,
+                    outputTokens: 500,
                     conversationId: "s-drift-anchor",
-                    thinkingTokens: 28,
+                    thinkingTokens: 35,
                     ttftMs: 2000,
-                    streamingMs: 952
+                    streamingMs: 1190
                 )
             }
             let r3 = RoutingAnomalyDetector.analyzeSessionRouting(
@@ -3455,11 +3455,11 @@ struct UsageCoreSelfTest {
                     model: "gemini-4-neon-xhigh",
                     inputTokens: 2000,
                     cacheReadTokens: 48_000,
-                    outputTokens: 400,
+                    outputTokens: 500,
                     conversationId: "s-drift-anchor",
-                    thinkingTokens: 28,
+                    thinkingTokens: 35,
                     ttftMs: 2000,
-                    streamingMs: 952
+                    streamingMs: 1190
                 )
             ]
             let r4 = RoutingAnomalyDetector.analyzeSessionRouting(
@@ -3469,6 +3469,65 @@ struct UsageCoreSelfTest {
             )
             check(r4.events.count == 1 && r4.events[0].anchorTimestampMs == expectedConfirmMs,
                   "Extending a drift run to 4 turns keeps the same confirmation anchor and eventKey")
+
+            // Verify short-stream (< 1000ms) turns are excluded from TPS baseline so burst inflation cannot mask genuine drift
+            var pollutedHist: [TranscriptRecord] = []
+            for i in 0..<25 {
+                let d = baseDate.addingTimeInterval(Double(i) * 120.0)
+                pollutedHist.append(TranscriptRecord(
+                    timestamp: d,
+                    model: "gemini-4-neon-xhigh",
+                    inputTokens: 2000,
+                    cacheReadTokens: 48_000,
+                    outputTokens: 400,
+                    conversationId: "h-clean",
+                    thinkingTokens: 200,
+                    ttftMs: 5000,
+                    streamingMs: 2000 // 200 tok/s
+                ))
+                pollutedHist.append(TranscriptRecord(
+                    timestamp: d.addingTimeInterval(30.0),
+                    model: "gemini-4-neon-xhigh",
+                    inputTokens: 2000,
+                    cacheReadTokens: 48_000,
+                    outputTokens: 300,
+                    conversationId: "h-short-burst",
+                    thinkingTokens: 150,
+                    ttftMs: 5000,
+                    streamingMs: 500 // 600 tok/s short-stream inflation -> must be excluded from TPS baseline
+                ))
+            }
+            let cleanIdx = RoutingAnomalyDetector.buildModelBaselineIndex(
+                allRecords: pollutedHist,
+                nowMs: Int64((dStart.addingTimeInterval(3600).timeIntervalSince1970 * 1000.0).rounded())
+            )
+            let queried = cleanIdx.query(
+                baselineKey: "gemini-4-neon:xhigh",
+                excludingConversationId: "s-tps-only",
+                beforeTimestampMs: Int64((dStart.timeIntervalSince1970 * 1000.0).rounded())
+            )
+            check(queried.tpsCount == 25 && (queried.tpsP75 ?? 0) == 200.0 && queried.thinkCount == 50,
+                  "Short-stream (< 1000ms) history turns are excluded from TPS baseline while still contributing thinking baseline")
+            let tpsOnlyDriftTurns = [0.0, 30.0, 60.0].map { off in
+                TranscriptRecord(
+                    timestamp: dStart.addingTimeInterval(off),
+                    model: "gemini-4-neon-xhigh",
+                    inputTokens: 2000,
+                    cacheReadTokens: 48_000,
+                    outputTokens: 400,
+                    conversationId: "s-tps-only",
+                    thinkingTokens: 28,
+                    ttftMs: 4900,
+                    streamingMs: 1111 // ~360 tok/s > 200 * 1.35 = 270
+                )
+            }
+            let tpsOnlyRes = RoutingAnomalyDetector.analyzeSessionRouting(
+                conversationId: "s-tps-only",
+                records: tpsOnlyDriftTurns,
+                baselineIndex: cleanIdx
+            )
+            check(tpsOnlyRes.events.count == 1 && tpsOnlyRes.events[0].kind == .telemetryDrift,
+                  "Unpolluted TPS baseline detects sustained 360 tok/s drift despite historical short-stream bursts")
         }
 
         runner.runCase("ExternalSourceStore: lifecycle, symlink ancestor rejection, 0600 perms, futureVersion read-only") {

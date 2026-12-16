@@ -1499,9 +1499,9 @@ test('T5 suspected target model: matches lower-tier envelope, collapses cross-fa
   assert.match(hitRes.events[0]?.summaryZh ?? '', /Gemini 4 Neon \(XHigh\) 连续 3 轮表现接近 Gemini 4 Hydrogen/);
   assert.match(hitRes.events[0]?.summaryEn ?? '', /Gemini 4 Neon \(XHigh\) behaved like Gemini 4 Hydrogen for 3 turns/);
 
-  // 2a. Out-of-envelope speed (1200 tok/s >> Hydrogen P90) -> must stay silent
+  // 2a. Out-of-envelope speed (1200 tok/s with sustained >= 1000ms stream >> Hydrogen P90) -> must stay silent
   const overshootTurns = [0, 1, 2].map((k) =>
-    makeRec('target-over', eventTs + k * 30_000, 'gemini-4-neon-xhigh', 400, 32, 1200, 4100),
+    makeRec('target-over', eventTs + k * 30_000, 'gemini-4-neon-xhigh', 1500, 90, 1200, 4100),
   );
   const overshootRes = analyzeSessionRouting({
     conversationId: 'target-over',
@@ -1616,9 +1616,9 @@ test('T6 routing read state: confirmation-anchored event keys, late-confirmed dr
 
   // Reproduce Finding 1: user acknowledges a hard anomaly occurring between turn 2 and turn 3 of a drift run.
   // Drift turns are at t2, t2+30s, t2+90s; hard anomaly is at t2+60s (after turn 2, before turn 3 confirms drift).
-  const driftTurn1 = makeRec('sess-mix', t2, 'gemini-4-neon-xhigh', 400, 28, 420, 2000);
-  const driftTurn2 = makeRec('sess-mix', t2 + 30_000, 'gemini-4-neon-xhigh', 400, 28, 420, 2000);
-  const driftTurn3 = makeRec('sess-mix', t2 + 90_000, 'gemini-4-neon-xhigh', 400, 28, 420, 2000);
+  const driftTurn1 = makeRec('sess-mix', t2, 'gemini-4-neon-xhigh', 500, 35, 420, 2000);
+  const driftTurn2 = makeRec('sess-mix', t2 + 30_000, 'gemini-4-neon-xhigh', 500, 35, 420, 2000);
+  const driftTurn3 = makeRec('sess-mix', t2 + 90_000, 'gemini-4-neon-xhigh', 500, 35, 420, 2000);
   const recHardEarly = makeRec('sess-mix', t1, 'gemini-4-neon-xhigh', 300, 0, 180, 6000);
   const evMap = new Map<string, TurnTelemetryEvidence>();
   evMap.set(turnEvidenceKey(recHardEarly), {
@@ -1664,7 +1664,7 @@ test('T6 routing read state: confirmation-anchored event keys, late-confirmed dr
   const driftKey = routingEventKey('sess-mix', driftEv);
 
   // Extending the same drift run with a 4th turn keeps the exact same stable anchor & eventKey
-  const driftTurn4 = makeRec('sess-mix', t2 + 120_000, 'gemini-4-neon-xhigh', 400, 28, 420, 2000);
+  const driftTurn4 = makeRec('sess-mix', t2 + 120_000, 'gemini-4-neon-xhigh', 500, 35, 420, 2000);
   evMap.set(turnEvidenceKey(driftTurn4), {
     matchConfidence: 'exact_unique',
     nominalModel: 'gemini-4-neon-xhigh',
@@ -1742,4 +1742,62 @@ test('T6 routing read state: confirmation-anchored event keys, late-confirmed dr
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('T7 short streamingMs (< 1000ms) is excluded from TPS baseline so burst inflation cannot mask genuine drift', () => {
+  const baseTs = Date.parse('2026-12-10T00:00:00Z');
+  const eventTs = Date.parse('2026-12-12T10:00:00Z');
+
+  const hist: TranscriptRecord[] = [];
+  for (let i = 0; i < 25; i += 1) {
+    const t = baseTs + i * 120_000;
+    hist.push({
+      conversationId: 'h-clean',
+      timestampMs: t,
+      model: 'gemini-4-neon-xhigh',
+      inputTokens: 2000,
+      cacheReadTokens: 48_000,
+      outputTokens: 400,
+      thinkingTokens: 200,
+      ttftMs: 5000,
+      streamingMs: 2000, // 200 tok/s
+    });
+    hist.push({
+      conversationId: 'h-short-burst',
+      timestampMs: t + 30_000,
+      model: 'gemini-4-neon-xhigh',
+      inputTokens: 2000,
+      cacheReadTokens: 48_000,
+      outputTokens: 300,
+      thinkingTokens: 150,
+      ttftMs: 5000,
+      streamingMs: 500, // 600 tok/s short-stream burst -> must be excluded from TPS baseline
+    });
+  }
+
+  const idx = buildModelBaselineIndex(hist, eventTs + 3600_000, undefined, KNOWN_MODEL_ENUMS);
+  const queried = idx.query('gemini-4-neon:xhigh', 's-tps-only', eventTs);
+  assert.equal(queried.tpsCount, 25);
+  assert.equal(queried.tpsP75, 200);
+  assert.equal(queried.thinkCount, 50);
+
+  const driftTurns: TranscriptRecord[] = [0, 30_000, 60_000].map((off) => ({
+    conversationId: 's-tps-only',
+    timestampMs: eventTs + off,
+    model: 'gemini-4-neon-xhigh',
+    inputTokens: 2000,
+    cacheReadTokens: 48_000,
+    outputTokens: 400,
+    thinkingTokens: 28,
+    ttftMs: 4900,
+    streamingMs: 1111, // ~360 tok/s > 200 * 1.35 = 270
+  }));
+  const res = analyzeSessionRouting({
+    conversationId: 's-tps-only',
+    records: driftTurns,
+    baselineIndex: idx,
+    knownEnums: KNOWN_MODEL_ENUMS,
+  });
+  assert.equal(res.events.length, 1);
+  assert.equal(res.events[0]?.kind, 'telemetry_drift');
 });
