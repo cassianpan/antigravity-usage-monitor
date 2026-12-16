@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { aggregateUsage } from '../src/core/aggregator.ts';
+import { decodeDerivedParentCascadeId } from '../src/core/conversationTelemetry.ts';
 import { UsageMonitorEngine } from '../src/core/engine.ts';
 import { databaseFileSignature, isDatabasePathSymlinkFree } from '../src/core/fsSafe.ts';
 import { resolvePaths } from '../src/core/paths.ts';
@@ -13,10 +14,13 @@ import {
   classifyConversationTopology,
   inspectRunningAgents,
   mergeRawTopologyRows,
+  parseCLICallerLabelFromPsOutput,
+  parseCLICallerLabelFromScriptPath,
   resolveMergedTopology,
   type ConversationMeta,
   type RawTopologyInput,
 } from '../src/core/runningAgents.ts';
+import { createUsageMonitorServer } from '../src/server.ts';
 import {
   ConversationTopologyStore,
   mergeMirrorTopology,
@@ -806,5 +810,471 @@ test('Topology T2 (S3): >2000 rows, dual desktop DB merge, 6h expiry recompute, 
     engineColdMissingDb.close();
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Focus priority, title merge/fallback, mirrored CLI dedup, CLI caller labels, and derived type-22 folding', async () => {
+  // 1. CLI caller label parsing from script paths & ps output
+  assert.equal(
+    parseCLICallerLabelFromScriptPath('/Users/u/.gemini/config/skills/task-review/scripts/run-agy-review.sh'),
+    'task-review',
+  );
+  assert.equal(parseCLICallerLabelFromScriptPath('/tmp/scripts/my-job.sh'), 'my-job.sh');
+  const psSample = [
+    '  100   1 /Applications/Antigravity.app/Contents/MacOS/Antigravity',
+    '  200 100 /bin/bash /Users/u/.gemini/config/skills/task-review/scripts/run-agy-review.sh --repo /tmp/ledge-app',
+    '  300 200 /Users/u/.local/bin/agy --model claude-opus-5-5-high -p review',
+    '  400 100 /Users/u/.local/bin/agy --settings /tmp/agy-silent-sync-123/settings.json',
+    '  500 100 /Users/u/.local/bin/agy --gemini-dir /tmp/t3 --app-data-dir antigravity-acp',
+  ].join('\n');
+  assert.equal(parseCLICallerLabelFromPsOutput(psSample), 'task-review');
+
+  // Regression (Finding 5): script paths with spaces must not be truncated at first whitespace
+  const psSpacedSkill = [
+    '  100   1 /Applications/Antigravity.app/Contents/MacOS/Antigravity',
+    '  200 100 /bin/bash /Users/u/Library/Application Support/skills/task-review/scripts/run-agy-review.sh --mode pr',
+    '  300 200 /Users/u/.local/bin/agy -p review',
+  ].join('\n');
+  assert.equal(parseCLICallerLabelFromPsOutput(psSpacedSkill), 'task-review');
+
+  const psSpacedExtensionless = [
+    '  200   1 /bin/bash /Users/u/Library/Application Support/custom-runner --flag',
+    '  300 200 /Users/u/.local/bin/agy -p review',
+  ].join('\n');
+  assert.equal(
+    parseCLICallerLabelFromPsOutput(psSpacedExtensionless),
+    null,
+    'Ambiguous space-containing extensionless script path must return null instead of fabricating Application',
+  );
+
+  const psSpacedFallbackTerminal = [
+    '  100   1 /System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal',
+    '  200 100 /bin/bash /Users/u/Library/Application Support/custom-runner --flag',
+    '  300 200 /Users/u/.local/bin/agy -p review',
+  ].join('\n');
+  assert.equal(parseCLICallerLabelFromPsOutput(psSpacedFallbackTerminal), 'Terminal');
+
+  const psVsCodeBundle = [
+    '  100   1 /Applications/Visual Studio Code.app/Contents/MacOS/Electron --type=renderer',
+    '  200 100 /bin/zsh -l',
+    '  300 200 /Users/u/.local/bin/agy',
+  ].join('\n');
+  assert.equal(parseCLICallerLabelFromPsOutput(psVsCodeBundle), 'VS Code');
+
+  // Regression (Finding 6): unresolved sibling default agy process must prevent propagating another runner label globally
+  const psMixedResolvedAndOrphan = [
+    '  100   1 /Applications/Antigravity.app/Contents/MacOS/Antigravity',
+    '  200 100 /bin/bash /Users/u/.gemini/config/skills/task-review/scripts/run-agy-review.sh',
+    '  300 200 /Users/u/.local/bin/agy -p review',
+    '  301   1 /Users/u/.local/bin/agy',
+  ].join('\n');
+  assert.equal(
+    parseCLICallerLabelFromPsOutput(psMixedResolvedAndOrphan),
+    null,
+    'Any unresolved sibling default agy process must return null',
+  );
+
+  // Regression (Round 2 P1): combined inline-command flags (-xc, -cx, -ilc, -s, node -pe, python3 -uc) must never leak prompt text
+  for (const inlineCmd of [
+    '/bin/bash -xc agy -p confidential.sh',
+    '/bin/bash -cx agy -p confidential.sh',
+    '/bin/zsh -ilc agy -p confidential.sh',
+    '/bin/bash -s confidential.sh',
+    '/usr/local/bin/node -pe secret.js',
+    '/usr/bin/python3 -uc secret.py',
+    '/usr/bin/python3 -ucprint(1) confidential.py',
+    '/usr/bin/osascript -e secret.scpt',
+  ]) {
+    const psInline = [
+      '  100   1 /System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal',
+      `  200 100 ${inlineCmd}`,
+      '  300 200 /Users/u/.local/bin/agy -p review',
+    ].join('\n');
+    assert.equal(
+      parseCLICallerLabelFromPsOutput(psInline),
+      'Terminal',
+      `Inline runtime command (${inlineCmd}) must fall through to Terminal without leaking command payload`,
+    );
+  }
+  // Regression (Round 3): perl/ruby -l must not consume the script argument; osascript -l must consume language name
+  assert.equal(
+    parseCLICallerLabelFromPsOutput(
+      [
+        '  200   1 /usr/bin/perl -l /tmp/review.pl confidential.py',
+        '  300 200 /Users/u/.local/bin/agy -p review',
+      ].join('\n'),
+    ),
+    'review.pl',
+  );
+  assert.equal(
+    parseCLICallerLabelFromPsOutput(
+      [
+        '  200   1 /usr/bin/ruby -l /tmp/review.rb confidential.py',
+        '  300 200 /Users/u/.local/bin/agy -p review',
+      ].join('\n'),
+    ),
+    'review.rb',
+  );
+  assert.equal(
+    parseCLICallerLabelFromPsOutput(
+      [
+        '  200   1 /usr/bin/osascript -l JavaScript /tmp/review.scpt',
+        '  300 200 /Users/u/.local/bin/agy -p review',
+      ].join('\n'),
+    ),
+    'review.scpt',
+  );
+  const psLoginShell = [
+    '  100   1 /System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal',
+    '  200 100 -zsh',
+    '  300 200 /Users/u/.local/bin/agy',
+  ].join('\n');
+  assert.equal(parseCLICallerLabelFromPsOutput(psLoginShell), 'Terminal', 'Login shell -zsh falls through to Terminal');
+
+  // Regression (Round 2 & 3 P2): non-.app space-containing executable paths must not truncate into "application" or drop sibling agy
+  const psSpacedNodeNoComm = [
+    '  200   1 /Users/u/Library/Application Support/node/bin/node /Users/u/skills/task-review/scripts/run.mjs',
+    '  300 200 /Users/u/.local/bin/agy -p review',
+  ].join('\n');
+  assert.equal(
+    parseCLICallerLabelFromPsOutput(psSpacedNodeNoComm),
+    null,
+    'Without kernel comm, ambiguous space-containing executable must return null instead of fabricating application',
+  );
+  const commSpacedNode = [
+    '  200   1 /Users/u/Library/Application Support/node/bin/node',
+    '  300 200 /Users/u/.local/bin/agy',
+  ].join('\n');
+  assert.equal(
+    parseCLICallerLabelFromPsOutput(psSpacedNodeNoComm, commSpacedNode),
+    'task-review',
+    'With kernel-verified comm, space-containing node path resolves its skill script cleanly',
+  );
+
+  const psSpacedSiblingAgy = [
+    '  100   1 /Applications/Antigravity.app/Contents/MacOS/Antigravity',
+    '  200 100 /bin/bash /Users/u/.gemini/config/skills/task-review/scripts/run-agy-review.sh',
+    '  300 200 /Users/u/.local/bin/agy -p review',
+    '  301   1 /Users/u/Library/Application Support/bin/agy -p other',
+  ].join('\n');
+  assert.equal(
+    parseCLICallerLabelFromPsOutput(psSpacedSiblingAgy),
+    null,
+    'Unresolved sibling agy under a space-containing non-.app path must still be detected and force null',
+  );
+
+  const psSpacedNodePrefixAgy = [
+    '  100   1 /Applications/Antigravity.app/Contents/MacOS/Antigravity',
+    '  200 100 /bin/bash /Users/u/.gemini/config/skills/task-review/scripts/run-agy-review.sh',
+    '  300 200 /Users/u/.local/bin/agy -p review',
+    '  301   1 /Users/u/node tools/bin/agy -p other',
+  ].join('\n');
+  assert.equal(
+    parseCLICallerLabelFromPsOutput(psSpacedNodePrefixAgy),
+    null,
+    'Space-containing agy path whose first segment ends in a known binary name (node) must still be detected and force null',
+  );
+
+  // 2. Derived parent protobuf field 6 decoder
+  const rootUuid = '2e47ae9f-1111-4111-8111-111111111111';
+  const derivedUuid = '0b08aab7-2222-4222-8222-222222222222';
+  const cliUuid = '8b9b7296-3333-4333-8333-333333333333';
+  const encodePbBytes = (fieldNum: number, payload: Uint8Array): Uint8Array => {
+    const tag = (fieldNum << 3) | 2;
+    const out = [tag, payload.length, ...payload];
+    return Uint8Array.from(out);
+  };
+  const validRefBlob = encodePbBytes(6, Buffer.from(rootUuid, 'utf8'));
+  assert.equal(decodeDerivedParentCascadeId(validRefBlob), rootUuid);
+  assert.equal(decodeDerivedParentCascadeId(encodePbBytes(6, Buffer.from('not-a-uuid', 'utf8'))), undefined);
+
+  // 3. Desktop-first default activeSession priority + explicit focus flag + snapshot fallback title
+  const now = new Date('2026-12-16T06:20:00Z');
+  const deskRec: TranscriptRecord = {
+    conversationId: rootUuid,
+    timestampMs: now.getTime() - 60_000, // idle 1 min ago
+    model: 'gemini-4-neon-xhigh',
+    inputTokens: 1000,
+    cacheReadTokens: 10000,
+    outputTokens: 300,
+  };
+  const cliRec: TranscriptRecord = {
+    conversationId: cliUuid,
+    timestampMs: now.getTime() - 5_000, // running 5 sec ago
+    model: 'claude-opus-5-5-high',
+    inputTokens: 1000,
+    cacheReadTokens: 5000,
+    outputTokens: 300,
+  };
+  const convMap = new Map<string, ConversationMeta>([
+    [
+      rootUuid,
+      {
+        conversationId: rootUuid,
+        title: 'Desktop Main Chat',
+        source: 'desktop',
+        isRunning: false,
+        subagentCount: 0,
+        lastModifiedMs: now.getTime() - 60_000,
+        nestingDepth: 0,
+        parentConversationId: '',
+        agentName: '',
+        rootConversationId: rootUuid,
+        collaborationMode: 'solo',
+      },
+    ],
+    [
+      cliUuid,
+      {
+        conversationId: cliUuid,
+        title: '', // empty DB title must allow snapshotConversationTitle fallback!
+        source: 'cli',
+        sourceLabel: 'task-review',
+        isRunning: true,
+        subagentCount: 0,
+        lastModifiedMs: now.getTime() - 5_000,
+        nestingDepth: 0,
+        parentConversationId: '',
+        agentName: '',
+        rootConversationId: cliUuid,
+        collaborationMode: 'solo',
+      },
+    ],
+  ]);
+
+  const aggAuto = aggregateUsage({
+    records: [deskRec, cliRec],
+    now,
+    billingDay: 0,
+    conversationsById: convMap,
+    sourcesByConversationId: new Map([
+      [rootUuid, 'desktop'],
+      [cliUuid, 'cli'],
+    ]),
+    snapshotConversationId: cliUuid,
+    snapshotConversationTitle: 'CLI Snapshot Title',
+  });
+  assert.equal(aggAuto.activeSession?.conversationId, rootUuid, 'Recent Desktop chat beats running background CLI');
+  assert.equal(aggAuto.activeSessionExplicit, false);
+  const cliSession = aggAuto.sessions.find((s) => s.conversationId === cliUuid);
+  assert.equal(cliSession?.title, 'CLI Snapshot Title', 'Empty DB title falls back to snapshotConversationTitle');
+  assert.equal(cliSession?.sourceLabel, 'task-review', 'CLI session carries live caller sourceLabel');
+
+  // Explicit focusConversationId overrides Desktop preference and marks activeSessionExplicit = true
+  const aggExplicit = aggregateUsage({
+    records: [deskRec, cliRec],
+    now,
+    billingDay: 0,
+    conversationsById: convMap,
+    sourcesByConversationId: new Map([
+      [rootUuid, 'desktop'],
+      [cliUuid, 'cli'],
+    ]),
+    focusConversationId: cliUuid,
+  });
+  assert.equal(aggExplicit.activeSession?.conversationId, cliUuid);
+  assert.equal(aggExplicit.activeSessionExplicit, true);
+
+  // CLI-only user (Desktop idle > 2h) still auto-follows running CLI
+  const staleDeskRec: TranscriptRecord = { ...deskRec, timestampMs: now.getTime() - 4 * 3600_000 };
+  const aggCliOnly = aggregateUsage({
+    records: [staleDeskRec, cliRec],
+    now,
+    billingDay: 0,
+    conversationsById: convMap,
+    sourcesByConversationId: new Map([
+      [rootUuid, 'desktop'],
+      [cliUuid, 'cli'],
+    ]),
+  });
+  assert.equal(aggCliOnly.activeSession?.conversationId, cliUuid, 'Running CLI takes focus when Desktop has been idle > 2h');
+  assert.equal(aggCliOnly.activeSessionExplicit, false);
+
+  // Regression (Finding 4): Desktop root idle > 2h, but its attached derived/subagent child updated within 2h -> Desktop root still wins over running CLI
+  const freshChildRec: TranscriptRecord = {
+    conversationId: derivedUuid,
+    timestampMs: now.getTime() - 60_000,
+    model: 'gemini-4-neon-xhigh',
+    inputTokens: 500,
+    cacheReadTokens: 4000,
+    outputTokens: 150,
+  };
+  const convMapWithSubtree = new Map(convMap);
+  convMapWithSubtree.set(derivedUuid, {
+    conversationId: derivedUuid,
+    title: '',
+    source: 'desktop',
+    isRunning: false,
+    subagentCount: 0,
+    lastModifiedMs: now.getTime() - 60_000,
+    nestingDepth: 1,
+    parentConversationId: rootUuid,
+    agentName: '',
+    rootConversationId: rootUuid,
+    collaborationMode: 'subagent',
+  });
+  const aggDesktopSubtree = aggregateUsage({
+    records: [staleDeskRec, freshChildRec, cliRec],
+    now,
+    billingDay: 0,
+    conversationsById: convMapWithSubtree,
+    sourcesByConversationId: new Map([
+      [rootUuid, 'desktop'],
+      [derivedUuid, 'desktop'],
+      [cliUuid, 'cli'],
+    ]),
+  });
+  assert.equal(
+    aggDesktopSubtree.activeSession?.conversationId,
+    rootUuid,
+    'Desktop root with recently active derived/subagent child (subtreeLastUpdatedAt within 2h) must beat background CLI',
+  );
+
+  // 4. End-to-end SQLite test: mirrored CLI row excluded from desktopCount, empty CLI title never overwrites Desktop title,
+  //    live CLI caller label attaches, derived type-22 conversation folds under titled parent, and open_usage_dashboard accepts conversationId.
+  const sqliteMod = (await import('node:sqlite').catch(() => null)) as {
+    DatabaseSync?: new (p: string) => {
+      exec(sql: string): void;
+      prepare(sql: string): { run(...args: unknown[]): void };
+      close(): void;
+    };
+  } | null;
+  if (!sqliteMod?.DatabaseSync) return;
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aum-focus-title-'));
+  try {
+    const deskRoot = path.join(tmp, '.gemini', 'antigravity');
+    const cliRoot = path.join(tmp, '.gemini', 'antigravity-cli');
+    const dataDir = path.join(tmp, 'plugin-data');
+    const deskBrain = path.join(deskRoot, 'brain');
+    const deskConvs = path.join(deskRoot, 'conversations');
+    const cliBrain = path.join(cliRoot, 'brain');
+    fs.mkdirSync(path.join(deskBrain, rootUuid, '.system_generated', 'logs'), { recursive: true });
+    fs.mkdirSync(path.join(deskBrain, derivedUuid, '.system_generated', 'logs'), { recursive: true });
+    fs.mkdirSync(path.join(cliBrain, cliUuid, '.system_generated', 'logs'), { recursive: true });
+    fs.mkdirSync(deskConvs, { recursive: true });
+    fs.mkdirSync(dataDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(deskBrain, rootUuid, '.system_generated', 'logs', 'transcript.jsonl'),
+      `${JSON.stringify({ created_at: '2026-12-16T06:15:00Z', model: 'gemini-4-neon-xhigh', input_tokens: 1000, cache_read_tokens: 10000, output_tokens: 300 })}\n`,
+    );
+    fs.writeFileSync(
+      path.join(deskBrain, derivedUuid, '.system_generated', 'logs', 'transcript.jsonl'),
+      `${JSON.stringify({ created_at: '2026-12-16T06:16:00Z', model: 'gemini-4-neon-xhigh', input_tokens: 500, cache_read_tokens: 8000, output_tokens: 120 })}\n`,
+    );
+    fs.writeFileSync(
+      path.join(cliBrain, cliUuid, '.system_generated', 'logs', 'transcript.jsonl'),
+      `${JSON.stringify({ created_at: '2026-12-16T06:19:00Z', model: 'claude-opus-5-5-high', input_tokens: 1000, cache_read_tokens: 5000, output_tokens: 250 })}\n`,
+    );
+
+    // Write desktop summary DB (with mirrored CLI row, an empty-parent row to backfill, and an existing-parent row to preserve)
+    const emptyParentDerivedUuid = '1c1c1c1c-5555-4555-8555-555555555555';
+    const fixedParentUuid = '2d2d2d2d-6666-4666-8666-666666666666';
+    const existingParentChildUuid = '3e3e3e3e-7777-4777-8777-777777777777';
+    const deskDbPath = path.join(deskRoot, 'conversation_summaries.db');
+    const ddb = new sqliteMod.DatabaseSync(deskDbPath);
+    ddb.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT, status TEXT, killed INTEGER, nesting_depth INTEGER,
+        parent_conversation_id TEXT, agent_name TEXT, source TEXT, last_modified_time TEXT
+      );
+      INSERT INTO conversation_summaries VALUES ('${rootUuid}','Real Desktop Title','CASCADE_RUN_STATUS_IDLE',0,0,'','','','2026-12-16 06:15:00Z');
+      INSERT INTO conversation_summaries VALUES ('${fixedParentUuid}','Fixed Parent','CASCADE_RUN_STATUS_IDLE',0,0,'','','','2026-12-16 06:15:00Z');
+      INSERT INTO conversation_summaries VALUES ('${emptyParentDerivedUuid}','','CASCADE_RUN_STATUS_IDLE',0,0,'','','','2026-12-16 06:16:00Z');
+      INSERT INTO conversation_summaries VALUES ('${existingParentChildUuid}','','CASCADE_RUN_STATUS_IDLE',0,1,'${fixedParentUuid}','','','2026-12-16 06:16:00Z');
+      INSERT INTO conversation_summaries VALUES ('${cliUuid}','','CASCADE_RUN_STATUS_RUNNING',0,0,'','','CORTEX_TRAJECTORY_SOURCE_CLI','2026-12-16 06:19:00Z');
+    `);
+    ddb.close();
+
+    const cliDbPath = path.join(cliRoot, 'conversation_summaries.db');
+    const cdb = new sqliteMod.DatabaseSync(cliDbPath);
+    cdb.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT, status TEXT, killed INTEGER, nesting_depth INTEGER,
+        parent_conversation_id TEXT, agent_name TEXT, source TEXT, last_modified_time TEXT
+      );
+      INSERT INTO conversation_summaries VALUES ('${rootUuid}','','CASCADE_RUN_STATUS_IDLE',0,0,'','','','2026-12-16 06:16:00Z');
+      INSERT INTO conversation_summaries VALUES ('${cliUuid}','','CASCADE_RUN_STATUS_RUNNING',0,0,'','','','2026-12-16 06:19:00Z');
+    `);
+    cdb.close();
+
+    // Write derived type-22 conversation DB with parent_references pointing to rootUuid
+    const derivedDbPath = path.join(deskConvs, `${derivedUuid}.db`);
+    const drvDb = new sqliteMod.DatabaseSync(derivedDbPath);
+    drvDb.exec(`
+      CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER);
+      CREATE TABLE trajectory_meta (trajectory_id TEXT, cascade_id TEXT, trajectory_type INTEGER, source INTEGER);
+      CREATE TABLE parent_references (idx INTEGER PRIMARY KEY, data BLOB);
+      INSERT INTO trajectory_meta VALUES ('traj-1','${derivedUuid}',22,1);
+    `);
+    drvDb.prepare('INSERT INTO parent_references (idx, data) VALUES (0, ?)').run(validRefBlob);
+    drvDb.close();
+
+    const inspected = await inspectRunningAgents({
+      desktopDbCandidates: [deskDbPath],
+      cliDbPath,
+      now,
+      derivedParentByConversationId: new Map([
+        [derivedUuid, rootUuid],
+        [emptyParentDerivedUuid, rootUuid],
+        [existingParentChildUuid, rootUuid],
+      ]),
+      cliCallerDetector: () => 'task-review',
+    });
+    assert.equal(inspected.runningAgents.desktopCount, 0, 'Mirrored CLI row must not count in desktopCount');
+    assert.equal(inspected.runningAgents.cliCount, 1);
+    assert.equal(inspected.conversationsById.get(rootUuid)?.title, 'Real Desktop Title', 'Empty CLI overlap row must never overwrite Desktop title');
+    assert.equal(inspected.conversationsById.get(cliUuid)?.title, '', 'Empty CLI title stays empty before display fallback');
+    assert.equal(inspected.conversationsById.get(cliUuid)?.sourceLabel, 'task-review');
+    // Regression (Finding 1): existing empty-parent row gets backfilled; existing non-empty parent is preserved
+    assert.equal(
+      inspected.conversationsById.get(emptyParentDerivedUuid)?.parentConversationId,
+      rootUuid,
+      'Existing DB row with empty parent_conversation_id must be backfilled from derived parent',
+    );
+    assert.equal(inspected.conversationsById.get(emptyParentDerivedUuid)?.nestingDepth, 1);
+    assert.equal(
+      inspected.conversationsById.get(existingParentChildUuid)?.parentConversationId,
+      fixedParentUuid,
+      'Existing DB row with non-empty parent_conversation_id must be preserved over derived parent',
+    );
+
+    const engine = new UsageMonitorEngine({
+      platform: 'darwin',
+      homeDir: tmp,
+      dataDir,
+      env: {
+        AUM_SNAPSHOT_PATH: path.join(tmp, 'no-snap.json'),
+      },
+    });
+    const payload = await engine.buildPayload({ viewMode: 'dashboard', selectedPeriod: 'today', now });
+    assert.equal(payload.activeSession?.conversationId, rootUuid);
+    assert.equal(payload.activeSession?.title, 'Real Desktop Title');
+    assert.equal(payload.activeSessionExplicit, undefined);
+    // Derived type-22 conversation must be folded under rootUuid rather than floating as nameless top-level row
+    assert.equal(payload.sessions.some((s) => s.conversationId === derivedUuid), false);
+    const rootSess = payload.sessions.find((s) => s.conversationId === rootUuid);
+    assert.equal(rootSess?.childSessions?.some((c) => c.conversationId === derivedUuid), true);
+
+    const pinned = await engine.buildPayload({
+      viewMode: 'dashboard',
+      selectedPeriod: 'today',
+      conversationId: cliUuid,
+      now,
+    });
+    assert.equal(pinned.activeSession?.conversationId, cliUuid);
+    assert.equal(pinned.activeSessionExplicit, true);
+    engine.close();
+
+    // Verify open_usage_dashboard tool schema accepts optional conversationId
+    const { server } = createUsageMonitorServer({
+      pathOptions: { platform: 'darwin', homeDir: tmp, dataDir },
+    });
+    assert.ok(server);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

@@ -83,7 +83,7 @@ struct UsageCoreSelfTest {
         let pricing = PricingCatalog.default
 
         for (cid, recs) in byConv {
-            if case .loaded(let rows, _) = reader.readGenMetadata(for: cid), !rows.isEmpty {
+            if case .loaded(let rows, _, _) = reader.readGenMetadata(for: cid), !rows.isEmpty {
                 convWithDB += 1
                 totalRecordsWithDB += recs.count
                 let enriched = ConversationTelemetryReader.enrichRecords(recs, with: rows, pricing: pricing, resolveModels: true)
@@ -4523,6 +4523,348 @@ struct UsageCoreSelfTest {
             check(reconSummary.desktopAgents.first?.title == "active-legacy"
                     && reconSummary.desktopAgents.last?.title == "new-run-subsec",
                   "Reconciled running agents use newer titles")
+        }
+
+        runner.runCase("CLI Runner Classifier, Menu Bar Runner Reconciliation, Mirrored CLI Dedup, and Derived Type-22 Parent Folding") {
+            // 1. CLIRunnerClassifier pure parsing (headless detection + caller label from script/app chain)
+            check(CLIRunnerClassifier.isHeadlessAgyArguments(["/Users/u/.local/bin/agy", "--model", "claude-opus-5-5-high", "-p", "review prompt"]),
+                  "-p flag classifies agy as headless runner without inspecting prompt")
+            check(CLIRunnerClassifier.isHeadlessAgyArguments(["agy", "--print-timeout=900s", "--print", "hi"]),
+                  "--print classifies agy as headless runner")
+            check(CLIRunnerClassifier.isHeadlessAgyArguments(["agy", "acp", "--gemini-dir", "/tmp/x"]),
+                  "acp subcommand classifies agy as headless runner")
+            check(!CLIRunnerClassifier.isHeadlessAgyArguments(["agy", "--model", "acp"]),
+                  "Flag value 'acp' after --model must not be misread as acp subcommand")
+            check(!CLIRunnerClassifier.isHeadlessAgyArguments(["agy", "--", "-p"]),
+                  "Flags after -- must not trigger headless classification")
+            check(!CLIRunnerClassifier.isHeadlessAgyArguments(["agy"]),
+                  "Bare interactive agy REPL must not be treated as headless runner")
+
+            check(CLIRunnerClassifier.callerLabelFromScriptPath("/Users/u/.gemini/config/skills/task-review/scripts/run-agy-review.sh") == "task-review",
+                  "Skill script path resolves to skill folder name")
+            check(CLIRunnerClassifier.callerLabelFromScriptPath("/tmp/scripts/my-review.sh") == "my-review.sh",
+                  "Plain script path resolves to script basename")
+
+            let skillChain: [CLIRunnerClassifier.AncestorProcess] = [
+                .init(executablePath: "/bin/bash", ucomm: "bash", arguments: ["bash", "/Users/u/.gemini/config/skills/task-review/scripts/run-agy-review.sh", "--repo", "/tmp/ledge-app"]),
+                .init(executablePath: "/Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper.app/Contents/MacOS/Antigravity Helper", ucomm: "Antigravity Helper", arguments: []),
+            ]
+            check(CLIRunnerClassifier.callerLabelFromAncestorChain(skillChain) == "task-review",
+                  "Ancestor chain prioritizes concrete skill script over host app")
+
+            let desktopTerminalChain: [CLIRunnerClassifier.AncestorProcess] = [
+                .init(executablePath: "/bin/zsh", ucomm: "zsh", arguments: ["-zsh"]),
+                .init(executablePath: "/Applications/Antigravity.app/Contents/MacOS/Antigravity", ucomm: "Antigravity", arguments: []),
+            ]
+            check(CLIRunnerClassifier.callerLabelFromAncestorChain(desktopTerminalChain) == "Antigravity",
+                  "Interactive shell under Antigravity.app resolves to Antigravity")
+
+            let inlineShellChain: [CLIRunnerClassifier.AncestorProcess] = [
+                .init(executablePath: "/bin/zsh", ucomm: "zsh", arguments: ["zsh", "-c", "agy -p hello"]),
+                .init(executablePath: "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal", ucomm: "Terminal", arguments: []),
+            ]
+            check(CLIRunnerClassifier.callerLabelFromAncestorChain(inlineShellChain) == "Terminal",
+                  "Inline -c shell falls through to Terminal app without leaking inline command text")
+
+            // Regression (Round 2 P1): combined inline-command flags (-xc, -cx, -ilc, -s, node -pe, python3 -uc) must never leak prompt text as script/caller
+            for badArgs in [
+                ["bash", "-xc", "agy -p confidential.sh"],
+                ["bash", "-cx", "agy -p confidential.sh"],
+                ["zsh", "-ilc", "agy -p confidential.sh"],
+                ["bash", "-s", "confidential.sh"],
+                ["bash", "-cagy -p confidential.sh"],
+            ] {
+                let badChain: [CLIRunnerClassifier.AncestorProcess] = [
+                    .init(executablePath: "/bin/bash", ucomm: "bash", arguments: badArgs),
+                    .init(executablePath: "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal", ucomm: "Terminal", arguments: []),
+                ]
+                check(CLIRunnerClassifier.callerLabelFromAncestorChain(badChain) == "Terminal",
+                      "Combined shell inline flag \(badArgs[1]) must fall through to Terminal without leaking command payload")
+            }
+            let badNodeChain: [CLIRunnerClassifier.AncestorProcess] = [
+                .init(executablePath: "/usr/local/bin/node", ucomm: "node", arguments: ["node", "-pe", "run('secret.js')"]),
+            ]
+            check(CLIRunnerClassifier.callerLabelFromAncestorChain(badNodeChain) == nil,
+                  "node -pe inline command must never leak payload as caller")
+            let badPythonChain: [CLIRunnerClassifier.AncestorProcess] = [
+                .init(executablePath: "/usr/bin/python3", ucomm: "python3", arguments: ["python3", "-uc", "run('secret.py')"]),
+            ]
+            check(CLIRunnerClassifier.callerLabelFromAncestorChain(badPythonChain) == nil,
+                  "python3 -uc inline command must never leak payload as caller")
+            let badPythonAttachedChain: [CLIRunnerClassifier.AncestorProcess] = [
+                .init(executablePath: "/usr/bin/python3", ucomm: "python3", arguments: ["python3", "-ucprint(1)", "confidential.py"]),
+            ]
+            check(CLIRunnerClassifier.callerLabelFromAncestorChain(badPythonAttachedChain) == nil,
+                  "python3 -ucprint(1) attached inline payload fails closed and never exposes confidential.py")
+            let perlDashLChain: [CLIRunnerClassifier.AncestorProcess] = [
+                .init(executablePath: "/usr/bin/perl", ucomm: "perl", arguments: ["perl", "-l", "/tmp/review.pl", "confidential.py"]),
+            ]
+            check(CLIRunnerClassifier.callerLabelFromAncestorChain(perlDashLChain) == "review.pl",
+                  "perl -l does not consume script path and never leaks trailing arg")
+            let rubyDashLChain: [CLIRunnerClassifier.AncestorProcess] = [
+                .init(executablePath: "/usr/bin/ruby", ucomm: "ruby", arguments: ["ruby", "-l", "/tmp/review.rb", "confidential.py"]),
+            ]
+            check(CLIRunnerClassifier.callerLabelFromAncestorChain(rubyDashLChain) == "review.rb",
+                  "ruby -l does not consume script path and never leaks trailing arg")
+            let osascriptDashLChain: [CLIRunnerClassifier.AncestorProcess] = [
+                .init(executablePath: "/usr/bin/osascript", ucomm: "osascript", arguments: ["osascript", "-l", "JavaScript", "/tmp/review.scpt"]),
+            ]
+            check(CLIRunnerClassifier.callerLabelFromAncestorChain(osascriptDashLChain) == "review.scpt",
+                  "osascript -l consumes language name and extracts script label")
+            let euoPipefailChain: [CLIRunnerClassifier.AncestorProcess] = [
+                .init(executablePath: "/bin/bash", ucomm: "bash", arguments: ["bash", "-euo", "pipefail", "/Users/u/.gemini/config/skills/task-review/scripts/run-agy-review.sh"]),
+            ]
+            check(CLIRunnerClassifier.callerLabelFromAncestorChain(euoPipefailChain) == "task-review",
+                  "bash -euo pipefail skips option value and still extracts skill script label")
+
+            check(CLIRunnerClassifier.formatCLISourceDetail(callerLabel: "task-review", workingDirectory: "ledge-app", zh: true) == "来源：CLI · task-review（ledge-app）",
+                  "CLI source detail combines caller and repo basename in Chinese")
+
+            // 2. RunningAgentDetector: desktop DB mirrored CLI exclusion + headless runner synthesis + idle interactive non-synthesis + loadKnownTitles
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory.appendingPathComponent("aum-cli-runner-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tmp) }
+
+            let desktopDB = tmp.appendingPathComponent("desktop.db")
+            let cliDB = tmp.appendingPathComponent("cli.db")
+            @MainActor
+            func createSummaryDBWithSource(at url: URL, rows: [(String, String, String, Int, Int, String, String, String)]) {
+                var db: OpaquePointer?
+                check(sqlite3_open(url.path, &db) == SQLITE_OK, "Open summary DB \(url.lastPathComponent)")
+                let sql = """
+                CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT '',
+                    killed INTEGER NOT NULL DEFAULT 0,
+                    nesting_depth INTEGER NOT NULL DEFAULT 0,
+                    parent_conversation_id TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT '',
+                    last_modified_time TEXT NOT NULL DEFAULT ''
+                );
+                """
+                check(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK, "Create summary schema")
+                for (cid, title, status, killed, depth, parent, src, ts) in rows {
+                    let ins = "INSERT INTO conversation_summaries VALUES ('\(cid)','\(title)','\(status)',\(killed),\(depth),'\(parent)','\(src)','\(ts)');"
+                    check(sqlite3_exec(db, ins, nil, nil, nil) == SQLITE_OK, "Insert summary row \(cid)")
+                }
+                sqlite3_close(db)
+            }
+
+            let now = ISO8601DateParser.parse("2026-12-16T06:20:00Z")!
+            let rootUUID = "2e47ae9f-1111-4111-8111-111111111111"
+            let derivedUUID = "0b08aab7-2222-4222-8222-222222222222"
+            let cliUUID = "8b9b7296-3333-4333-8333-333333333333"
+
+            createSummaryDBWithSource(at: desktopDB, rows: [
+                (rootUUID, "Deep Research 规划", "CASCADE_RUN_STATUS_IDLE", 0, 0, "", "", "2026-12-16 06:15:00Z"),
+                // Mirrored CLI row in Desktop DB must NOT be counted as Desktop running agent
+                (cliUUID, "", "CASCADE_RUN_STATUS_RUNNING", 0, 0, "", "CORTEX_TRAJECTORY_SOURCE_CLI", "2026-12-16 06:19:00Z"),
+            ])
+            createSummaryDBWithSource(at: cliDB, rows: [
+                // CLI DB hasn't flipped to RUNNING yet (or is idle) while headless runner is executing
+                (cliUUID, "", "CASCADE_RUN_STATUS_IDLE", 0, 0, "", "", "2026-12-16 06:18:00Z"),
+            ])
+
+            let det = RunningAgentDetector(desktopDatabaseURLs: [desktopDB], cliDatabaseURL: cliDB)
+            let idleInteractive = ActiveCLIRunnerDescriptor(pid: 101, callerLabel: "Terminal", workingDirectory: "repo-a", isHeadlessRunner: false, startedAt: now)
+            let sumIdleOnly = det.detect(desktopProcessAlive: true, cliProcessAlive: true, cliRunners: [idleInteractive], now: now)
+            check(sumIdleOnly.desktopCount == 0 && sumIdleOnly.cliCount == 0 && sumIdleOnly.totalCount == 0,
+                  "Mirrored CLI row in desktop DB is excluded from desktopCount and idle interactive agy does not fabricate running count")
+
+            let headlessRunner = ActiveCLIRunnerDescriptor(pid: 202, callerLabel: "task-review", workingDirectory: "ledge-app", isHeadlessRunner: true, startedAt: now.addingTimeInterval(-60))
+            let sumHeadless = det.detect(desktopProcessAlive: true, cliProcessAlive: true, cliRunners: [idleInteractive, headlessRunner], now: now)
+            check(sumHeadless.desktopCount == 0 && sumHeadless.cliCount == 1 && sumHeadless.totalCount == 1
+                    && sumHeadless.cliAgents.first?.id == "cli-runner-202"
+                    && sumHeadless.cliAgents.first?.sourceLabel == "task-review"
+                    && sumHeadless.cliAgents.first?.workingDirectory == "ledge-app",
+                  "Live headless agy runner is synthesized into menu bar running count with caller and cwd when DB is not yet RUNNING")
+
+            // Once CLI DB reports RUNNING, enrich that real DB row with caller/cwd without double-counting
+            let cliDBRunning = tmp.appendingPathComponent("cli-running.db")
+            createSummaryDBWithSource(at: cliDBRunning, rows: [
+                (cliUUID, "", "CASCADE_RUN_STATUS_RUNNING", 0, 0, "", "", "2026-12-16 06:19:30Z"),
+            ])
+            let detRunning = RunningAgentDetector(desktopDatabaseURLs: [desktopDB], cliDatabaseURL: cliDBRunning)
+            let sumEnriched = detRunning.detect(desktopProcessAlive: true, cliProcessAlive: true, cliRunners: [headlessRunner], now: now)
+            check(sumEnriched.cliCount == 1
+                    && sumEnriched.cliAgents.first?.id == cliUUID
+                    && sumEnriched.cliAgents.first?.sourceLabel == "task-review"
+                    && sumEnriched.cliAgents.first?.workingDirectory == "ledge-app",
+                  "DB-reported CLI agent is enriched with live runner caller/cwd without double-counting")
+
+            // Regression (Finding 2): Interactive RUNNING DB session + newly started headless runner (not yet in DB) must yield cliCount == 2
+            let freshHeadless = ActiveCLIRunnerDescriptor(pid: 303, callerLabel: "task-review", workingDirectory: "ledge-app", isHeadlessRunner: true, startedAt: now)
+            let sumInteractiveAndHeadless = detRunning.detect(
+                desktopProcessAlive: true,
+                cliProcessAlive: true,
+                cliRunners: [idleInteractive, freshHeadless],
+                now: now
+            )
+            check(sumInteractiveAndHeadless.cliCount == 2
+                    && sumInteractiveAndHeadless.cliAgents.contains(where: { $0.id == cliUUID })
+                    && sumInteractiveAndHeadless.cliAgents.contains(where: { $0.id == "cli-runner-303" }),
+                  "Interactive RUNNING DB session must not swallow a newly started headless runner (cliCount == 2)")
+
+            // Regression (Findings 3 & 6): Multiple runners without verified conversationId must not swap or propagate mismatched/partial labels
+            let cliUUID2 = "9c9c7296-4444-4444-8444-444444444444"
+            let cliDBTwo = tmp.appendingPathComponent("cli-two.db")
+            createSummaryDBWithSource(at: cliDBTwo, rows: [
+                (cliUUID, "", "CASCADE_RUN_STATUS_RUNNING", 0, 0, "", "", "2026-12-16 06:19:40Z"),
+                (cliUUID2, "", "CASCADE_RUN_STATUS_RUNNING", 0, 0, "", "", "2026-12-16 06:19:50Z"),
+            ])
+            let detTwo = RunningAgentDetector(desktopDatabaseURLs: [desktopDB], cliDatabaseURL: cliDBTwo)
+            let unverifiedA = ActiveCLIRunnerDescriptor(pid: 401, callerLabel: "task-review", workingDirectory: "repo-a", isHeadlessRunner: true, startedAt: now.addingTimeInterval(-30))
+            let unverifiedB = ActiveCLIRunnerDescriptor(pid: 402, callerLabel: "Terminal", workingDirectory: "repo-b", isHeadlessRunner: true, startedAt: now.addingTimeInterval(-40))
+            let sumUnverifiedMismatch = detTwo.detect(desktopProcessAlive: true, cliProcessAlive: true, cliRunners: [unverifiedA, unverifiedB], now: now)
+            check(sumUnverifiedMismatch.cliCount == 2
+                    && sumUnverifiedMismatch.cliAgents.allSatisfy { $0.sourceLabel == nil && $0.workingDirectory == nil },
+                  "Unverified multi-runner mismatch must not pair labels by array index")
+
+            // Regression (Round 2 P2): process-row attribution must NOT duplicate unverified DB sessions across sibling runner rows
+            let attrUnverified = RunningAgentDetector.attributeCLIAgentsToProcesses(
+                agents: sumUnverifiedMismatch.cliAgents,
+                runners: [unverifiedA, unverifiedB]
+            )
+            check(attrUnverified.agentsByPID[401] == nil
+                    && attrUnverified.agentsByPID[402] == nil
+                    && attrUnverified.unattributedAgents.count == 2,
+                  "Multiple unverified sibling runners keep unattributed DB agents at source level instead of duplicating across rows")
+
+            let unverifiedUnknown = ActiveCLIRunnerDescriptor(pid: 403, callerLabel: nil, workingDirectory: nil, isHeadlessRunner: true, startedAt: now.addingTimeInterval(-40))
+            let sumPartialUnresolved = detTwo.detect(desktopProcessAlive: true, cliProcessAlive: true, cliRunners: [unverifiedA, unverifiedUnknown], now: now)
+            check(sumPartialUnresolved.cliCount == 2
+                    && sumPartialUnresolved.cliAgents.allSatisfy { $0.sourceLabel == nil && $0.workingDirectory == nil },
+                  "Unresolved sibling runner must block propagating another runner's label globally")
+
+            // With verified conversationIds (reverse timestamp order), each DB agent pairs to its exact runner
+            let verifiedA = ActiveCLIRunnerDescriptor(pid: 401, callerLabel: "task-review", workingDirectory: "repo-a", conversationId: cliUUID, isHeadlessRunner: true, startedAt: now.addingTimeInterval(-30))
+            let verifiedB = ActiveCLIRunnerDescriptor(pid: 402, callerLabel: "Terminal", workingDirectory: "repo-b", conversationId: cliUUID2, isHeadlessRunner: true, startedAt: now.addingTimeInterval(-40))
+            let sumVerifiedPair = detTwo.detect(desktopProcessAlive: true, cliProcessAlive: true, cliRunners: [verifiedA, verifiedB], now: now)
+            let paired1 = sumVerifiedPair.cliAgents.first(where: { $0.id == cliUUID })
+            let paired2 = sumVerifiedPair.cliAgents.first(where: { $0.id == cliUUID2 })
+            check(sumVerifiedPair.cliCount == 2
+                    && paired1?.sourceLabel == "task-review" && paired1?.workingDirectory == "repo-a"
+                    && paired2?.sourceLabel == "Terminal" && paired2?.workingDirectory == "repo-b",
+                  "Verified conversationId links pair each DB agent to its exact runner regardless of start/mod order")
+
+            let attrVerified = RunningAgentDetector.attributeCLIAgentsToProcesses(
+                agents: sumVerifiedPair.cliAgents,
+                runners: [verifiedA, verifiedB]
+            )
+            check(attrVerified.agentsByPID[401]?.map(\.id) == [cliUUID]
+                    && attrVerified.agentsByPID[402]?.map(\.id) == [cliUUID2]
+                    && attrVerified.unattributedAgents.isEmpty,
+                  "Verified conversationIds attribute each DB agent to its exact process row with zero unattributed remainder")
+
+            // Mixed: one verified runner + one synthetic cli-runner-<pid> + one unverified sibling
+            let syntheticAgent = RunningAgentInfo(id: "cli-runner-402", title: "Terminal", source: .cli, sourceId: "cli")
+            let attrMixed = RunningAgentDetector.attributeCLIAgentsToProcesses(
+                agents: [paired1!, syntheticAgent],
+                runners: [verifiedA, unverifiedB]
+            )
+            check(attrMixed.agentsByPID[401]?.map(\.id) == [cliUUID]
+                    && attrMixed.agentsByPID[402]?.map(\.id) == ["cli-runner-402"]
+                    && attrMixed.unattributedAgents.isEmpty,
+                  "Synthetic cli-runner-<pid> binds strictly to its own PID while verified DB agent binds to its verified PID")
+
+            let knownTitles = detRunning.loadKnownTitles()
+            check(knownTitles[rootUUID] == "Deep Research 规划",
+                  "loadKnownTitles returns real titles even for idle conversations")
+
+            // 3. Derived trajectory_type = 22 -> parent_references field 6 folding into parent root
+            func pbVarint(_ v: UInt64) -> Data {
+                var n = v; var out = Data()
+                while true {
+                    let b = UInt8(n & 0x7F); n >>= 7
+                    if n != 0 { out.append(b | 0x80) } else { out.append(b); break }
+                }
+                return out
+            }
+            func pbBytes(_ f: UInt64, _ payload: Data) -> Data {
+                pbVarint((f << 3) | 2) + pbVarint(UInt64(payload.count)) + payload
+            }
+            let validRefBlob = pbBytes(6, Data(rootUUID.utf8))
+            check(ConversationTelemetryReader.decodeDerivedParentCascadeId(validRefBlob) == rootUUID,
+                  "decodeDerivedParentCascadeId extracts canonical UUID from field 6")
+            check(ConversationTelemetryReader.decodeDerivedParentCascadeId(pbBytes(6, Data("not-a-uuid".utf8))) == nil,
+                  "decodeDerivedParentCascadeId rejects non-UUID bytes")
+
+            let brainDir = tmp.appendingPathComponent("brain", isDirectory: true)
+            let convsDir = tmp.appendingPathComponent("conversations", isDirectory: true)
+            try fm.createDirectory(at: brainDir.appendingPathComponent("\(derivedUUID)/.system_generated/logs", isDirectory: true), withIntermediateDirectories: true)
+            try fm.createDirectory(at: convsDir, withIntermediateDirectories: true)
+            let tLine = "{\"created_at\":\"2026-12-16T06:16:00Z\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":1000,\"cache_read_tokens\":10000,\"output_tokens\":200}\n"
+            try tLine.write(to: brainDir.appendingPathComponent("\(derivedUUID)/.system_generated/logs/transcript.jsonl"), atomically: true, encoding: .utf8)
+
+            let derivedDB = convsDir.appendingPathComponent("\(derivedUUID).db")
+            var ddb: OpaquePointer?
+            check(sqlite3_open(derivedDB.path, &ddb) == SQLITE_OK, "Create derived conv DB")
+            check(sqlite3_exec(ddb, """
+                CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER);
+                CREATE TABLE trajectory_meta (trajectory_id TEXT, cascade_id TEXT, trajectory_type INTEGER, source INTEGER);
+                CREATE TABLE parent_references (idx INTEGER PRIMARY KEY, data BLOB);
+                INSERT INTO trajectory_meta VALUES ('traj-1', '\(derivedUUID)', 22, 1);
+            """, nil, nil, nil) == SQLITE_OK, "Init derived conv DB tables")
+            var pStmt: OpaquePointer?
+            check(sqlite3_prepare_v2(ddb, "INSERT INTO parent_references (idx, data) VALUES (0, ?);", -1, &pStmt, nil) == SQLITE_OK, "Prepare parent_ref insert")
+            validRefBlob.withUnsafeBytes { raw in
+                _ = sqlite3_bind_blob(pStmt, 1, raw.baseAddress, Int32(validRefBlob.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            }
+            check(sqlite3_step(pStmt) == SQLITE_DONE, "Insert derived parent_ref")
+            sqlite3_finalize(pStmt)
+            sqlite3_close(ddb)
+
+            let idx = TranscriptIndex(sources: [TranscriptSource(brainDirectory: brainDir, conversationsDirectory: convsDir)])
+            _ = idx.refresh()
+            let derivedParents = idx.derivedParentSnapshot()
+            check(derivedParents[derivedUUID] == rootUUID,
+                  "TranscriptIndex captures derived trajectory_type=22 parent cascade ID")
+            let topoStore = ConversationTopologyStore(fileURL: tmp.appendingPathComponent("topo.json"))
+            let topo = detRunning.loadAndPersistTopology(
+                brainDirectories: [brainDir],
+                store: topoStore,
+                derivedParentByConversationId: derivedParents,
+                now: now,
+                forceFlush: true
+            )
+            check(topo[derivedUUID]?.parentConversationId == rootUUID
+                    && topo[derivedUUID]?.rootConversationId == rootUUID
+                    && topo[derivedUUID]?.nestingDepth == 1,
+                  "Derived type-22 trajectory folds under its titled root conversation in persisted topology")
+
+            // Regression (Finding 1): Existing DB row with empty parent_conversation_id must still be backfilled by derived parent,
+            // while an existing non-empty parent_conversation_id must be preserved untouched.
+            let emptyParentDerivedUUID = "1c1c1c1c-5555-4555-8555-555555555555"
+            let fixedParentUUID = "2d2d2d2d-6666-4666-8666-666666666666"
+            let existingParentChildUUID = "3e3e3e3e-7777-4777-8777-777777777777"
+            let desktopDBWithEmptyParent = tmp.appendingPathComponent("desktop-empty-parent.db")
+            createSummaryDBWithSource(at: desktopDBWithEmptyParent, rows: [
+                (rootUUID, "Deep Research 规划", "CASCADE_RUN_STATUS_IDLE", 0, 0, "", "", "2026-12-16 06:15:00Z"),
+                (fixedParentUUID, "Existing Parent", "CASCADE_RUN_STATUS_IDLE", 0, 0, "", "", "2026-12-16 06:15:00Z"),
+                (emptyParentDerivedUUID, "", "CASCADE_RUN_STATUS_IDLE", 0, 0, "", "", "2026-12-16 06:16:00Z"),
+                (existingParentChildUUID, "", "CASCADE_RUN_STATUS_IDLE", 0, 1, fixedParentUUID, "", "2026-12-16 06:16:00Z"),
+            ])
+            let detBackfill = RunningAgentDetector(desktopDatabaseURLs: [desktopDBWithEmptyParent], cliDatabaseURL: cliDB)
+            let topoStoreBackfill = ConversationTopologyStore(fileURL: tmp.appendingPathComponent("topo-backfill.json"))
+            let topoBackfill = detBackfill.loadAndPersistTopology(
+                brainDirectories: [brainDir],
+                store: topoStoreBackfill,
+                derivedParentByConversationId: [
+                    emptyParentDerivedUUID: rootUUID,
+                    existingParentChildUUID: rootUUID,
+                ],
+                now: now,
+                forceFlush: true
+            )
+            check(topoBackfill[emptyParentDerivedUUID]?.parentConversationId == rootUUID
+                    && topoBackfill[emptyParentDerivedUUID]?.rootConversationId == rootUUID
+                    && topoBackfill[emptyParentDerivedUUID]?.nestingDepth == 1,
+                  "Existing summary row with empty parent_conversation_id is backfilled from derived parent")
+            check(topoBackfill[existingParentChildUUID]?.parentConversationId == fixedParentUUID
+                    && topoBackfill[existingParentChildUUID]?.rootConversationId == fixedParentUUID,
+                  "Existing summary row with non-empty parent_conversation_id is preserved over derived parent")
         }
 
         print("Summary: \(runner.passed) assertions passed, \(runner.failed) failed.")

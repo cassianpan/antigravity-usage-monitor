@@ -19,7 +19,7 @@ This plugin provides strictly local, read-only visibility into Antigravity usage
 | Overall spend, tokens, cache hit rate, model breakdown (`5h` / `today` / `week` / `month` / `all`) | `get_usage_summary` | Pass `period` matching the requested window (`5h`, `today`, `week`, `month`, `all`). Renders an inline summary card. |
 | Current session cost, specific conversation cost, or top recent sessions | `get_session_usage` | Pass optional `conversationId` (full ID, short prefix, or title keyword) and `limit`. Renders an inline session card. |
 | Official 5h / weekly quota, reset countdown, and safe-pace line | `get_quota` | Renders an inline official quota card. |
-| Open the full interactive dashboard or side panel | `open_usage_dashboard` | Optional `period`. Can be opened with `{}` from the side pane `+` menu or left sidebar. |
+| Open the full interactive dashboard or side panel | `open_usage_dashboard` | Optional `period` and `conversationId`. Pass the current conversation ID when opening from chat so the panel pins to this conversation; side pane `+` and sidebar launches call it with `{}`. |
 
 ## Reporting Guidelines
 

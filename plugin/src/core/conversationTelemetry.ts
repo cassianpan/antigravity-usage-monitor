@@ -46,14 +46,17 @@ export interface ConversationGenMetadataRow {
 }
 
 export type ConversationDBReadResult =
-  | { kind: 'loaded'; rows: ConversationGenMetadataRow[]; signature: string }
+  | { kind: 'loaded'; rows: ConversationGenMetadataRow[]; signature: string; derivedParentId?: string }
   | { kind: 'missing'; signature: string }
   | { kind: 'transientFailure' };
 
 const MAX_PB_DEPTH = 6;
 const MAX_VARINT_BYTES = 10;
 const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+const CANONICAL_UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const SAFE_MODEL_NAME_RE = /^[A-Za-z0-9 .()_-]{1,64}$/;
+const DERIVED_TRAJECTORY_TYPE = 22;
+const DERIVED_PARENT_WANTED = new Set<number>([6]);
 
 const rawModelEnums = (catalogData as unknown as { modelEnums?: Record<string, string> }).modelEnums ?? {};
 export const KNOWN_MODEL_ENUMS = new Map<number, string>(
@@ -347,6 +350,18 @@ export function decodeGenerationRow(
 }
 
 /**
+ * Decodes the parent `cascade_id` UUID from `parent_references.data` protobuf field 6.
+ * Enforces strict canonical 36-char UUID validation matching Swift `ConversationTelemetryReader.decodeDerivedParentCascadeId`.
+ */
+export function decodeDerivedParentCascadeId(raw: Uint8Array): string | undefined {
+  const fields = decodeProtobufFields(raw, 1, DERIVED_PARENT_WANTED);
+  if (!fields) return undefined;
+  const candidate = firstUtf8(fields, 6);
+  if (!candidate || !CANONICAL_UUID_RE.test(candidate)) return undefined;
+  return candidate;
+}
+
+/**
  * Model priority tier matching Swift `ConversationTelemetryReader.modelPriorityLevel`:
  * - Level 3: concrete non-unknown, non-Orchestrator model name
  * - Level 2: Orchestrator family (bare `Orchestrator` or `Orchestrator (...)`)
@@ -617,7 +632,13 @@ export class ConversationTelemetryReader {
           if (decoded) rows.push(decoded);
         }
       }
-      return { kind: 'loaded', rows, signature: sig };
+      const derivedParentId = this.readDerivedParentId(db, conversationId);
+      return {
+        kind: 'loaded',
+        rows,
+        signature: sig,
+        ...(derivedParentId ? { derivedParentId } : {}),
+      };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (/no such table/i.test(msg)) {
@@ -632,6 +653,28 @@ export class ConversationTelemetryReader {
           // ignore close error
         }
       }
+    }
+  }
+
+  private readDerivedParentId(db: SqliteDatabaseLike, conversationId: string): string | undefined {
+    try {
+      const metaRows = db.prepare('SELECT trajectory_type FROM trajectory_meta LIMIT 1').all();
+      const rawType = metaRows[0]?.trajectory_type;
+      if (typeof rawType !== 'number' || Math.trunc(rawType) !== DERIVED_TRAJECTORY_TYPE) {
+        return undefined;
+      }
+      const refRows = db.prepare('SELECT data FROM parent_references ORDER BY idx ASC LIMIT 1').all();
+      const blob = refRows[0]?.data;
+      if (!(blob instanceof Uint8Array) || blob.length === 0) {
+        return undefined;
+      }
+      const parentId = decodeDerivedParentCascadeId(blob);
+      if (!parentId || parentId.toLowerCase() === conversationId.toLowerCase()) {
+        return undefined;
+      }
+      return parentId;
+    } catch {
+      return undefined;
     }
   }
 }

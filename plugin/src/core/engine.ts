@@ -303,6 +303,7 @@ export class UsageMonitorEngine {
   private async inspectAgentsWithTopology(
     extraSources: ResolvedExternalSource[],
     now: Date,
+    derivedParentByConversationId?: ReadonlyMap<string, string>,
   ): Promise<AgentInspectionResult> {
     const persisted = this.topologyStore.snapshot(now);
     const agentInfo = await inspectRunningAgents({
@@ -320,6 +321,7 @@ export class UsageMonitorEngine {
       now,
       cache: this.agentInspectionCache,
       persistedTopology: persisted,
+      derivedParentByConversationId,
     });
 
     const mergedNodes = this.topologyStore.mergeAndPersist(
@@ -382,7 +384,11 @@ export class UsageMonitorEngine {
       calibrationExcludedConversationIds,
     } = this.reconcileAttributionAndVisibility(scanResult, extraSources, now);
 
-    const agentInfo = await this.inspectAgentsWithTopology(extraSources, now);
+    const agentInfo = await this.inspectAgentsWithTopology(
+      extraSources,
+      now,
+      scanResult.derivedParentByConversationId,
+    );
 
     const savedFullWeekCostUSD =
       macDefaults?.savedFullWeekCostUSD ??
@@ -432,6 +438,7 @@ export class UsageMonitorEngine {
       collaborationByPeriod: agg.collaborationByPeriod,
       dailyTrend: agg.dailyTrend,
       activeSession: agg.activeSession,
+      ...(agg.activeSessionExplicit ? { activeSessionExplicit: true } : {}),
       sessions: agg.sessions,
       runningAgents: agentInfo.runningAgents,
       routingSummary: agg.routingSummary,
@@ -453,7 +460,11 @@ export class UsageMonitorEngine {
       now,
     });
     const { visibleRecords } = this.reconcileAttributionAndVisibility(scanResult, extraSources, now);
-    const agentInfo = await this.inspectAgentsWithTopology(extraSources, now);
+    const agentInfo = await this.inspectAgentsWithTopology(
+      extraSources,
+      now,
+      scanResult.derivedParentByConversationId,
+    );
 
     const rawId = options.conversationId.trim().replace(/^conversation:\/\//i, '');
     const needle = rawId.toLowerCase();

@@ -371,6 +371,7 @@ export interface DashboardPayload {
   collaborationByPeriod?: Record<PeriodKey, CollaborationModeSummaryPayload[]>;
   dailyTrend: DailyTrendPointPayload[];
   activeSession: SessionUsagePayload | null;
+  activeSessionExplicit?: boolean;
   sessions: SessionUsagePayload[];
   runningAgents: RunningAgentsPayload;
   routingSummary?: DashboardRoutingSummaryPayload;

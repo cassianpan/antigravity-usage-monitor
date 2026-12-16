@@ -415,6 +415,8 @@ export interface DashboardPayload {
   collaborationByPeriod?: Record<PeriodKey, CollaborationModeSummary[]>;
   dailyTrend: DailyTrendPoint[];
   activeSession: SessionUsageItem | null;
+  /** True only when `activeSession` was explicitly matched from a caller-provided `conversationId`. */
+  activeSessionExplicit?: boolean;
   sessions: SessionUsageItem[];
   runningAgents: RunningAgentsPayload;
   routingSummary?: DashboardRoutingSummary;

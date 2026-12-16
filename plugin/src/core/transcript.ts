@@ -389,6 +389,7 @@ interface FileCursor {
   lastFailedDbSignature: string | null;
   evidenceByKey: Map<string, TurnTelemetryEvidence>;
   evidenceHash: string;
+  derivedParentId?: string;
 }
 
 function serializeEvidenceSignature(map: ReadonlyMap<string, TurnTelemetryEvidence>): string {
@@ -429,6 +430,7 @@ export interface TranscriptScanResult {
   evidenceRevision?: number;
   sourceIdsByConversationId?: Map<string, string>;
   sourceLabelsByConversationId?: Map<string, string>;
+  derivedParentByConversationId?: Map<string, string>;
 }
 
 function shouldPreferRecords(
@@ -841,6 +843,7 @@ export class TranscriptIndex {
         anyChanged: boolean;
         evidenceByKey: Map<string, TurnTelemetryEvidence>;
         switchSignalsByKey: Map<string, TurnSwitchSignal>;
+        derivedParentId?: string;
       }
     >();
     const winnerOrder: string[] = [];
@@ -861,9 +864,13 @@ export class TranscriptIndex {
             anyChanged: combinedChanged,
             evidenceByKey: cursor.evidenceByKey,
             switchSignalsByKey: cursor.switchSignalsByKey,
+            ...(cursor.derivedParentId ? { derivedParentId: cursor.derivedParentId } : {}),
           });
         } else {
           existing.anyChanged = combinedChanged;
+          if (!existing.derivedParentId && cursor.derivedParentId) {
+            existing.derivedParentId = cursor.derivedParentId;
+          }
         }
       } else {
         winnerByConversation.set(item.conversationId, {
@@ -874,6 +881,7 @@ export class TranscriptIndex {
           anyChanged: isChanged,
           evidenceByKey: cursor.evidenceByKey,
           switchSignalsByKey: cursor.switchSignalsByKey,
+          ...(cursor.derivedParentId ? { derivedParentId: cursor.derivedParentId } : {}),
         });
         winnerOrder.push(item.conversationId);
       }
@@ -887,6 +895,7 @@ export class TranscriptIndex {
     const switchSignalsByConversationId = new Map<string, Map<string, TurnSwitchSignal>>();
     const sourceIdsByConversationId = new Map<string, string>();
     const sourceLabelsByConversationId = new Map<string, string>();
+    const derivedParentByConversationId = new Map<string, string>();
 
     for (const cid of winnerOrder) {
       const winner = winnerByConversation.get(cid);
@@ -902,6 +911,9 @@ export class TranscriptIndex {
       sourceIdsByConversationId.set(cid, winner.sourceId);
       if (winner.sourceLabel) {
         sourceLabelsByConversationId.set(cid, winner.sourceLabel);
+      }
+      if (winner.derivedParentId) {
+        derivedParentByConversationId.set(cid, winner.derivedParentId);
       }
       if (winner.anyChanged) {
         changedByConversation[cid] = winner.records;
@@ -924,6 +936,7 @@ export class TranscriptIndex {
         evidenceRevision: this.evidenceRevision,
         sourceIdsByConversationId,
         sourceLabelsByConversationId,
+        derivedParentByConversationId,
       };
     }
 
@@ -936,6 +949,7 @@ export class TranscriptIndex {
       evidenceRevision: this.evidenceRevision,
       sourceIdsByConversationId,
       sourceLabelsByConversationId,
+      derivedParentByConversationId,
     };
   }
 
@@ -1074,6 +1088,11 @@ export class TranscriptIndex {
     cursor.dbSignature = res.signature;
     cursor.dbFailureCount = 0;
     cursor.lastFailedDbSignature = null;
+    if (res.kind === 'loaded') {
+      cursor.derivedParentId = res.derivedParentId;
+    } else {
+      cursor.derivedParentId = undefined;
+    }
     if (res.kind === 'missing' || res.rows.length === 0) {
       if (cursor.evidenceByKey.size > 0) {
         cursor.evidenceByKey = new Map();

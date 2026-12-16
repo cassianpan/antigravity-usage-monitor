@@ -490,11 +490,13 @@ final class UsageMonitorStore {
                     brainDirectories: index.brainDirectories,
                     additionalDatabaseURLs: externalDBURLs,
                     store: topoStore,
+                    derivedParentByConversationId: index.derivedParentSnapshot(),
                     now: now
                 )
                 let procs = ProcessMonitor.detectRunningProcesses(excluding: selfPid)
                 let desktopAlive = procs.contains { $0.name == "Antigravity" }
                 let cliAlive = procs.contains { $0.name == "agy CLI" && $0.isolatedDataRoot == nil }
+                let cliRunners = Self.cliRunnerDescriptors(from: procs)
                 let externalSpecs: [ExternalAgentDatabaseSpec] = enabledExternal.map { entry in
                     let alive = procs.contains { $0.kind == "CLI" && $0.isolatedDataRoot == entry.rootPath }
                     return ExternalAgentDatabaseSpec(
@@ -508,11 +510,14 @@ final class UsageMonitorStore {
                     desktopProcessAlive: desktopAlive,
                     cliProcessAlive: cliAlive,
                     externalSources: externalSpecs,
+                    cliRunners: cliRunners,
                     now: now
                 )
-                var conversationTitles: [String: String] = [:]
+                var conversationTitles = agentDetector.loadKnownTitles(additionalDatabaseURLs: externalDBURLs)
                 for agent in agents.allAgents where !agent.title.isEmpty {
-                    conversationTitles[agent.id] = agent.title
+                    if conversationTitles[agent.id] == nil {
+                        conversationTitles[agent.id] = agent.title
+                    }
                 }
                 let local = agg.aggregate(
                     records: scan.records,
@@ -1413,7 +1418,7 @@ final class UsageMonitorStore {
         let detector = runningAgentDetector
         let sourceStore = externalSourceStore
         let previousSig = lastAgentDBSignature
-        let periodicLiveness = runningAgents.totalCount > 0 && (agentPollTick % 5 == 0)
+        let periodicLiveness = (agentPollTick % 2 == 0)
         let now = Date()
         let shouldDiscoverProcesses = now.timeIntervalSince(lastProcessDiscoveryAt) >= 15.0
         if shouldDiscoverProcesses {
@@ -1442,6 +1447,7 @@ final class UsageMonitorStore {
                 let procs = ProcessMonitor.detectRunningProcesses(excluding: selfPid)
                 let desktopAlive = procs.contains { $0.name == "Antigravity" }
                 let cliAlive = procs.contains { $0.name == "agy CLI" && $0.isolatedDataRoot == nil }
+                let cliRunners = Self.cliRunnerDescriptors(from: procs)
                 let externalSpecs: [ExternalAgentDatabaseSpec] = enabledExternal.map { entry in
                     let alive = procs.contains { $0.kind == "CLI" && $0.isolatedDataRoot == entry.rootPath }
                     return ExternalAgentDatabaseSpec(
@@ -1455,6 +1461,7 @@ final class UsageMonitorStore {
                     desktopProcessAlive: desktopAlive,
                     cliProcessAlive: cliAlive,
                     externalSources: externalSpecs,
+                    cliRunners: cliRunners,
                     now: now
                 )
 
@@ -1505,6 +1512,24 @@ final class UsageMonitorStore {
     }
 
     // MARK: - External Scan Sources Management
+
+    private nonisolated static func cliRunnerDescriptors(from procs: [RunningProcessInfo]) -> [ActiveCLIRunnerDescriptor] {
+        procs.compactMap { proc in
+            guard proc.kind == "CLI" else { return nil }
+            let startedAt: Date? = proc.startSec > 0
+                ? Date(timeIntervalSince1970: Double(proc.startSec) + Double(proc.startUsec) / 1_000_000.0)
+                : nil
+            return ActiveCLIRunnerDescriptor(
+                pid: proc.id,
+                isolatedDataRoot: proc.isolatedDataRoot,
+                callerLabel: proc.isolatedSourceLabel ?? proc.callerLabel,
+                workingDirectory: proc.detail,
+                conversationId: proc.conversationId,
+                isHeadlessRunner: proc.isHeadlessRunner,
+                startedAt: startedAt
+            )
+        }
+    }
 
     private nonisolated static func registerDiscoveredSourcesFromProcsAndKnownPaths(
         procs: [RunningProcessInfo],

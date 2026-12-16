@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { CollaborationMode, RunningAgentsPayload, SessionSource } from '../shared/types.ts';
@@ -443,8 +444,600 @@ interface RawSummaryRow {
   nestingDepth: number;
   parentId: string;
   agentName: string;
+  rawSource: string;
   lastModifiedMs: number | null;
   lastModifiedPrecise: PreciseTimestamp | null;
+}
+
+const CLI_SCRIPT_RUNTIMES = new Set([
+  'sh',
+  'bash',
+  'zsh',
+  'dash',
+  'ksh',
+  'fish',
+  'node',
+  'nodejs',
+  'bun',
+  'deno',
+  'tsx',
+  'ts-node',
+  'python',
+  'python3',
+  'ruby',
+  'perl',
+  'osascript',
+]);
+
+const CLI_WRAPPER_BINARIES = new Set([
+  'sh',
+  'bash',
+  'zsh',
+  'dash',
+  'ksh',
+  'fish',
+  'login',
+  'tmux',
+  'screen',
+  'env',
+  'nohup',
+  'nice',
+  'caffeinate',
+  'timeout',
+  'gtimeout',
+  'script',
+  'sudo',
+  'su',
+  'launchd',
+  'xargs',
+  'parallel',
+  'watch',
+  'entr',
+]);
+
+const CLI_SCRIPT_EXT_RE = /\.(sh|bash|zsh|mjs|cjs|js|ts|mts|cts|py|rb|pl|command|scpt)$/i;
+const CLI_APP_ALIASES: Record<string, string> = {
+  'visual studio code': 'VS Code',
+  'visual studio code - insiders': 'VS Code Insiders',
+  iterm2: 'iTerm2',
+  iterm: 'iTerm2',
+  terminal: 'Terminal',
+  ghostty: 'Ghostty',
+  warp: 'Warp',
+  cursor: 'Cursor',
+  zed: 'Zed',
+  wezterm: 'WezTerm',
+  'wezterm-gui': 'WezTerm',
+  alacritty: 'Alacritty',
+  kitty: 'kitty',
+  antigravity: 'Antigravity',
+  windsurf: 'Windsurf',
+  cmux: 'cmux',
+  't3 code': 'T3 Code',
+};
+
+function sanitizeCallerLabel(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 40) return null;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return null;
+  }
+  return trimmed;
+}
+
+export function parseCLICallerLabelFromScriptPath(rawPath: string): string | null {
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.length > 1024) return null;
+  const parts = trimmed.replace(/\\/g, '/').split('/').filter(Boolean);
+  if (parts.length === 0) return null;
+  for (let i = 0; i < parts.length - 2; i += 1) {
+    if (parts[i]!.toLowerCase() === 'skills') {
+      const safe = sanitizeCallerLabel(parts[i + 1]!);
+      if (safe) return safe;
+    }
+  }
+  return sanitizeCallerLabel(parts[parts.length - 1]!);
+}
+
+const CLI_SHELL_RUNTIMES = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish']);
+const CLI_JS_RUNTIMES = new Set(['node', 'nodejs', 'bun', 'deno', 'tsx', 'ts-node']);
+const SAFE_SHELL_SHORT_FLAGS = new Set(['e', 'u', 'x', 'f', 'n', 'v', 'l', 'i', 'a', 'h', 'B', 'E', 'H', 'T', 'p']);
+const SAFE_SHELL_LONG_FLAGS = new Set(['--noprofile', '--norc', '--login', '--posix', '--verbose', '--no-rcs']);
+const SAFE_PYTHON_SHORT_FLAGS = new Set(['u', 'B', 'E', 'I', 'O', 'P', 'S', 's', 'v', 'q', 'b', 'd', 'i', 'x']);
+const SAFE_PYTHON_VALUE_FLAGS = new Set(['-W', '-X', '--check-hash-based-pycs']);
+const SAFE_JS_ZERO_ARG_FLAGS = new Set([
+  '--experimental-strip-types',
+  '--enable-source-maps',
+  '--no-warnings',
+  '--watch',
+  '--smol',
+  '--allow-all',
+  '-A',
+  '--no-check',
+  '--transpile-only',
+  '--esm',
+]);
+const SAFE_JS_VALUE_FLAGS = new Set([
+  '-r',
+  '--require',
+  '--import',
+  '--loader',
+  '-C',
+  '--conditions',
+  '--env-file',
+  '--preload',
+  '--config',
+]);
+const SAFE_RUBY_SHORT_FLAGS = new Set(['w', 'v', 'd', 'l', 'n', 'p', 'a', 's', 'S', 'W']);
+const SAFE_RUBY_VALUE_FLAGS = new Set(['-I', '-r', '-C']);
+const SAFE_PERL_SHORT_FLAGS = new Set(['w', 'W', 't', 'T', 'l', 'n', 'p', 'a', 's', 'S', 'v']);
+const SAFE_PERL_VALUE_FLAGS = new Set(['-I', '-M', '-m']);
+const SAFE_OSASCRIPT_VALUE_FLAGS = new Set(['-l', '-s']);
+const CLI_KNOWN_TOOL_BINARIES = new Set([
+  'codex',
+  'claude',
+  'paseo',
+  'make',
+  'npm',
+  'pnpm',
+  'yarn',
+  'cargo',
+  'go',
+  'uv',
+  'just',
+]);
+const CLI_SCRIPT_EXT_BOUNDARY_RE =
+  /\.(?:sh|bash|zsh|mjs|cjs|js|ts|mts|cts|py|rb|pl|command|scpt)(?=\s|$)/i;
+
+interface ParsedProcessCommand {
+  executable: string;
+  bin: string;
+  rest: string;
+  ambiguous: boolean;
+}
+
+function normalizeBinaryBasename(rawExec: string): string {
+  const base = path.basename(rawExec.replace(/\\/g, '/')).toLowerCase();
+  return base.replace(/^-+/, '');
+}
+
+function isKnownProcessBinary(bin: string): boolean {
+  return (
+    bin === 'agy' ||
+    CLI_SCRIPT_RUNTIMES.has(bin) ||
+    bin.startsWith('python3.') ||
+    CLI_WRAPPER_BINARIES.has(bin) ||
+    CLI_KNOWN_TOOL_BINARIES.has(bin) ||
+    Object.prototype.hasOwnProperty.call(CLI_APP_ALIASES, bin)
+  );
+}
+
+function parseCommandWithOptionalComm(argsStr: string, comm?: string): ParsedProcessCommand {
+  const trimmed = argsStr.trim();
+  if (!trimmed) return { executable: '', bin: '', rest: '', ambiguous: false };
+
+  // 1. Kernel-verified `comm` (macOS full executable path with spaces preserved, or Linux basename).
+  if (comm) {
+    const cleanComm = comm.trim();
+    if (cleanComm) {
+      if (trimmed === cleanComm) {
+        return { executable: cleanComm, bin: normalizeBinaryBasename(cleanComm), rest: '', ambiguous: false };
+      }
+      if (trimmed.startsWith(cleanComm) && /\s/.test(trimmed[cleanComm.length] ?? '')) {
+        return {
+          executable: cleanComm,
+          bin: normalizeBinaryBasename(cleanComm),
+          rest: trimmed.slice(cleanComm.length).trimStart(),
+          ambiguous: false,
+        };
+      }
+      // Linux 15-char `comm` or symlink/login-shell mismatch: match `/<commBase>` prefix if present before flags/second abs path.
+      const commBin = normalizeBinaryBasename(cleanComm);
+      if (commBin && trimmed.startsWith('/')) {
+        const escaped = commBin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const re = new RegExp(`^(/[^\\n]*?/${escaped})(?=\\s|$)`, 'i');
+        const m = re.exec(trimmed);
+        if (m?.[1] && !/\s+\//.test(m[1]) && !/\s+--?[a-zA-Z0-9]/.test(m[1])) {
+          return {
+            executable: m[1],
+            bin: commBin,
+            rest: trimmed.slice(m[1].length).trimStart(),
+            ambiguous: false,
+          };
+        }
+      }
+      // Fall back to `args` split while preserving kernel-verified `commBin` / `.app` identity.
+      // Never feed a truncated/ambiguous `rest` into script extraction.
+      const fallback = splitExecutableAndRest(trimmed);
+      return {
+        executable: cleanComm.includes('/') ? cleanComm : fallback.executable,
+        bin: commBin || fallback.bin,
+        rest: fallback.ambiguous ? '' : fallback.rest,
+        ambiguous: false,
+      };
+    }
+  }
+
+  return splitExecutableAndRest(trimmed);
+}
+
+function splitExecutableAndRest(argsStr: string): ParsedProcessCommand {
+  const trimmed = argsStr.trim();
+  if (!trimmed) return { executable: '', bin: '', rest: '', ambiguous: false };
+  const firstChar = trimmed[0];
+  if (firstChar === '"' || firstChar === "'") {
+    const closeIdx = trimmed.indexOf(firstChar, 1);
+    if (closeIdx > 1) {
+      const executable = trimmed.slice(1, closeIdx);
+      return {
+        executable,
+        bin: normalizeBinaryBasename(executable),
+        rest: trimmed.slice(closeIdx + 1).trimStart(),
+        ambiguous: false,
+      };
+    }
+  }
+  // Preserve spaces inside macOS `.app` bundle executable paths (e.g. `/Applications/Visual Studio Code.app/Contents/MacOS/Electron`).
+  const appExecMatch = trimmed.match(/^(\/(?:[^\s/\n]+\/)*[^/\n]+\.app\/(?:[^\s/\n]+\/)*[^\s/\n]+)(?=\s|$)/);
+  if (appExecMatch?.[1]) {
+    const executable = appExecMatch[1];
+    return {
+      executable,
+      bin: normalizeBinaryBasename(executable),
+      rest: trimmed.slice(executable.length).trimStart(),
+      ambiguous: false,
+    };
+  }
+  const spaceIdx = trimmed.search(/\s/);
+  if (spaceIdx === -1) {
+    return { executable: trimmed, bin: normalizeBinaryBasename(trimmed), rest: '', ambiguous: false };
+  }
+  const firstTok = trimmed.slice(0, spaceIdx);
+  const rest = trimmed.slice(spaceIdx).trimStart();
+  const firstBin = normalizeBinaryBasename(firstTok);
+
+  // Detect space-containing non-`.app` `.../agy` installs BEFORE checking `isKnownProcessBinary(firstBin)`,
+  // so paths whose first segment happens to match a known binary name (e.g. `/Users/u/node tools/bin/agy -p ...`)
+  // are still recognized as `agy` processes even without kernel `comm`.
+  if (trimmed.startsWith('/') && firstBin !== 'agy') {
+    const agyExecMatch = trimmed.match(/^(\/[^\n]*?\/agy)(?=\s|$)/i);
+    if (agyExecMatch?.[1] && !/\s+\//.test(agyExecMatch[1]) && !/\s+--?[a-zA-Z0-9]/.test(agyExecMatch[1])) {
+      return {
+        executable: agyExecMatch[1],
+        bin: 'agy',
+        rest: trimmed.slice(agyExecMatch[1].length).trimStart(),
+        ambiguous: false,
+      };
+    }
+  }
+
+  if (isKnownProcessBinary(firstBin)) {
+    return { executable: firstTok, bin: firstBin, rest, ambiguous: false };
+  }
+
+  // Without kernel `comm`, an unknown absolute executable path followed by non-flag tokens has an ambiguous
+  // whitespace boundary (e.g. `/Users/u/Library/Application Support/node/bin/node ...`). Mark ambiguous instead of truncating.
+  if (firstTok.startsWith('/') && rest && !rest.startsWith('-') && !rest.startsWith('+')) {
+    return { executable: firstTok, bin: firstBin, rest, ambiguous: true };
+  }
+
+  return { executable: firstTok, bin: firstBin, rest, ambiguous: false };
+}
+
+function readNextToken(str: string, start: number): { token: string; quoted: boolean; nextPos: number } | null {
+  let pos = start;
+  while (pos < str.length && /\s/.test(str[pos]!)) pos += 1;
+  if (pos >= str.length) return null;
+  const ch = str[pos]!;
+  if (ch === '"' || ch === "'") {
+    const closeIdx = str.indexOf(ch, pos + 1);
+    if (closeIdx > pos) {
+      return {
+        token: str.slice(pos + 1, closeIdx),
+        quoted: true,
+        nextPos: closeIdx + 1,
+      };
+    }
+  }
+  let end = pos;
+  while (end < str.length && !/\s/.test(str[end]!)) end += 1;
+  return {
+    token: str.slice(pos, end),
+    quoted: false,
+    nextPos: end,
+  };
+}
+
+function isSafeScriptFilenameComponent(candidate: string): boolean {
+  const base = path.basename(candidate.replace(/\\/g, '/'));
+  if (!base || base.startsWith('.')) return false;
+  if (/\s-/.test(base) || /[;|&$`"'<>]/.test(base)) return false;
+  return true;
+}
+
+function allCharsIn(str: string, allowed: ReadonlySet<string>): boolean {
+  if (!str) return false;
+  for (let i = 0; i < str.length; i += 1) {
+    if (!allowed.has(str[i]!)) return false;
+  }
+  return true;
+}
+
+/**
+ * Closed-world allowlist of harmless leading flags before a script path.
+ * Returns `1` (zero-arg flag), `2` (value-taking flag), or `null` (fail-closed: abort script extraction).
+ */
+function allowedFlagAdvance(tok: string, runtime: string): 1 | 2 | null {
+  if (tok.length < 2) return null;
+
+  if (CLI_SHELL_RUNTIMES.has(runtime)) {
+    if (SAFE_SHELL_LONG_FLAGS.has(tok)) return 1;
+    if (!(tok.startsWith('-') || tok.startsWith('+')) || tok.startsWith('--')) return null;
+    const body = tok.slice(1);
+    if (allCharsIn(body, SAFE_SHELL_SHORT_FLAGS)) return 1;
+    const last = body[body.length - 1];
+    if ((last === 'o' || last === 'O') && (body.length === 1 || allCharsIn(body.slice(0, -1), SAFE_SHELL_SHORT_FLAGS))) {
+      return 2;
+    }
+    return null;
+  }
+
+  if (runtime === 'python' || runtime === 'python3' || runtime.startsWith('python3.')) {
+    if (SAFE_PYTHON_VALUE_FLAGS.has(tok)) return 2;
+    if (tok.startsWith('--check-hash-based-pycs=')) return 1;
+    if (!tok.startsWith('-') || tok.startsWith('--')) return null;
+    if (allCharsIn(tok.slice(1), SAFE_PYTHON_SHORT_FLAGS)) return 1;
+    return null;
+  }
+
+  if (CLI_JS_RUNTIMES.has(runtime)) {
+    if (SAFE_JS_ZERO_ARG_FLAGS.has(tok)) return 1;
+    if (SAFE_JS_VALUE_FLAGS.has(tok)) return 2;
+    if (tok.startsWith('--')) {
+      const eqIdx = tok.indexOf('=');
+      if (eqIdx > 2 && SAFE_JS_VALUE_FLAGS.has(tok.slice(0, eqIdx))) return 1;
+    }
+    return null;
+  }
+
+  if (runtime === 'ruby') {
+    if (SAFE_RUBY_VALUE_FLAGS.has(tok)) return 2;
+    if (!tok.startsWith('-') || tok.startsWith('--')) return null;
+    if (allCharsIn(tok.slice(1), SAFE_RUBY_SHORT_FLAGS)) return 1;
+    return null;
+  }
+
+  if (runtime === 'perl') {
+    if (SAFE_PERL_VALUE_FLAGS.has(tok)) return 2;
+    if (!tok.startsWith('-') || tok.startsWith('--')) return null;
+    if (allCharsIn(tok.slice(1), SAFE_PERL_SHORT_FLAGS)) return 1;
+    return null;
+  }
+
+  if (runtime === 'osascript') {
+    if (SAFE_OSASCRIPT_VALUE_FLAGS.has(tok)) return 2;
+    return null;
+  }
+
+  return null;
+}
+
+function extractScriptFromTail(tail: string): string | null {
+  const trimmed = tail.trim();
+  if (!trimmed) return null;
+
+  // 1. Quoted path preserves spaces directly.
+  if (trimmed[0] === '"' || trimmed[0] === "'") {
+    const first = readNextToken(trimmed, 0);
+    if (!first) return null;
+    if (
+      (CLI_SCRIPT_EXT_RE.test(first.token) || (first.token.includes('/') && !/^https?:\/\//i.test(first.token))) &&
+      isSafeScriptFilenameComponent(first.token)
+    ) {
+      return first.token;
+    }
+    return null;
+  }
+
+  const first = readNextToken(trimmed, 0);
+  if (!first) return null;
+  const firstTok = first.token;
+
+  // 2. Standard single-token script path with known extension (no spaces in path).
+  if (CLI_SCRIPT_EXT_RE.test(firstTok) && !/^https?:\/\//i.test(firstTok) && isSafeScriptFilenameComponent(firstTok)) {
+    return firstTok;
+  }
+
+  // 3. Space-containing script path up to the first known script extension boundary
+  //    (e.g. `/Users/u/Library/Application Support/skills/task-review/scripts/run.sh --flag`).
+  //    Reject if a flag (`--foo`/`-x`) or a second absolute path (` /...`) appears before the extension.
+  const extMatch = CLI_SCRIPT_EXT_BOUNDARY_RE.exec(trimmed);
+  if (extMatch && typeof extMatch.index === 'number') {
+    const candidate = trimmed.slice(0, extMatch.index + extMatch[0].length);
+    if (
+      !/^https?:\/\//i.test(candidate) &&
+      !/\s+\//.test(candidate) &&
+      !/\s+--?[a-zA-Z0-9]/.test(candidate) &&
+      isSafeScriptFilenameComponent(candidate)
+    ) {
+      return candidate;
+    }
+  }
+
+  // 4. Extensionless path: accept ONLY when unambiguously delimited (end of line or followed by a flag),
+  //    so space-containing extensionless paths like `/Users/u/Library/Application Support/runner` return null
+  //    instead of fabricating `"Application"`.
+  if (firstTok.includes('/') && !/^https?:\/\//i.test(firstTok) && isSafeScriptFilenameComponent(firstTok)) {
+    const restAfterFirst = trimmed.slice(first.nextPos).trimStart();
+    if (!restAfterFirst || restAfterFirst.startsWith('-')) {
+      return firstTok;
+    }
+  }
+  return null;
+}
+
+function extractScriptFromRest(rest: string, runtime: string): string | null {
+  if (!rest) return null;
+
+  let pos = 0;
+  while (pos < rest.length) {
+    while (pos < rest.length && /\s/.test(rest[pos]!)) pos += 1;
+    if (pos >= rest.length) return null;
+    if (rest[pos] === '"' || rest[pos] === "'") {
+      return extractScriptFromTail(rest.slice(pos));
+    }
+    const next = readNextToken(rest, pos);
+    if (!next) return null;
+    const tok = next.token;
+    if (tok === '--') {
+      return extractScriptFromTail(rest.slice(next.nextPos));
+    }
+    if (tok.startsWith('-') || tok.startsWith('+')) {
+      const advance = allowedFlagAdvance(tok, runtime);
+      if (advance === null) return null;
+      pos = next.nextPos;
+      if (advance === 2) {
+        const val = readNextToken(rest, pos);
+        pos = val ? val.nextPos : rest.length;
+      }
+      continue;
+    }
+    return extractScriptFromTail(rest.slice(pos));
+  }
+  return null;
+}
+
+function extractAppBundleLabel(execOrArgs: string): string | null {
+  const normalized = execOrArgs.replace(/\\/g, '/');
+  const match = normalized.match(/(?:^|\/)([^/\n]+?)\.app(?:\/|$)/i);
+  if (!match?.[1]) return null;
+  const safe = sanitizeCallerLabel(match[1]);
+  if (!safe) return null;
+  return CLI_APP_ALIASES[safe.toLowerCase()] ?? safe;
+}
+
+/**
+ * Parses `ps -axo pid=,ppid=,args=` output (and optional kernel-verified `ps -axo pid=,ppid=,comm=` output)
+ * to resolve a privacy-safe caller label (e.g. `task-review`, `Terminal`, `Antigravity`)
+ * for active default `agy` CLI processes (ignoring `agy-silent-sync-` probes and isolated `--gemini-dir`/`--app-data-dir` runs).
+ * Returns a shared caller label only when EVERY live default `agy` CLI process resolves unambiguously to the same non-empty label.
+ */
+export function parseCLICallerLabelFromPsOutput(psOutput: string, commOutput?: string): string | null {
+  const commByPid = new Map<number, string>();
+  if (commOutput) {
+    for (const rawLine of commOutput.split(/\r?\n/)) {
+      const m = rawLine.match(/^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/);
+      if (!m) continue;
+      const pid = Number.parseInt(m[1]!, 10);
+      if (Number.isFinite(pid)) {
+        commByPid.set(pid, m[3]!);
+      }
+    }
+  }
+
+  const procByPid = new Map<number, { ppid: number; args: string; parsed: ParsedProcessCommand }>();
+  const agyPids: number[] = [];
+
+  for (const rawLine of psOutput.split(/\r?\n/)) {
+    const m = rawLine.match(/^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/);
+    if (!m) continue;
+    const pid = Number.parseInt(m[1]!, 10);
+    const ppid = Number.parseInt(m[2]!, 10);
+    const args = m[3]!;
+    if (!Number.isFinite(pid) || !Number.isFinite(ppid)) continue;
+    const parsed = parseCommandWithOptionalComm(args, commByPid.get(pid));
+    procByPid.set(pid, { ppid, args, parsed });
+
+    if (parsed.bin !== 'agy') continue;
+    if (args.includes('agy-silent-sync-')) continue;
+    if (/(?:^|\s)--(?:gemini[-_]dir|app[-_]data[-_]dir)(?:=|\s)/.test(args)) continue;
+    agyPids.push(pid);
+  }
+
+  if (agyPids.length === 0) return null;
+
+  const labels = new Set<string>();
+  for (const agyPid of agyPids) {
+    let cursor = procByPid.get(agyPid)?.ppid ?? 0;
+    const visited = new Set<number>([agyPid]);
+    let resolved: string | null = null;
+    for (let hop = 0; hop < 8 && cursor > 1; hop += 1) {
+      if (visited.has(cursor)) break;
+      visited.add(cursor);
+      const proc = procByPid.get(cursor);
+      if (!proc) break;
+      const { executable, bin, rest, ambiguous } = proc.parsed;
+
+      // Without verified `comm`, never guess or truncate an ambiguous space-containing executable path.
+      if (ambiguous) {
+        resolved = null;
+        break;
+      }
+
+      if (CLI_SCRIPT_RUNTIMES.has(bin) || bin.startsWith('python3.')) {
+        const script = extractScriptFromRest(rest, bin);
+        if (script) {
+          const label = parseCLICallerLabelFromScriptPath(script);
+          if (label) {
+            resolved = label;
+            break;
+          }
+        }
+        cursor = proc.ppid;
+        continue;
+      }
+
+      if (CLI_WRAPPER_BINARIES.has(bin)) {
+        cursor = proc.ppid;
+        continue;
+      }
+
+      const appLabel = extractAppBundleLabel(executable);
+      if (appLabel) {
+        resolved = appLabel;
+        break;
+      }
+
+      const safeBin = sanitizeCallerLabel(bin);
+      if (safeBin) {
+        resolved = CLI_APP_ALIASES[safeBin.toLowerCase()] ?? safeBin;
+        break;
+      }
+      cursor = proc.ppid;
+    }
+    // Every live default `agy` process must resolve cleanly; otherwise attribution across processes is ambiguous.
+    if (!resolved) return null;
+    labels.add(resolved);
+  }
+
+  return labels.size === 1 ? Array.from(labels)[0]! : null;
+}
+
+function detectLiveCLICallerLabel(): string | null {
+  if (process.platform === 'win32') return null;
+  try {
+    const argsOut = execFileSync('/bin/ps', ['-axo', 'pid=,ppid=,args='], {
+      encoding: 'utf8',
+      timeout: 300,
+      maxBuffer: 2 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    let commOut: string | undefined;
+    try {
+      commOut = execFileSync('/bin/ps', ['-axo', 'pid=,ppid=,comm='], {
+        encoding: 'utf8',
+        timeout: 300,
+        maxBuffer: 2 * 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+    } catch {
+      commOut = undefined;
+    }
+    return parseCLICallerLabelFromPsOutput(argsOut, commOut);
+  } catch {
+    return null;
+  }
 }
 
 interface CachedDbRows {
@@ -515,7 +1108,7 @@ function readRawRowsFromDatabase(
 ): RawDbReadResult {
   let db: SqliteDatabaseLike | null = null;
   try {
-    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 200 });
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 500 });
     const infoRows = db.prepare('PRAGMA table_info(conversation_summaries)').all();
     const colNames = new Set(
       infoRows
@@ -530,9 +1123,19 @@ function readRawRowsFromDatabase(
       return { status: 'unavailable' };
     }
     const hasAgentName = colNames.has('agent_name');
-    const selectCols = hasAgentName
-      ? 'conversation_id, title, status, killed, nesting_depth, parent_conversation_id, agent_name, last_modified_time'
-      : 'conversation_id, title, status, killed, nesting_depth, parent_conversation_id, last_modified_time';
+    const hasSource = colNames.has('source');
+    const selectParts = [
+      'conversation_id',
+      'title',
+      'status',
+      'killed',
+      'nesting_depth',
+      'parent_conversation_id',
+      ...(hasAgentName ? ['agent_name'] : []),
+      ...(hasSource ? ['source'] : []),
+      'last_modified_time',
+    ];
+    const selectCols = selectParts.join(', ');
 
     const rawRows = db
       .prepare(
@@ -558,6 +1161,7 @@ function readRawRowsFromDatabase(
             : 0,
         parentId: typeof r.parent_conversation_id === 'string' ? r.parent_conversation_id.trim() : '',
         agentName: typeof r.agent_name === 'string' ? r.agent_name.trim() : '',
+        rawSource: typeof r.source === 'string' ? r.source.trim() : '',
         lastModifiedMs: ts?.ms ?? null,
         lastModifiedPrecise: ts,
       });
@@ -649,11 +1253,13 @@ function reconcileDuplicateRawRows(perDbRows: RawSummaryRow[][]): RawSummaryRow[
         byId.set(row.id, {
           ...row,
           title: row.title || existing.title,
+          rawSource: row.rawSource || existing.rawSource,
         });
       } else if (!existing.title && row.title) {
         byId.set(row.id, {
           ...existing,
           title: row.title,
+          rawSource: existing.rawSource || row.rawSource,
         });
       }
     }
@@ -667,8 +1273,12 @@ function summarizeSourceRows(
   source: SessionSource,
   sourceLabel?: string,
 ): { runningTopLevelIds: Set<string>; metaById: Map<string, ConversationMeta> } {
+  const isMirroredCLI = (r: RawSummaryRow): boolean =>
+    source === 'desktop' && r.rawSource === 'CORTEX_TRAJECTORY_SOURCE_CLI';
+
   const activeRunningRows = rows.filter(
     (r) =>
+      !isMirroredCLI(r) &&
       r.status === 'CASCADE_RUN_STATUS_RUNNING' &&
       r.killed === 0 &&
       r.lastModifiedMs !== null &&
@@ -700,12 +1310,15 @@ function summarizeSourceRows(
 
   const metaById = new Map<string, ConversationMeta>();
   for (const r of rows) {
-    const isRunning = topLevelIds.has(r.id);
+    const mirrored = isMirroredCLI(r);
+    const effectiveSource: SessionSource = mirrored ? 'cli' : source;
+    const isRunning = !mirrored && topLevelIds.has(r.id);
+    // Keep raw empty string when DB title is absent so cross-source merge & snapshot title fallbacks work cleanly.
     metaById.set(r.id, {
       conversationId: r.id,
-      title: r.title || r.id.slice(0, 8),
-      source,
-      ...(sourceLabel ? { sourceLabel } : {}),
+      title: r.title,
+      source: effectiveSource,
+      ...(sourceLabel && !mirrored ? { sourceLabel } : {}),
       isRunning,
       subagentCount: subagentCountByTopId.get(r.id) ?? 0,
       lastModifiedMs: r.lastModifiedMs,
@@ -734,6 +1347,8 @@ export async function inspectRunningAgents(options: {
   sqliteLoader?: () => Promise<SqliteModuleLike | null>;
   cache?: AgentInspectionCache;
   persistedTopology?: Record<string, PersistedTopologyEntry>;
+  derivedParentByConversationId?: ReadonlyMap<string, string>;
+  cliCallerDetector?: () => string | null;
 }): Promise<AgentInspectionResult> {
   const persistedTopology = options.persistedTopology ?? {};
   const brainDirs = Array.from(
@@ -818,9 +1433,17 @@ export async function inspectRunningAgents(options: {
           conversationsById.set(id, {
             ...meta,
             title: meta.title || existing.title,
+            ...(meta.sourceLabel || existing.sourceLabel
+              ? { sourceLabel: meta.sourceLabel || existing.sourceLabel }
+              : {}),
           });
-        } else if (!existing.title && meta.title) {
-          existing.title = meta.title;
+        } else {
+          if (!existing.title && meta.title) {
+            existing.title = meta.title;
+          }
+          if (!existing.sourceLabel && meta.sourceLabel) {
+            existing.sourceLabel = meta.sourceLabel;
+          }
         }
       }
     }
@@ -865,6 +1488,17 @@ export async function inspectRunningAgents(options: {
     if (cliRows) {
       const cliSummary = summarizeSourceRows(cliRows, cutoffMs, 'cli');
       for (const id of cliSummary.runningTopLevelIds) cliRunningIds.add(id);
+      if (cliSummary.runningTopLevelIds.size > 0) {
+        const callerLabel = (options.cliCallerDetector ?? detectLiveCLICallerLabel)();
+        if (callerLabel) {
+          for (const id of cliSummary.runningTopLevelIds) {
+            const meta = cliSummary.metaById.get(id);
+            if (meta && !meta.sourceLabel) {
+              meta.sourceLabel = callerLabel;
+            }
+          }
+        }
+      }
       mergeConversationsDisplay(cliSummary.metaById);
     }
   }
@@ -880,7 +1514,48 @@ export async function inspectRunningAgents(options: {
     }
   }
 
-  const liveTopologyRows = mergeRawTopologyRows(perDbTopologyRows);
+  let liveTopologyRows = mergeRawTopologyRows(perDbTopologyRows);
+  if (options.derivedParentByConversationId && options.derivedParentByConversationId.size > 0) {
+    const indexById = new Map<string, number>();
+    for (let i = 0; i < liveTopologyRows.length; i += 1) {
+      const cid = liveTopologyRows[i]!.conversationId;
+      if (!indexById.has(cid)) {
+        indexById.set(cid, i);
+      }
+    }
+    const mergedRows = [...liveTopologyRows];
+    let changed = false;
+    for (const [cid, parentId] of options.derivedParentByConversationId.entries()) {
+      if (!cid || !parentId || cid.toLowerCase() === parentId.toLowerCase()) {
+        continue;
+      }
+      const existingIdx = indexById.get(cid);
+      if (existingIdx !== undefined) {
+        const existing = mergedRows[existingIdx]!;
+        // Preserve any existing non-empty parent edge, but backfill empty parent_conversation_id.
+        if (existing.parentConversationId) continue;
+        mergedRows[existingIdx] = {
+          conversationId: existing.conversationId,
+          parentConversationId: parentId,
+          agentName: existing.agentName,
+          nestingDepth: Math.max(1, existing.nestingDepth),
+        };
+        changed = true;
+      } else {
+        indexById.set(cid, mergedRows.length);
+        mergedRows.push({
+          conversationId: cid,
+          parentConversationId: parentId,
+          agentName: '',
+          nestingDepth: 1,
+        });
+        changed = true;
+      }
+    }
+    if (changed) {
+      liveTopologyRows = mergedRows;
+    }
+  }
 
   const candidateParents = new Set<string>();
   for (const r of liveTopologyRows) {

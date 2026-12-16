@@ -47,6 +47,7 @@ const CurrencyEnum = z.enum(['USD', 'CNY']);
 
 const OpenDashboardArgs = z.object({
   period: DashboardPeriodEnum.optional(),
+  conversationId: z.string().max(200).optional(),
 });
 
 const UsageSummaryArgs = z.object({
@@ -144,6 +145,10 @@ export function getToolDefinitions(): Tool[] {
             type: 'string',
             enum: ['month', 'week', 'today'],
             description: 'Initial spend period tab to display.',
+          },
+          conversationId: {
+            type: 'string',
+            description: 'Optional conversation ID to pin the dashboard focus to a specific session.',
           },
         },
         additionalProperties: false,
@@ -447,6 +452,7 @@ export function createUsageMonitorServer(options?: {
         await engine.buildPayload({
           viewMode: 'dashboard',
           selectedPeriod: (args.period as PeriodKey | undefined) ?? 'today',
+          conversationId: args.conversationId,
         }),
       );
       return {
