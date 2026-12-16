@@ -901,6 +901,7 @@ const BASELINE_MAX_SAMPLES_PER_MODEL = 500;
 const BASELINE_MIN_SAMPLES = 20;
 const MAX_CHAIN_GAP_MS = 30 * 60 * 1000;
 const CACHE_CLIFF_MAX_GAP_MS = 180 * 1000;
+const MIN_TPS_STREAMING_MS = 1000;
 const MAX_REALISTIC_TPS = 2000;
 const DRIFT_MAX_THINKING_TOKENS = 120;
 const COMPACTION_MIN_PREV_TOKENS = 60_000;
@@ -1183,12 +1184,12 @@ export function buildModelBaselineIndex(
       }
     }
 
-    // Output speed sample (exact streaming duration, capping bogus burst-flush spikes)
+    // Output speed sample (exact streaming duration >= 1000ms to avoid first-chunk burst inflation)
     if (
       outTok >= 80 &&
       typeof rec.streamingMs === 'number' &&
       Number.isFinite(rec.streamingMs) &&
-      rec.streamingMs >= 300
+      rec.streamingMs >= MIN_TPS_STREAMING_MS
     ) {
       const rate = outTok / (rec.streamingMs / 1000);
       if (Number.isFinite(rate) && rate > 0 && rate <= MAX_REALISTIC_TPS) {
@@ -2047,7 +2048,7 @@ export function analyzeSessionRouting(params: {
       const rawTps =
         typeof rec.streamingMs === 'number' &&
         Number.isFinite(rec.streamingMs) &&
-        rec.streamingMs >= 300
+        rec.streamingMs >= MIN_TPS_STREAMING_MS
           ? outTok / (rec.streamingMs / 1000)
           : null;
       const tps =

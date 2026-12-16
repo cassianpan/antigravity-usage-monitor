@@ -686,6 +686,7 @@ public enum RoutingAnomalyDetector {
     private static let baselineMinSamples = 20
     private static let maxChainGapMs: Int64 = 30 * 60 * 1000
     private static let cacheCliffMaxGapMs: Int64 = 180 * 1000
+    private static let minTpsStreamingMs = 1000
     private static let maxRealisticTps = 2000.0
     private static let driftMaxThinkingTokens = 120
     private static let compactionMinPrevTokens = 60_000
@@ -1097,7 +1098,7 @@ public enum RoutingAnomalyDetector {
                 }
             }
 
-            if outTok >= 80, let ms = rec.streamingMs, ms >= 300 {
+            if outTok >= 80, let ms = rec.streamingMs, ms >= minTpsStreamingMs {
                 let rate = Double(outTok) / (Double(ms) / 1000.0)
                 if rate.isFinite && rate > 0 && rate <= maxRealisticTps {
                     bucket.tps.append(.init(
@@ -1774,7 +1775,7 @@ public enum RoutingAnomalyDetector {
                     }
                 }
                 let thinkTok = (rec.thinkingTokens ?? 0) > 0 ? (rec.thinkingTokens ?? 0) : 0
-                let rawTps: Double? = (rec.streamingMs ?? 0) >= 300
+                let rawTps: Double? = (rec.streamingMs ?? 0) >= minTpsStreamingMs
                     ? Double(outTok) / (Double(rec.streamingMs!) / 1000.0)
                     : nil
                 let tps: Double? = rawTps.flatMap { ($0.isFinite && $0 > 0 && $0 <= maxRealisticTps) ? $0 : nil }
