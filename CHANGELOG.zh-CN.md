@@ -7,6 +7,26 @@
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-16
+
+### 新增
+
+- **`agy` CLI runner 来源标注与菜单栏实时运行计数（#30）**
+  - 在 macOS 客户端（`CLIRunnerClassifier`）与 Antigravity 插件双端新增只读进程树来源识别，基于按运行时收紧的严格选项白名单与 `ps comm` 路径边界（绝不读取提示词正文），识别调用脚本/技能名或宿主应用（如 `CLI · task-review`、`Terminal`、`Antigravity`）及工作目录，并在菜单栏进程行与插件会话列表中标注来源。
+  - macOS 端通过 Darwin `PROC_PIDLISTFDS` 只读匹配进程持有的唯一 `presence/<uuid>.lock` 或 `conversations/<uuid>.db*`，将活跃无头 `agy` runner 纳入菜单栏实时运行计数（即使数据库尚未切到 `RUNNING`）；多进程且无唯一会话绑定时，未归属 DB 会话按来源级单行展示，不再在多个进程行重复挂靠。
+- **插件 `open_usage_dashboard` 支持显式 `conversationId` 锁定会话（#30）**
+  - `open_usage_dashboard` 新增可选 `conversationId` 参数，支持按指定对话锁定看板与右侧面板并在刷新后保持，点击「跟随最新」即可恢复自动跟随。
+
+### 修复
+
+- **提高模型漂移检测 TPS 样本 `streamingMs` 下限至 `1000ms`（#29）**
+  - 在 Swift、Antigravity 插件与共享测试样例中统一过滤 `streamingMs < 1000ms` 的极短流式输出样本，避免短回复突刺抬高 30 天个人速度基线或触发误报。
+- **修正右侧面板默认焦点归属与诚实文案（#30）**
+  - 插件默认焦点改为桌面会话优先（运行中桌面含子代理 → 2 小时内活跃桌面含子树更新时间 → 其他运行中会话 → 快照会话 → 最新顶层会话），避免后台 `agy` CLI 抢占桌面侧栏焦点；未显式锁定会话时展示「最新 / 最近会话 / 已选会话」，仅显式绑定时展示「当前 / 当前会话」。
+- **修复会话标题丢失、镜像 CLI 重复计数与 `type-22` 派生子轨迹孤立（#30）**
+  - 保留原始空标题直到最终展示层，修复跨库合并前被 `shortId` 提前覆盖真实桌面标题的问题；排除桌面库中 `CORTEX_TRAJECTORY_SOURCE_CLI` 镜像行对桌面运行数的重复统计；SQLite 只读 `busy_timeout` 提升至 `500ms`；Swift 端新增 `RunningAgentDetector.loadKnownTitles` 供空闲会话查标题。
+  - 双端只读解码 `conversations/<id>.db` 中 `trajectory_type = 22` 的 `parent_references`（protobuf field 6 UUID），将派生桌面子轨迹归并到有标题的父对话下，并回填已有行中缺失的 `parent_conversation_id`（保留已有非空父级）。
+
 ## [0.6.3] - 2026-12-15
 
 ### 修复

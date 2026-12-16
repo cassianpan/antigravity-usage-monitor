@@ -8,6 +8,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-16
+
+### Added
+
+- **`agy` CLI runner source labeling and live menu bar running count (#30)**
+  - Adds read-only process-tree caller classification across Swift (`CLIRunnerClassifier`) and Antigravity Plugin using a closed per-runtime flag allowlist and kernel `ps comm` path boundaries (never reading prompt payloads), tagging CLI processes and sessions with their invoking skill/script or host app (e.g., `CLI · task-review`, `Terminal`, `Antigravity`) and working directory.
+  - Inspects open `presence/<uuid>.lock` and `conversations/<uuid>.db*` descriptors via Darwin `PROC_PIDLISTFDS` to match live `agy` CLI processes to exact conversations, includes active headless `agy` runners in the macOS menu bar running-agent count before SQLite flips to `RUNNING`, and renders unattributed multi-process DB sessions once at the source level instead of duplicating them across process rows.
+- **Explicit `conversationId` pinning on `open_usage_dashboard` (#30)**
+  - Accepts an optional `conversationId` argument on `open_usage_dashboard` to pin the plugin dashboard or side pane to a specific conversation across refreshes until the user clicks **Follow latest**.
+
+### Fixed
+
+- **Raise the minimum `streamingMs` threshold for routing-anomaly TPS baselines to `1000ms` (#29)**
+  - Excludes sub-second streaming bursts (`streamingMs < 1000ms`) from 30-day personal output-speed baselines and drift checks across Swift, Antigravity Plugin, and shared parity fixtures, preventing short responses from inflating speed ratios.
+- **Fix right side-pane default focus priority and honest focus labels (#30)**
+  - Prioritizes Desktop conversations by default (running Desktop including subagents → Desktop active within 2 hours including subtree updates → other running sessions → snapshot → latest top-level), preventing background `agy` CLI runs from stealing Desktop side-pane focus; shows **Latest / Recent session / Selected session** unless explicitly pinned with `conversationId` (**Current / Current session**).
+- **Fix missing conversation titles, mirrored CLI double-counting, and orphan `type-22` derived desktop trajectories (#30)**
+  - Keeps empty titles empty until final display fallback so cross-DB merges no longer overwrite real Desktop titles with `shortId`; excludes `CORTEX_TRAJECTORY_SOURCE_CLI` mirror rows in the Desktop DB from Desktop running counts; raises SQLite read-only `busy_timeout` to `500ms`; adds `RunningAgentDetector.loadKnownTitles` in Swift for idle session title lookup.
+  - Decodes `parent_references` (protobuf field 6 UUID) for `trajectory_type = 22` rows in `conversations/<id>.db` across Swift and Plugin, folding derived desktop child trajectories under their titled parent conversations and backfilling empty `parent_conversation_id` entries while preserving existing non-empty parents.
+
 ## [0.6.3] - 2026-12-15
 
 ### Fixed
