@@ -1,51 +1,13 @@
-import catalogData from '../../../shared/pricing-catalog.json' with { type: 'json' };
+import {
+  getActiveCatalog,
+  isGemini4NormalizedKeyWithCatalog,
+  normalizePricingKeyWithCatalog,
+  priceForWithCatalog,
+  type CompiledModelCatalog,
+  type ModelPrice,
+} from './catalogStore.ts';
 
-export interface ModelPrice {
-  inputPerMillion: number;
-  cacheReadPerMillion: number;
-  outputPerMillion: number;
-  longContextThreshold?: number;
-  longInputPerMillion?: number;
-  longCacheReadPerMillion?: number;
-  longOutputPerMillion?: number;
-}
-
-interface RuleMatch {
-  anyContains?: string[];
-  anyPrefix?: string[];
-  allTokens?: string[];
-  anyToken?: string[];
-  exactOrSpacePrefix?: string;
-}
-
-interface PricingRule {
-  id: string;
-  match: RuleMatch;
-  price?: ModelPrice;
-  cutoff?: string;
-  priceBefore?: ModelPrice;
-  priceAfter?: ModelPrice;
-}
-
-interface PricingCatalogJSON {
-  version: number;
-  cutoffs: Record<string, string>;
-  leadingNoise: string[];
-  trailingNoise: string[];
-  gemini4Codenames: Record<string, string>;
-  rules: PricingRule[];
-}
-
-const catalog = catalogData as unknown as PricingCatalogJSON;
-const leadingNoiseSet = new Set<string>(catalog.leadingNoise);
-const trailingNoiseSet = new Set<string>(catalog.trailingNoise);
-const cutoffTimestampsMs: Record<string, number> = {};
-for (const [key, iso] of Object.entries(catalog.cutoffs)) {
-  cutoffTimestampsMs[key] = Date.parse(iso);
-}
-
-const keyCache = new Map<string, string>();
-const KEY_CACHE_CAP = 2048;
+export type { CompiledModelCatalog, ModelPrice };
 
 function isAllDigits(s: string): boolean {
   if (s.length === 0) return false;
@@ -56,76 +18,19 @@ function isAllDigits(s: string): boolean {
   return true;
 }
 
-function computeNormalizedKey(rawModel: string): string {
-  const trimmed = rawModel.trim().toLowerCase();
-  if (!trimmed) return '';
-
-  const tokens = trimmed
-    .split(/[\/\-_()\s]+/)
-    .filter((tok) => tok.length > 0);
-
-  while (tokens.length > 1 && leadingNoiseSet.has(tokens[0])) {
-    tokens.shift();
-  }
-
-  while (tokens.length > 1) {
-    const last = tokens[tokens.length - 1];
-    const isEightDigitDate = last.length === 8 && isAllDigits(last);
-    if (isEightDigitDate || trailingNoiseSet.has(last)) {
-      tokens.pop();
-    } else {
-      break;
-    }
-  }
-
-  const merged: string[] = [];
-  let i = 0;
-  while (i < tokens.length) {
-    const tok = tokens[i];
-    if (
-      i + 1 < tokens.length &&
-      isAllDigits(tok) &&
-      isAllDigits(tokens[i + 1]) &&
-      tokens[i + 1].length === 1
-    ) {
-      merged.push(`${tok}.${tokens[i + 1]}`);
-      i += 2;
-    } else {
-      merged.push(tok);
-      i += 1;
-    }
-  }
-
-  const joined = merged.join(' ');
-  const expanded = catalog.gemini4Codenames[joined];
-  return expanded ?? joined;
+export function normalizePricingKey(
+  rawModel: string,
+  catalog: CompiledModelCatalog = getActiveCatalog(),
+): string {
+  return normalizePricingKeyWithCatalog(rawModel, catalog);
 }
 
-export function normalizePricingKey(rawModel: string): string {
-  const cached = keyCache.get(rawModel);
-  if (cached !== undefined) return cached;
-  const computed = computeNormalizedKey(rawModel);
-  if (keyCache.size >= KEY_CACHE_CAP) {
-    keyCache.clear();
-  }
-  keyCache.set(rawModel, computed);
-  return computed;
-}
-
-function isGemini4NormalizedKey(key: string): boolean {
-  return (
-    key.startsWith('gemini 4') ||
-    key.includes('gemini 4') ||
-    key.includes('neon') ||
-    key.includes('hydrogen') ||
-    key.includes('carbon') ||
-    key.includes('argon')
-  );
-}
-
-export function isGemini4Model(rawModel?: string | null): boolean {
+export function isGemini4Model(
+  rawModel?: string | null,
+  catalog: CompiledModelCatalog = getActiveCatalog(),
+): boolean {
   if (!rawModel) return false;
-  const key = normalizePricingKey(rawModel);
+  const key = normalizePricingKeyWithCatalog(rawModel, catalog);
   if (!key) return false;
   if (
     key.includes('claude') ||
@@ -136,11 +41,14 @@ export function isGemini4Model(rawModel?: string | null): boolean {
   ) {
     return false;
   }
-  return isGemini4NormalizedKey(key);
+  return isGemini4NormalizedKeyWithCatalog(key, catalog);
 }
 
-export function isGeminiQuotaFamily(rawModel: string): boolean {
-  const key = normalizePricingKey(rawModel);
+export function isGeminiQuotaFamily(
+  rawModel: string,
+  catalog: CompiledModelCatalog = getActiveCatalog(),
+): boolean {
+  const key = normalizePricingKeyWithCatalog(rawModel, catalog);
   if (!key) return false;
   if (
     key.includes('claude') ||
@@ -151,30 +59,7 @@ export function isGeminiQuotaFamily(rawModel: string): boolean {
   ) {
     return false;
   }
-  return key.includes('gemini') || isGemini4NormalizedKey(key);
-}
-
-function ruleMatches(key: string, tokens: Set<string>, match: RuleMatch): boolean {
-  if (match.anyContains && !match.anyContains.some((s) => key.includes(s))) {
-    return false;
-  }
-  if (match.anyPrefix && !match.anyPrefix.some((p) => key.startsWith(p))) {
-    return false;
-  }
-  if (match.allTokens && !match.allTokens.every((t) => tokens.has(t))) {
-    return false;
-  }
-  if (match.anyToken && !match.anyToken.some((t) => tokens.has(t))) {
-    return false;
-  }
-  if (
-    match.exactOrSpacePrefix &&
-    key !== match.exactOrSpacePrefix &&
-    !key.startsWith(`${match.exactOrSpacePrefix} `)
-  ) {
-    return false;
-  }
-  return true;
+  return key.includes('gemini') || isGemini4NormalizedKeyWithCatalog(key, catalog);
 }
 
 export function effectiveRates(
@@ -226,26 +111,12 @@ export function cacheSavingsUSD(
   return (cacheRead * savedPerMillion) / 1_000_000;
 }
 
-export function priceFor(model: string, at: Date | number = Date.now()): ModelPrice | null {
-  const key = normalizePricingKey(model);
-  if (!key) return null;
-  const tokens = new Set<string>(key.split(' ').filter(Boolean));
-  const tsMs = typeof at === 'number' ? at : at.getTime();
-
-  for (const rule of catalog.rules) {
-    if (!ruleMatches(key, tokens, rule.match)) continue;
-    if (rule.cutoff && rule.priceBefore && rule.priceAfter) {
-      const cutoffMs = cutoffTimestampsMs[rule.cutoff];
-      if (Number.isFinite(cutoffMs)) {
-        return tsMs >= cutoffMs ? rule.priceAfter : rule.priceBefore;
-      }
-      return rule.priceBefore;
-    }
-    if (rule.price) {
-      return rule.price;
-    }
-  }
-  return null;
+export function priceFor(
+  model: string,
+  at: Date | number = Date.now(),
+  catalog: CompiledModelCatalog = getActiveCatalog(),
+): ModelPrice | null {
+  return priceForWithCatalog(model, at, catalog);
 }
 
 export function displayName(rawModel: string): string {

@@ -377,6 +377,7 @@ public final class TranscriptIndex: Sendable {
         var nominalModels: [String]
         var lastKnownModel: String?
         var dbSignature: String?
+        var catalogGeneration: UInt64 = 0
         var dbFailureCount: Int = 0
         var lastFailedDBSignature: String? = nil
         var recentToolEvents: [ToolCallEvent] = []
@@ -552,8 +553,15 @@ public final class TranscriptIndex: Sendable {
 
     /// Serialized, generation-guarded scan across active sources.
     /// Returns `nil` when `expectedSourceGeneration` mismatches or `updateSources(_:)` mutates sources mid-scan.
-    public func refreshDetailed(expectedSourceGeneration: UInt64? = nil, now: Date = Date()) -> TranscriptRefreshOutcome? {
+    public func refreshDetailed(
+        expectedSourceGeneration: UInt64? = nil,
+        now: Date = Date(),
+        catalog: CompiledModelCatalog? = nil
+    ) -> TranscriptRefreshOutcome? {
         refreshLock.withLock { _ in
+            let activeCatalog = catalog ?? pricing.resolveSnapshot()
+            let activeCatalogGen = activeCatalog.generation
+            let activePricing = PricingCatalog(catalog: activeCatalog)
             let regSnapshot = sourceRegistry.withLock { $0 }
             let activeGen = regSnapshot.generation
             let activeSources = regSnapshot.entries
@@ -748,14 +756,18 @@ public final class TranscriptIndex: Sendable {
                         if fileChanged { changedPaths.insert(path) }
                         if let reader = source.telemetryReader, !cursor.records.isEmpty {
                             let currentSig = reader.signature(for: conversationId)
-                            if transcriptChanged || cursor.dbSignature != currentSig {
+                            let catalogChanged = cursor.catalogGeneration != activeCatalogGen
+                            if transcriptChanged || cursor.dbSignature != currentSig || (catalogChanged && currentSig != "missing") {
                                 pendingDBChecks.append((
                                     sourceIdx: sourceIdx,
                                     path: path,
                                     conversationId: conversationId,
                                     currentSig: currentSig,
-                                    forceCheck: transcriptChanged
+                                    forceCheck: transcriptChanged || catalogChanged
                                 ))
+                            } else if catalogChanged && currentSig == "missing" {
+                                cursor.catalogGeneration = activeCatalogGen
+                                cursors[path] = cursor
                             }
                         }
                     } else {
@@ -873,6 +885,7 @@ public final class TranscriptIndex: Sendable {
                     switch dbResults[idx] {
                     case .loaded(let rows, let sig, let derivedParentId):
                         cursor.dbSignature = sig
+                        cursor.catalogGeneration = activeCatalogGen
                         cursor.dbFailureCount = 0
                         cursor.lastFailedDBSignature = nil
                         cursor.derivedParentId = derivedParentId
@@ -880,7 +893,7 @@ public final class TranscriptIndex: Sendable {
                             let enriched = ConversationTelemetryReader.enrichRecordsWithEvidence(
                                 cursor.records,
                                 with: rows,
-                                pricing: pricing,
+                                pricing: activePricing,
                                 resolveModels: true,
                                 nominalModels: cursor.nominalModels
                             )
@@ -899,6 +912,7 @@ public final class TranscriptIndex: Sendable {
                         cursors[job.path] = cursor
                     case .missing(let sig):
                         cursor.dbSignature = sig
+                        cursor.catalogGeneration = activeCatalogGen
                         cursor.dbFailureCount = 0
                         cursor.lastFailedDBSignature = nil
                         cursor.derivedParentId = nil
@@ -916,6 +930,7 @@ public final class TranscriptIndex: Sendable {
                         }
                         if cursor.dbFailureCount >= Self.maxConsecutiveDBFailures {
                             cursor.dbSignature = job.currentSig
+                            cursor.catalogGeneration = activeCatalogGen
                         }
                         cursors[job.path] = cursor
                     }

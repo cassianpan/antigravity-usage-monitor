@@ -21,8 +21,12 @@ public struct UsageAggregator: Sendable {
         switchSignalsByConversationId: [String: [TurnEvidenceKey: TurnSwitchSignal]] = [:],
         evidenceRevision: Int = 0,
         conversationTitles: [String: String] = [:],
-        includeRoutingAnalysis: Bool = true
+        includeRoutingAnalysis: Bool = true,
+        catalog: CompiledModelCatalog? = nil
     ) -> LocalUsageReport {
+        // Capture a single immutable catalog snapshot for this entire aggregation pass so pricing,
+        // quota family classification, key normalization, and routing analysis never tear mid-update.
+        let activeCatalog = catalog ?? pricing.resolveSnapshot()
         let startOfToday = calendar.startOfDay(for: now)
         let fiveHoursAgo: Date
         if let reset5h = officialFiveHourResetTime, reset5h > now {
@@ -73,18 +77,18 @@ public struct UsageAggregator: Sendable {
         let monthStartForRecords = monthBounds?.start ?? now.addingTimeInterval(-30 * 24 * 3600)
         let monthRecords = records.filter { $0.timestamp >= monthStartForRecords && $0.timestamp <= now }
 
-        let todaySummary = summarize(todayRecords)
-        let fiveHourSummary = summarize(fiveHourRecords)
-        let weekSummary = summarize(weekRecords)
-        let trailing7dSummary = summarize(trailing7dRecords)
-        let monthSummary = summarize(monthRecords)
-        let allTimeSummary = summarize(records)
+        let todaySummary = summarize(todayRecords, catalog: activeCatalog)
+        let fiveHourSummary = summarize(fiveHourRecords, catalog: activeCatalog)
+        let weekSummary = summarize(weekRecords, catalog: activeCatalog)
+        let trailing7dSummary = summarize(trailing7dRecords, catalog: activeCatalog)
+        let monthSummary = summarize(monthRecords, catalog: activeCatalog)
+        let allTimeSummary = summarize(records, catalog: activeCatalog)
         let earliestDate = records.map(\.timestamp).min()
-        let todayByModel = summarizeByModel(todayRecords, topology: topology)
-        let byModel = summarizeByModel(weekRecords, topology: topology)
-        let monthByModel = summarizeByModel(monthRecords, topology: topology)
-        let dailyTrend = buildDailyTrend(records: records, now: now, days: 14)
-        let outputSpeed = estimateOutputSpeed(records: records, now: now)
+        let todayByModel = summarizeByModel(todayRecords, topology: topology, catalog: activeCatalog)
+        let byModel = summarizeByModel(weekRecords, topology: topology, catalog: activeCatalog)
+        let monthByModel = summarizeByModel(monthRecords, topology: topology, catalog: activeCatalog)
+        let dailyTrend = buildDailyTrend(records: records, now: now, days: 14, catalog: activeCatalog)
+        let outputSpeed = estimateOutputSpeed(records: records, now: now, catalog: activeCatalog)
 
         var sessionRoutingHealth: [String: SessionRoutingHealth] = [:]
         var sessionRoutingEvents: [String: [RoutingEvent]] = [:]
@@ -97,7 +101,8 @@ public struct UsageAggregator: Sendable {
             let baselineIndex = RoutingAnomalyDetector.buildModelBaselineIndex(
                 allRecords: records,
                 nowMs: nowMs,
-                evidenceByConversationId: evidenceByConversationId
+                evidenceByConversationId: evidenceByConversationId,
+                catalog: activeCatalog
             )
             var recordsByConv: [String: [TranscriptRecord]] = [:]
             var lastUpdatedMsByConv: [String: Int64] = [:]
@@ -122,7 +127,8 @@ public struct UsageAggregator: Sendable {
                     evidenceByKey: evidenceByConversationId[cid],
                     switchSignalsByKey: switchSignalsByConversationId[cid],
                     baselineIndex: baselineIndex,
-                    evidenceRevision: evidenceRevision
+                    evidenceRevision: evidenceRevision,
+                    catalog: activeCatalog
                 )
                 sessionRoutingHealth[cid] = analysis.health
                 let rawTitle = conversationTitles[cid]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -335,7 +341,11 @@ public struct UsageAggregator: Sendable {
         )
     }
 
-    private func estimateOutputSpeed(records: [TranscriptRecord], now: Date) -> OutputSpeedSnapshot {
+    private func estimateOutputSpeed(
+        records: [TranscriptRecord],
+        now: Date,
+        catalog: CompiledModelCatalog
+    ) -> OutputSpeedSnapshot {
         let oneHourAgo = now.addingTimeInterval(-3600)
         let fiveMinutesAgo = now.addingTimeInterval(-300)
 
@@ -448,7 +458,7 @@ public struct UsageAggregator: Sendable {
                     rate: rate,
                     dt: dt,
                     outputTokens: rec.outputTokens,
-                    modelKey: PricingCatalog.normalizePricingKey(rec.model),
+                    modelKey: catalog.normalizePricingKey(rec.model),
                     modelDisplayName: PricingCatalog.displayName(for: rec.model)
                 ))
             }
@@ -572,7 +582,10 @@ public struct UsageAggregator: Sendable {
         return Int(value)
     }
 
-    private func summarize(_ records: [TranscriptRecord]) -> UsageWindowSummary {
+    private func summarize(
+        _ records: [TranscriptRecord],
+        catalog: CompiledModelCatalog
+    ) -> UsageWindowSummary {
         var uncached = 0
         var cacheRead = 0
         var output = 0
@@ -590,12 +603,12 @@ public struct UsageAggregator: Sendable {
             if let k = record.thinkingTokens, k > 0 {
                 thinking += k
             }
-            let isGemini = PricingCatalog.isGeminiQuotaFamily(record.model)
+            let isGemini = catalog.isGeminiQuotaFamily(record.model)
             if isGemini {
                 geminiUncached += record.inputTokens
             }
 
-            if let price = pricing.price(for: record.model, at: record.timestamp) {
+            if let price = catalog.price(for: record.model, at: record.timestamp) {
                 let recCost = price.costUSD(
                     uncachedInput: record.inputTokens,
                     cacheRead: record.cacheReadTokens,
@@ -630,7 +643,8 @@ public struct UsageAggregator: Sendable {
 
     private func summarizeByModel(
         _ records: [TranscriptRecord],
-        topology: [String: ConversationTopologyNode] = [:]
+        topology: [String: ConversationTopologyNode] = [:],
+        catalog: CompiledModelCatalog
     ) -> [ModelUsageSummary] {
         struct ModeBucket {
             var tokens = 0
@@ -669,7 +683,7 @@ public struct UsageAggregator: Sendable {
             modeBucket.count += 1
             modeBucket.conversationIds.insert(record.conversationId)
 
-            if let price = pricing.price(for: record.model, at: record.timestamp) {
+            if let price = catalog.price(for: record.model, at: record.timestamp) {
                 let recCost = price.costUSD(
                     uncachedInput: record.inputTokens,
                     cacheRead: record.cacheReadTokens,
@@ -749,8 +763,10 @@ public struct UsageAggregator: Sendable {
         topology: [String: ConversationTopologyNode],
         toolActivityByConversation: [String: ConversationToolActivity],
         now: Date = Date(),
-        sessionRoutingHealth: [String: SessionRoutingHealth] = [:]
+        sessionRoutingHealth: [String: SessionRoutingHealth] = [:],
+        catalog: CompiledModelCatalog? = nil
     ) -> [String: SessionActivitySnapshot] {
+        let activeCatalog = catalog ?? pricing.resolveSnapshot()
         let startOfToday = calendar.startOfDay(for: now)
 
         struct ConvAcc {
@@ -774,7 +790,7 @@ public struct UsageAggregator: Sendable {
             }
             if record.timestamp >= startOfToday && record.timestamp <= now {
                 acc.todayRequestCount += 1
-                if let price = pricing.price(for: record.model, at: record.timestamp) {
+                if let price = activeCatalog.price(for: record.model, at: record.timestamp) {
                     acc.todayCostUSD += price.costUSD(
                         uncachedInput: record.inputTokens,
                         cacheRead: record.cacheReadTokens,
@@ -825,7 +841,7 @@ public struct UsageAggregator: Sendable {
                 })?.key ?? .subagent
                 let drift: Bool
                 if let pm = parentPrimaryModel, !pm.isEmpty, pm.lowercased() != "unknown" {
-                    drift = PricingCatalog.normalizePricingKey(pm) != PricingCatalog.normalizePricingKey(topChildModel)
+                    drift = activeCatalog.normalizePricingKey(pm) != activeCatalog.normalizePricingKey(topChildModel)
                 } else {
                     drift = false
                 }
@@ -882,7 +898,12 @@ public struct UsageAggregator: Sendable {
         return "\(yStr)-\(mStr)-\(dStr)"
     }
 
-    private func buildDailyTrend(records: [TranscriptRecord], now: Date, days: Int) -> [DailyUsagePoint] {
+    private func buildDailyTrend(
+        records: [TranscriptRecord],
+        now: Date,
+        days: Int,
+        catalog: CompiledModelCatalog
+    ) -> [DailyUsagePoint] {
         guard days > 0 else { return [] }
         let todayStart = calendar.startOfDay(for: now)
         var dayStarts: [Date] = []
@@ -909,7 +930,7 @@ public struct UsageAggregator: Sendable {
             bucket.uncached += record.inputTokens
             bucket.cacheRead += record.cacheReadTokens
             bucket.output += record.outputTokens
-            if let price = pricing.price(for: record.model, at: record.timestamp) {
+            if let price = catalog.price(for: record.model, at: record.timestamp) {
                 bucket.cost += price.costUSD(
                     uncachedInput: record.inputTokens,
                     cacheRead: record.cacheReadTokens,

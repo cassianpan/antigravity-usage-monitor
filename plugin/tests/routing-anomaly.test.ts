@@ -5,6 +5,12 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  applyValidatedCatalog,
+  getActiveCatalog,
+  resetCatalogToBundled,
+  type PricingCatalogJSON,
+} from '../src/core/catalogStore.ts';
+import {
   ConversationTelemetryReader,
   decodeGenerationRow,
   enrichRecordsWithGenRows,
@@ -1800,4 +1806,159 @@ test('T7 short streamingMs (< 1000ms) is excluded from TPS baseline so burst inf
   });
   assert.equal(res.events.length, 1);
   assert.equal(res.events[0]?.kind, 'telemetry_drift');
+});
+
+test('T2 dynamic catalog re-enriches Orchestrator enum correction from nominalModels and bumps evidenceRevision', () => {
+  const catalogJsonPath = path.resolve(__dirname, '../../shared/pricing-catalog.json');
+  const baseCatalog = JSON.parse(fs.readFileSync(catalogJsonPath, 'utf8')) as PricingCatalogJSON;
+  const ts = Date.parse('2026-12-20T09:00:00Z');
+  const genRows = [
+    decodeGenerationRow(
+      syntheticGenBlob({
+        chatModelEnum: 1559,
+        usageModelEnum: 1559,
+        input: 5000,
+        cache: 20_000,
+        output: 400,
+        thinking: 120,
+        reply: 280,
+      }),
+      0,
+    )!,
+    decodeGenerationRow(
+      syntheticGenBlob({
+        chatModelEnum: 1559,
+        usageModelEnum: 1559,
+        input: 6000,
+        cache: 25_000,
+        output: 500,
+        thinking: 150,
+        reply: 350,
+      }),
+      1,
+    )!,
+  ];
+
+  // Record 0 is an Orchestrator wrapper (Level 1 -> originally resolved to Gemini Helium via 1559);
+  // Record 1 is a direct Level 3 model (must NEVER be overwritten by enum changes).
+  const nominalModels = ['Orchestrator (Neon)', 'gemini-4-carbon-xhigh'];
+  const initialRecords: TranscriptRecord[] = [
+    {
+      conversationId: 'conv-re-enrich',
+      timestampMs: ts,
+      model: 'Orchestrator (Neon)',
+      inputTokens: 5000,
+      cacheReadTokens: 20_000,
+      outputTokens: 400,
+    },
+    {
+      conversationId: 'conv-re-enrich',
+      timestampMs: ts + 30_000,
+      model: 'gemini-4-carbon-xhigh',
+      inputTokens: 6000,
+      cacheReadTokens: 25_000,
+      outputTokens: 500,
+    },
+  ];
+
+  const pass1 = enrichRecordsWithGenRows(initialRecords, genRows, 8, nominalModels);
+  assert.equal(pass1.records[0].model, 'Gemini Helium (XHigh)');
+  assert.equal(pass1.records[1].model, 'gemini-4-carbon-xhigh');
+
+  const baseIdx1 = buildModelBaselineIndex(pass1.records, ts + 60_000, undefined, KNOWN_MODEL_ENUMS);
+  const routing1 = analyzeSessionRouting({
+    conversationId: 'conv-re-enrich',
+    records: pass1.records,
+    evidenceByKey: pass1.evidenceByKey,
+    baselineIndex: baseIdx1,
+    knownEnums: KNOWN_MODEL_ENUMS,
+    evidenceRevision: 7,
+  });
+  const rev1 = routing1.health.evidenceRevision;
+  assert.ok(rev1 && rev1.includes(`|c${getActiveCatalog().generation}`));
+
+  try {
+    // Hot-swap catalog correcting enum 1559 -> a new Gemini Krypton family
+    const nextDoc: PricingCatalogJSON = JSON.parse(JSON.stringify(baseCatalog));
+    nextDoc.revision = getActiveCatalog().revision + 1;
+    nextDoc.gemini4Keywords = [...(nextDoc.gemini4Keywords ?? []), 'krypton'];
+    nextDoc.gemini4Codenames['gemini krypton'] = 'gemini 4 krypton';
+    nextDoc.gemini4Codenames['krypton'] = 'gemini 4 krypton';
+    nextDoc.modelEnums['1559'] = 'Gemini Krypton (XHigh)';
+    nextDoc.routingFamilies = [
+      ...(nextDoc.routingFamilies ?? []),
+      {
+        family: 'gemini-4-krypton',
+        label: 'Gemini Krypton',
+        tierGroup: 'gemini',
+        familyRank: 430,
+        reasoningByDefault: true,
+        matchKeys: ['gemini 4 krypton', 'gemini krypton'],
+        orchestratorShortKeys: ['krypton'],
+      },
+    ];
+    nextDoc.rules = [
+      {
+        id: 'gemini-4-krypton',
+        match: { anyContains: ['krypton'] },
+        price: { inputPerMillion: 2.0, cacheReadPerMillion: 0.1, outputPerMillion: 10.0 },
+      },
+      ...nextDoc.rules,
+    ];
+
+    const nextCatalog = applyValidatedCatalog(nextDoc);
+    assert.ok(nextCatalog !== null);
+
+    // Re-enrich already-enriched pass1.records using preserved nominalModels
+    const pass2 = enrichRecordsWithGenRows(pass1.records, genRows, 8, nominalModels, nextCatalog);
+    assert.equal(pass2.records[0].model, 'Gemini Krypton (XHigh)');
+    assert.equal(pass2.records[1].model, 'gemini-4-carbon-xhigh');
+
+    // Verify routing family + tier comparison work dynamically for new family
+    const kryptonId = parseStrictModelIdentity('Gemini Krypton (XHigh)', nextCatalog);
+    assert.equal(kryptonId.family, 'gemini-4-krypton');
+    assert.equal(
+      compareModelTier(kryptonId, parseStrictModelIdentity('Gemini Helium (XHigh)', nextCatalog)),
+      1,
+    );
+
+    // Same evidenceRevision number (7) must now yield a different health.evidenceRevision due to |c<gen>
+    const baseIdx2 = buildModelBaselineIndex(
+      pass2.records,
+      ts + 60_000,
+      undefined,
+      nextCatalog.modelEnums,
+      nextCatalog,
+    );
+    const routing2 = analyzeSessionRouting({
+      conversationId: 'conv-re-enrich',
+      records: pass2.records,
+      evidenceByKey: pass2.evidenceByKey,
+      baselineIndex: baseIdx2,
+      knownEnums: nextCatalog.modelEnums,
+      evidenceRevision: 7,
+      catalog: nextCatalog,
+    });
+    assert.notEqual(routing2.health.evidenceRevision, rev1);
+    assert.ok(routing2.health.evidenceRevision?.includes(`|c${nextCatalog.generation}`));
+
+    // Priced->unpriced protection on nominal re-resolution:
+    // If enum 1559 is later mapped to an unpriced Level 3 name, already-priced Gemini Helium must stay protected.
+    const unpricedEnumDoc: PricingCatalogJSON = JSON.parse(JSON.stringify(baseCatalog));
+    unpricedEnumDoc.revision = nextCatalog.revision + 1;
+    unpricedEnumDoc.modelEnums['1559'] = 'Gemini UnpricedFuture (XHigh)';
+    const unpricedCatalog = applyValidatedCatalog(unpricedEnumDoc);
+    assert.ok(unpricedCatalog !== null);
+    const passProtected = enrichRecordsWithGenRows(
+      pass1.records,
+      genRows,
+      8,
+      nominalModels,
+      unpricedCatalog,
+    );
+    assert.equal(passProtected.records[0].model, 'Gemini Helium (XHigh)');
+    assert.equal(passProtected.records[1].model, 'gemini-4-carbon-xhigh');
+  } finally {
+    resetCatalogToBundled();
+  }
 });

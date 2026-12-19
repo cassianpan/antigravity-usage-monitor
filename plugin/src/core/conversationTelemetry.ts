@@ -1,13 +1,17 @@
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import catalogData from '../../../shared/pricing-catalog.json' with { type: 'json' };
 import type {
   TelemetryMatchConfidence,
   ThinkingAccountingState,
   TranscriptRecord,
   TurnTelemetryEvidence,
 } from '../shared/types.ts';
+import {
+  getActiveCatalog,
+  subscribeCatalogChanges,
+  type CompiledModelCatalog,
+} from './catalogStore.ts';
 import { isDatabasePathSymlinkFree } from './fsSafe.ts';
 import { priceFor } from './pricing.ts';
 import { parseStrictModelIdentity } from './routingAnomaly.ts';
@@ -58,13 +62,20 @@ const SAFE_MODEL_NAME_RE = /^[A-Za-z0-9 .()_-]{1,64}$/;
 const DERIVED_TRAJECTORY_TYPE = 22;
 const DERIVED_PARENT_WANTED = new Set<number>([6]);
 
-const rawModelEnums = (catalogData as unknown as { modelEnums?: Record<string, string> }).modelEnums ?? {};
-export const KNOWN_MODEL_ENUMS = new Map<number, string>(
-  Object.entries(rawModelEnums)
-    .map(([k, v]) => [Number.parseInt(k, 10), v] as const)
-    .filter(([k, v]) => Number.isInteger(k) && k > 0 && typeof v === 'string' && v.length > 0),
-);
-const KNOWN_MODEL_ENUM_VALUES = new Set<string>(KNOWN_MODEL_ENUMS.values());
+export const KNOWN_MODEL_ENUMS = new Map<number, string>();
+const KNOWN_MODEL_ENUM_VALUES = new Set<string>();
+
+function syncKnownModelEnumsFromCatalog(catalog: CompiledModelCatalog): void {
+  KNOWN_MODEL_ENUMS.clear();
+  KNOWN_MODEL_ENUM_VALUES.clear();
+  for (const [k, v] of catalog.modelEnums.entries()) {
+    KNOWN_MODEL_ENUMS.set(k, v);
+    KNOWN_MODEL_ENUM_VALUES.add(v);
+  }
+}
+
+syncKnownModelEnumsFromCatalog(getActiveCatalog());
+subscribeCatalogChanges(syncKnownModelEnumsFromCatalog);
 
 let cachedSqliteCtor: SqliteDatabaseSyncCtor | null | undefined = undefined;
 
@@ -387,22 +398,27 @@ export function modelPriorityLevel(rawModel: string): number {
  * length <= 64, ASCII allowlist `[A-Za-z0-9 .()_-]`, Level 3, and either priced in `PricingCatalog`
  * or present in `KNOWN_MODEL_ENUMS` values so arbitrary prompt/body text can never enter the ledger.
  */
-export function isTrustedModelNameCandidate(raw: string, timestampMs: number): boolean {
+export function isTrustedModelNameCandidate(
+  raw: string,
+  timestampMs: number,
+  catalog: CompiledModelCatalog = getActiveCatalog(),
+): boolean {
   const trimmed = raw.trim();
   if (!SAFE_MODEL_NAME_RE.test(trimmed)) return false;
   if (modelPriorityLevel(trimmed) !== 3) return false;
-  if (KNOWN_MODEL_ENUM_VALUES.has(trimmed)) return true;
-  const parsed = parseStrictModelIdentity(trimmed);
+  if (catalog.modelEnumValues.has(trimmed)) return true;
+  const parsed = parseStrictModelIdentity(trimmed, catalog);
   if (parsed.family === 'unknown' || parsed.isOrchestratorWrapper) {
     return false;
   }
-  return priceFor(trimmed, timestampMs) !== null;
+  return priceFor(trimmed, timestampMs, catalog) !== null;
 }
 
 export function resolveEnrichedModel(
   transcriptModel: string,
   timestampMs: number,
   genRow: ConversationGenMetadataRow,
+  catalog: CompiledModelCatalog = getActiveCatalog(),
 ): string {
   // Precondition: never rewrite concrete Level 3 non-Orchestrator models.
   if (modelPriorityLevel(transcriptModel) > 2) {
@@ -410,10 +426,10 @@ export function resolveEnrichedModel(
   }
 
   let candidate: string | null = null;
-  if (genRow.modelName && isTrustedModelNameCandidate(genRow.modelName, timestampMs)) {
+  if (genRow.modelName && isTrustedModelNameCandidate(genRow.modelName, timestampMs, catalog)) {
     candidate = genRow.modelName.trim();
   } else if (genRow.modelEnum !== undefined) {
-    const mapped = KNOWN_MODEL_ENUMS.get(genRow.modelEnum);
+    const mapped = catalog.modelEnums.get(genRow.modelEnum);
     if (mapped && modelPriorityLevel(mapped) === 3) {
       candidate = mapped;
     }
@@ -423,7 +439,7 @@ export function resolveEnrichedModel(
     genRow.executionModelEnum !== undefined &&
     genRow.modelEnum === genRow.executionModelEnum
   ) {
-    const mapped = KNOWN_MODEL_ENUMS.get(genRow.executionModelEnum);
+    const mapped = catalog.modelEnums.get(genRow.executionModelEnum);
     if (mapped && modelPriorityLevel(mapped) === 3) {
       candidate = mapped;
     }
@@ -432,7 +448,10 @@ export function resolveEnrichedModel(
   if (!candidate) return transcriptModel;
 
   // Pricing protection: never replace a priced original model with an unpriced candidate.
-  if (priceFor(transcriptModel, timestampMs) !== null && priceFor(candidate, timestampMs) === null) {
+  if (
+    priceFor(transcriptModel, timestampMs, catalog) !== null &&
+    priceFor(candidate, timestampMs, catalog) === null
+  ) {
     return transcriptModel;
   }
   return candidate;
@@ -454,6 +473,7 @@ export function enrichRecordsWithGenRows(
   genRows: ConversationGenMetadataRow[],
   lookahead = 8,
   nominalModels?: readonly string[],
+  catalog: CompiledModelCatalog = getActiveCatalog(),
 ): {
   records: TranscriptRecord[];
   matchedCount: number;
@@ -527,7 +547,17 @@ export function enrichRecordsWithGenRows(
     };
     evidenceByKey.set(turnEvidenceKey(rec), evidence);
 
-    const mergedModel = resolveEnrichedModel(rec.model, rec.timestampMs, g);
+    // Resolve from nominal transcript model so catalog enum updates/corrections can re-resolve
+    // original Orchestrator/unknown (Level <= 2) turns while still protecting original Level 3 models
+    // and never downgrading an already-priced model to an unpriced candidate.
+    const reResolved = resolveEnrichedModel(nominalModel, rec.timestampMs, g, catalog);
+    const losesPricing =
+      priceFor(rec.model, rec.timestampMs, catalog) !== null &&
+      priceFor(reResolved, rec.timestampMs, catalog) === null;
+    const mergedModel =
+      !losesPricing && modelPriorityLevel(reResolved) >= modelPriorityLevel(rec.model)
+        ? reResolved
+        : rec.model;
     const mergedThinking = g.thinkingTokens ?? rec.thinkingTokens;
     const mergedTtft = g.ttftMs ?? rec.ttftMs;
     const mergedStreaming = g.streamingMs ?? rec.streamingMs;

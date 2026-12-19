@@ -5,6 +5,7 @@ import type {
   SessionRoutingHealth,
   TranscriptRecord,
 } from '../shared/types.ts';
+import { getActiveCatalog, type CompiledModelCatalog } from './catalogStore.ts';
 import type { SessionRoutingAnalysis } from './routingAnomaly.ts';
 import {
   cacheSavingsUSD,
@@ -45,8 +46,12 @@ function nonNegInt(value: number | undefined): number {
  * Resolves the base context window for a model and auto-scales up to the next
  * standard tier if `observedMaxTokens` exceeds the base window.
  */
-export function contextWindowForModel(modelId: string, observedMaxTokens?: number): number {
-  const key = normalizePricingKey(modelId);
+export function contextWindowForModel(
+  modelId: string,
+  observedMaxTokens?: number,
+  catalog: CompiledModelCatalog = getActiveCatalog(),
+): number {
+  const key = normalizePricingKey(modelId, catalog);
   let base = DEFAULT_CONTEXT_WINDOW_TOKENS;
 
   if (key) {
@@ -83,7 +88,7 @@ export function contextWindowForModel(modelId: string, observedMaxTokens?: numbe
       key.startsWith('o4 ')
     ) {
       base = 200_000;
-    } else if (isGeminiQuotaFamily(modelId)) {
+    } else if (isGeminiQuotaFamily(modelId, catalog)) {
       base = 1_000_000;
     }
   }
@@ -161,6 +166,7 @@ export function detectContextCompactions(
 export function buildSessionRequestItems(
   records: TranscriptRecord[],
   routingAnalysis?: SessionRoutingAnalysis,
+  catalog: CompiledModelCatalog = getActiveCatalog(),
 ): SessionDetailsBuildResult {
   if (records.length === 0) {
     return {
@@ -201,7 +207,7 @@ export function buildSessionRequestItems(
       peakContextTokens = contextTokens;
     }
 
-    const price = priceFor(rec.model, rec.timestampMs);
+    const price = priceFor(rec.model, rec.timestampMs, catalog);
     const isUnpriced = price === null;
     const estimatedCostUSD = price
       ? costUSD(price, uncachedInputTokens, cacheReadTokens, outputTokens)
@@ -311,6 +317,7 @@ export function buildSessionRequestItems(
   const contextWindowTokens = contextWindowForModel(
     latest.model,
     Math.max(currentTokens, peakContextTokens),
+    catalog,
   );
 
   const contextSummary: SessionContextSummary = {

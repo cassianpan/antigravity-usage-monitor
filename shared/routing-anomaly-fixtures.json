@@ -10,6 +10,46 @@
       "tierGroup": "gemini"
     },
     {
+      "input": "Gemini Neon (XHigh)",
+      "family": "gemini-4-neon",
+      "effort": "xhigh",
+      "isOrchestratorWrapper": false,
+      "isReasoningModel": true,
+      "tierGroup": "gemini"
+    },
+    {
+      "input": "Gemini Helium (XHigh)",
+      "family": "gemini-4-helium",
+      "effort": "xhigh",
+      "isOrchestratorWrapper": false,
+      "isReasoningModel": true,
+      "tierGroup": "gemini"
+    },
+    {
+      "input": "gemini-helium-xhigh",
+      "family": "gemini-4-helium",
+      "effort": "xhigh",
+      "isOrchestratorWrapper": false,
+      "isReasoningModel": true,
+      "tierGroup": "gemini"
+    },
+    {
+      "input": "gemini-4-helium",
+      "family": "gemini-4-helium",
+      "effort": "unspecified",
+      "isOrchestratorWrapper": false,
+      "isReasoningModel": true,
+      "tierGroup": "gemini"
+    },
+    {
+      "input": "Orchestrator (Helium)",
+      "family": "gemini-4-helium",
+      "effort": "unspecified",
+      "isOrchestratorWrapper": true,
+      "isReasoningModel": true,
+      "tierGroup": "gemini"
+    },
+    {
       "input": "gemini-4-neon",
       "family": "gemini-4-neon",
       "effort": "unspecified",
@@ -120,6 +160,9 @@
     { "from": "Gemini 4 Neon (High)", "to": "Gemini 4 Neon (XHigh)", "expected": -1 },
     { "from": "Gemini 4 Neon (XHigh)", "to": "gemini-4-neon", "expected": 0 },
     { "from": "Gemini 4 Hydrogen (High)", "to": "Gemini 3.8 Flash", "expected": 1 },
+    { "from": "Gemini 4 Carbon (High)", "to": "Gemini Helium (XHigh)", "expected": 1 },
+    { "from": "Gemini Helium (XHigh)", "to": "Gemini 4 Hydrogen (High)", "expected": 1 },
+    { "from": "Gemini Helium (XHigh)", "to": "Gemini 3.8 Flash", "expected": 1 },
     { "from": "Claude Opus 5.5 (High)", "to": "Gemini 4 Neon (XHigh)", "expected": 0 },
     { "from": "Claude Opus 5.5 (High)", "to": "Claude Sonnet 4.6 (Thinking)", "expected": 1 }
   ],
@@ -142,6 +185,16 @@
       "usageModelEnum": 1535,
       "rawModelId": "gemini-4-neon",
       "displayModelName": "Gemini 4 Neon (XHigh)",
+      "expectConflict": false
+    },
+    {
+      "name": "Helium enum 1559 with gemini-4-helium rawModelId and Gemini Helium (XHigh) -> no conflict",
+      "nominalModel": "gemini-helium-xhigh",
+      "matchConfidence": "exact_unique",
+      "chatModelEnum": 1559,
+      "usageModelEnum": 1559,
+      "rawModelId": "gemini-4-helium",
+      "displayModelName": "Gemini Helium (XHigh)",
       "expectConflict": false
     },
     {

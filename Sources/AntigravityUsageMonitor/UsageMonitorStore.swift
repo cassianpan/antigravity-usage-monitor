@@ -34,6 +34,7 @@ private struct RefreshPayload: Sendable {
     let refreshGeneration: UInt64
     let agentGeneration: UInt64
     let sourceConfigGeneration: UInt64
+    let catalogGeneration: UInt64
     let bridgeStatus: BridgeStatus
     let cliBinaryPath: String?
     let officialReport: OfficialQuotaReport
@@ -66,6 +67,7 @@ final class UsageMonitorStore {
     private let topologyStore: ConversationTopologyStore
     private let silentSyncer: SilentCLISyncer
     private let updateChecker: UpdateChecker
+    private let pricingCatalogUpdater: PricingCatalogUpdater
     let externalSourceStore: ExternalSourceStore
     let bridgeInstaller: StatusLineBridgeInstaller
     let pluginInstaller: AntigravityPluginInstaller
@@ -174,6 +176,8 @@ final class UsageMonitorStore {
     @ObservationIgnored private var retrySyncTask: Task<Void, Never>?
     @ObservationIgnored private var startupSyncTask: Task<Void, Never>?
     @ObservationIgnored private var startupUpdateCheckTask: Task<Void, Never>?
+    @ObservationIgnored private var startupCatalogRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var catalogRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var wakeGraceUntil: Date = .distantPast
     @ObservationIgnored private var consecutiveAuthRequiredCount: Int = 0
     @ObservationIgnored private var transientRetryAttempt: Int = 0
@@ -259,6 +263,15 @@ final class UsageMonitorStore {
         )
         self.silentSyncer = SilentCLISyncer(snapshotURL: bridgeInstaller.snapshotURL, evaluator: quotaEvaluator)
         self.updateChecker = UpdateChecker()
+        if let brainDirectory {
+            self.pricingCatalogUpdater = PricingCatalogUpdater(
+                cacheURL: brainDirectory.appendingPathComponent(".usage-monitor-pricing-catalog-v1.json"),
+                remoteRefreshEnabled: false
+            )
+        } else {
+            self.pricingCatalogUpdater = PricingCatalogUpdater()
+            self.pricingCatalogUpdater.loadCachedCatalogIfNewer()
+        }
 
         ExchangeRates.shared.refreshIfStale()
         refreshNow()
@@ -270,6 +283,11 @@ final class UsageMonitorStore {
 
         if brainDirectory == nil {
             scanExternalSourcesSilentlyOnStartup()
+            startupCatalogRefreshTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled else { return }
+                await self?.refreshPricingCatalogIfStale()
+            }
         }
 
         startupSyncTask = Task { [weak self] in
@@ -481,7 +499,13 @@ final class UsageMonitorStore {
                 let cliPath = SilentCLISyncer.locateAgyBinary()?.path
                 let snapshot = evaluator.loadSnapshot(from: installer.snapshotURL)
                 let official = evaluator.evaluate(snapshot: snapshot, now: now)
-                guard let scan = index.refreshDetailed(expectedSourceGeneration: targetSourceGen, now: now) else {
+                let activeCatalog = ModelCatalogRegistry.shared.current
+                let activeCatalogGen = activeCatalog.generation
+                guard let scan = index.refreshDetailed(
+                    expectedSourceGeneration: targetSourceGen,
+                    now: now,
+                    catalog: activeCatalog
+                ) else {
                     return nil
                 }
                 let evidenceSnap = index.telemetryEvidenceSnapshot()
@@ -530,7 +554,8 @@ final class UsageMonitorStore {
                     evidenceByConversationId: evidenceSnap.byConversationId,
                     switchSignalsByConversationId: switchSignalsByConv,
                     evidenceRevision: evidenceSnap.revision,
-                    conversationTitles: conversationTitles
+                    conversationTitles: conversationTitles,
+                    catalog: activeCatalog
                 )
                 let toolActivity = index.toolActivitySnapshot(now: now)
                 let activities = agg.buildSessionActivities(
@@ -538,7 +563,8 @@ final class UsageMonitorStore {
                     topology: topology,
                     toolActivityByConversation: toolActivity,
                     now: now,
-                    sessionRoutingHealth: local.sessionRoutingHealth
+                    sessionRoutingHealth: local.sessionRoutingHealth,
+                    catalog: activeCatalog
                 )
                 let calibrationWeekGeminiCostUSD: Double = {
                     if scan.calibrationEligibleRecords.count == scan.records.count {
@@ -551,7 +577,8 @@ final class UsageMonitorStore {
                         officialFiveHourResetTime: official.primaryFiveHour?.resetTime,
                         officialWeeklyResetTime: official.primaryWeekly?.resetTime,
                         billingDay: billingDay,
-                        includeRoutingAnalysis: false
+                        includeRoutingAnalysis: false,
+                        catalog: activeCatalog
                     ).week.geminiCostUSD
                 }()
                 let weeklyEstimate: QuotaCapacityEstimate? = {
@@ -566,7 +593,7 @@ final class UsageMonitorStore {
                     let alignedRecords = scan.calibrationEligibleRecords.filter { rec in
                         guard rec.timestamp >= weekStart && rec.timestamp <= cutoff else { return false }
                         if isGeminiBucket {
-                            return PricingCatalog.isGeminiQuotaFamily(rec.model)
+                            return activeCatalog.isGeminiQuotaFamily(rec.model)
                         }
                         return true
                     }
@@ -576,7 +603,8 @@ final class UsageMonitorStore {
                         now: cutoff,
                         officialWeeklyResetTime: weekly.resetTime,
                         billingDay: billingDay,
-                        includeRoutingAnalysis: false
+                        includeRoutingAnalysis: false,
+                        catalog: activeCatalog
                     ).week
                     return estimator.observeAndEstimateWeekly(
                         accountKey: official.email ?? "default",
@@ -596,6 +624,7 @@ final class UsageMonitorStore {
                     refreshGeneration: targetRefreshGen,
                     agentGeneration: targetAgentGen,
                     sourceConfigGeneration: scan.sourceGeneration,
+                    catalogGeneration: activeCatalogGen,
                     bridgeStatus: status,
                     cliBinaryPath: cliPath,
                     officialReport: official,
@@ -615,8 +644,10 @@ final class UsageMonitorStore {
                 self.isRefreshing = false
                 return
             }
-            guard let payload, payload.sourceConfigGeneration == self.sourceConfigGeneration else {
-                // Sources changed while refresh was in flight: immediately rerun with latest sources.
+            guard let payload,
+                  payload.sourceConfigGeneration == self.sourceConfigGeneration,
+                  payload.catalogGeneration == ModelCatalogRegistry.shared.currentGeneration else {
+                // Sources or pricing catalog changed while refresh was in flight: immediately rerun with latest snapshot.
                 self.refreshNow()
                 return
             }
@@ -654,6 +685,7 @@ final class UsageMonitorStore {
             }
 
             ExchangeRates.shared.refreshIfStale()
+            self.triggerPricingCatalogRefreshIfStale()
 
             if payload.officialReport.hasSnapshot,
                (payload.officialReport.primaryFiveHour != nil || payload.officialReport.primaryWeekly != nil),
@@ -782,6 +814,10 @@ final class UsageMonitorStore {
         startupSyncTask = nil
         startupUpdateCheckTask?.cancel()
         startupUpdateCheckTask = nil
+        startupCatalogRefreshTask?.cancel()
+        startupCatalogRefreshTask = nil
+        catalogRefreshTask?.cancel()
+        catalogRefreshTask = nil
         loginTerminalWatchTask?.cancel()
         loginTerminalWatchTask = nil
         uninstallBridgeTask?.cancel()
@@ -879,6 +915,21 @@ final class UsageMonitorStore {
         }
     }
 
+    private func triggerPricingCatalogRefreshIfStale() {
+        guard pricingCatalogUpdater.remoteRefreshEnabled, catalogRefreshTask == nil else { return }
+        catalogRefreshTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.catalogRefreshTask = nil }
+            await self.refreshPricingCatalogIfStale()
+        }
+    }
+
+    private func refreshPricingCatalogIfStale() async {
+        let updated = await pricingCatalogUpdater.refreshIfStale()
+        guard !Task.isCancelled, updated else { return }
+        refreshNow()
+    }
+
     private func startWakeObserver() {
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
@@ -891,6 +942,12 @@ final class UsageMonitorStore {
                 self.wakeGraceUntil = Date().addingTimeInterval(5.0)
                 self.transientRetryAttempt = 0
                 self.scheduleSilentRetry(afterSeconds: 5, force: true)
+                self.startupCatalogRefreshTask?.cancel()
+                self.startupCatalogRefreshTask = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(5))
+                    guard !Task.isCancelled else { return }
+                    await self?.refreshPricingCatalogIfStale()
+                }
             }
         }
     }

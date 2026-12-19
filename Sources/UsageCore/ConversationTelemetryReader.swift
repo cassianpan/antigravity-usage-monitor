@@ -286,38 +286,10 @@ public enum ConversationDBReadResult: Sendable, Equatable {
 public struct ConversationTelemetryReader: Sendable {
     public static let defaultMatchLookahead = 8
 
-    /// Known Antigravity model enum mappings (aligned with shared catalog & plugin side).
-    public static let knownModelEnums: [Int: String] = [
-        342: "GPT-OSS 120B (Medium)",
-        1016: "Gemini 3.1 Pro (High)",
-        1026: "Claude Opus 4.6 (Thinking)",
-        1035: "Claude Sonnet 4.6 (Thinking)",
-        1071: "Gemini 3.6 Flash (High)",
-        1132: "Gemini 3.5 Flash (High)",
-        1298: "Gemini 3.7 Flash",
-        1318: "Gemini 3.8 Flash",
-        1319: "Gemini 3.8 Flash (Medium)",
-        1320: "Gemini 3.8 Flash",
-        1401: "Claude Opus 5.5 (Medium)",
-        1402: "Claude Opus 5.5 (High)",
-        1417: "Gemini 4 Argon (High)",
-        1418: "Gemini 4 Argon (Medium)",
-        1419: "Gemini 4 Argon (Low)",
-        1427: "Gemini 4 Carbon (High)",
-        1437: "Gemini 4 Carbon (Medium)",
-        1525: "Gemini 4 Hydrogen (High)",
-        1526: "Gemini 4 Hydrogen (Medium)",
-        1528: "Gemini 4 Hydrogen (XHigh)",
-        1530: "Gemini 4 Hydrogen (High)",
-        1531: "Gemini 4 Hydrogen (XHigh)",
-        1532: "Gemini 4 Neon (High)",
-        1533: "Gemini 4 Neon (Medium)",
-        1535: "Gemini 4 Neon (XHigh)",
-        1537: "Orchestrator (Neon)",
-        1667: "Orchestrator (Carbon)",
-        1668: "Orchestrator (Argon)",
-        1669: "Gemini 4 Hydrogen (Orchestrator)",
-    ]
+    /// Known Antigravity model enum mappings from the active `ModelCatalogRegistry` snapshot.
+    public static var knownModelEnums: [Int: String] {
+        ModelCatalogRegistry.shared.current.modelEnums
+    }
 
     public let conversationsDirectory: URL
 
@@ -601,8 +573,6 @@ public struct ConversationTelemetryReader: Sendable {
         return 3
     }
 
-    private static let knownModelEnumValues: Set<String> = Set(knownModelEnums.values)
-
     /// Strict privacy & schema-drift guard for DB `chat.modelName` candidates:
     /// length <= 64, ASCII allowlist `[A-Za-z0-9 .()_-]`, Level 3, and either priced in `PricingCatalog`
     /// or present in `knownModelEnums.values` so arbitrary prompt/body text can never be persisted as `m`.
@@ -610,6 +580,14 @@ public struct ConversationTelemetryReader: Sendable {
         _ raw: String,
         at timestamp: Date,
         pricing: PricingCatalog = .default
+    ) -> Bool {
+        isTrustedModelNameCandidate(raw, at: timestamp, catalog: pricing.resolveSnapshot())
+    }
+
+    static func isTrustedModelNameCandidate(
+        _ raw: String,
+        at timestamp: Date,
+        catalog: CompiledModelCatalog
     ) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 64 else { return false }
@@ -625,10 +603,10 @@ public struct ConversationTelemetryReader: Sendable {
             if !ok { return false }
         }
         guard modelPriorityLevel(trimmed) == 3 else { return false }
-        if knownModelEnumValues.contains(trimmed) { return true }
-        let parsed = RoutingAnomalyDetector.parseStrictModelIdentity(trimmed)
+        if catalog.modelEnumValues.contains(trimmed) { return true }
+        let parsed = catalog.parseStrictModelIdentity(trimmed)
         guard parsed.family != "unknown", !parsed.isOrchestratorWrapper else { return false }
-        return pricing.price(for: trimmed, at: timestamp) != nil
+        return catalog.price(for: trimmed, at: timestamp) != nil
     }
 
     /// Resolves a replacement model name strictly for Level <= 2 (Orchestrator family / unknown) records,
@@ -639,6 +617,20 @@ public struct ConversationTelemetryReader: Sendable {
         genRow: ConversationGenMetadataRow,
         pricing: PricingCatalog = .default
     ) -> String {
+        resolveEnrichedModel(
+            transcriptModel: transcriptModel,
+            at: timestamp,
+            genRow: genRow,
+            catalog: pricing.resolveSnapshot()
+        )
+    }
+
+    static func resolveEnrichedModel(
+        transcriptModel: String,
+        at timestamp: Date,
+        genRow: ConversationGenMetadataRow,
+        catalog: CompiledModelCatalog
+    ) -> String {
         // Precondition: never rewrite concrete Level 3 non-Orchestrator models.
         guard modelPriorityLevel(transcriptModel) <= 2 else {
             return transcriptModel
@@ -646,15 +638,15 @@ public struct ConversationTelemetryReader: Sendable {
 
         var candidate: String? = nil
         if let name = genRow.modelName,
-           isTrustedModelNameCandidate(name, at: timestamp, pricing: pricing) {
+           isTrustedModelNameCandidate(name, at: timestamp, catalog: catalog) {
             candidate = name.trimmingCharacters(in: .whitespacesAndNewlines)
         } else if let mEnum = genRow.modelEnum,
-                  let mapped = knownModelEnums[mEnum],
+                  let mapped = catalog.modelEnums[mEnum],
                   modelPriorityLevel(mapped) == 3 {
             candidate = mapped
         } else if let execEnum = genRow.executionModelEnum,
                   genRow.modelEnum == execEnum,
-                  let mapped = knownModelEnums[execEnum],
+                  let mapped = catalog.modelEnums[execEnum],
                   modelPriorityLevel(mapped) == 3 {
             candidate = mapped
         }
@@ -664,8 +656,8 @@ public struct ConversationTelemetryReader: Sendable {
         }
 
         // Pricing protection: if original model is priced, never replace with an unpriced candidate.
-        if pricing.price(for: transcriptModel, at: timestamp) != nil,
-           pricing.price(for: resolved, at: timestamp) == nil {
+        if catalog.price(for: transcriptModel, at: timestamp) != nil,
+           catalog.price(for: resolved, at: timestamp) == nil {
             return transcriptModel
         }
         return resolved
@@ -701,6 +693,7 @@ public struct ConversationTelemetryReader: Sendable {
             return (records, 0, [:])
         }
 
+        let catalog = pricing.resolveSnapshot()
         var result = records
         var evidenceByKey: [TurnEvidenceKey: TurnTelemetryEvidence] = [:]
         var genCursor = 0
@@ -760,9 +753,27 @@ public struct ConversationTelemetryReader: Sendable {
             )
             evidenceByKey[TurnEvidenceKey(record: rec)] = evidence
 
-            let mergedModel = resolveModels
-                ? resolveEnrichedModel(transcriptModel: rec.model, at: rec.timestamp, genRow: g, pricing: pricing)
-                : rec.model
+            // Resolve from nominal transcript model so catalog enum updates/corrections can re-resolve
+            // original Orchestrator/unknown (Level <= 2) turns while still protecting original Level 3 models
+            // and never downgrading an already-priced model to an unpriced candidate.
+            let mergedModel: String
+            if resolveModels {
+                let reResolved = resolveEnrichedModel(
+                    transcriptModel: nominal,
+                    at: rec.timestamp,
+                    genRow: g,
+                    catalog: catalog
+                )
+                let losesPricing = (catalog.price(for: rec.model, at: rec.timestamp) != nil)
+                    && (catalog.price(for: reResolved, at: rec.timestamp) == nil)
+                if !losesPricing, modelPriorityLevel(reResolved) >= modelPriorityLevel(rec.model) {
+                    mergedModel = reResolved
+                } else {
+                    mergedModel = rec.model
+                }
+            } else {
+                mergedModel = rec.model
+            }
 
             let mergedThinking = g.thinkingTokens ?? rec.thinkingTokens
             let mergedTtft = g.ttftMs ?? rec.ttftMs

@@ -2441,7 +2441,17 @@ test('T4 routing anomaly UI: zero noise when ok, badges/filters/tips in wide & n
       hardCount: 0,
       suspectedCount: 0,
       switchCount: 0,
-      evidenceRevision: '1|v1:m1:s25',
+      evidenceRevision: '1|v1:m1:s25|c1',
+    },
+  });
+  const k1CatalogBumped = computeSessionRequestsCacheKey({
+    ...baseSession,
+    routingHealth: {
+      status: 'ok',
+      hardCount: 0,
+      suspectedCount: 0,
+      switchCount: 0,
+      evidenceRevision: '1|v1:m1:s25|c2',
     },
   });
   const k2 = computeSessionRequestsCacheKey({
@@ -2451,9 +2461,10 @@ test('T4 routing anomaly UI: zero noise when ok, badges/filters/tips in wide & n
       hardCount: 1,
       suspectedCount: 0,
       switchCount: 0,
-      evidenceRevision: '2|v1:m1:s25',
+      evidenceRevision: '2|v1:m1:s25|c2',
     },
   });
+  assert.notEqual(k1, k1CatalogBumped, 'Catalog hot-update generation suffix must invalidate open session detail cache');
   assert.notEqual(k1, k2);
 
   // 3. Hard + suspected + switch events render cleanly across wide focus, narrow sidebar, table, request details, and hover tip

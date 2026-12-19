@@ -6,6 +6,11 @@ import type {
   TurnSwitchSignal,
   TurnTelemetryEvidence,
 } from '../shared/types.ts';
+import {
+  getActiveCatalog,
+  type CompiledModelCatalog,
+  type RoutingFamilySpec,
+} from './catalogStore.ts';
 
 export type ModelEffort =
   | 'xhigh'
@@ -49,317 +54,7 @@ const EFFORT_RANK: Record<ModelEffort, number> = {
   xhigh: 5,
 };
 
-interface FamilySpec {
-  family: string;
-  label: string;
-  tierGroup: string;
-  familyRank: number;
-  reasoningByDefault: boolean;
-}
-
-const FAMILY_SPECS: Record<string, FamilySpec> = {
-  'gemini-4-neon': {
-    family: 'gemini-4-neon',
-    label: 'Gemini 4 Neon',
-    tierGroup: 'gemini',
-    familyRank: 600,
-    reasoningByDefault: true,
-  },
-  'gemini-4-carbon': {
-    family: 'gemini-4-carbon',
-    label: 'Gemini 4 Carbon',
-    tierGroup: 'gemini',
-    familyRank: 500,
-    reasoningByDefault: true,
-  },
-  'gemini-4-argon': {
-    family: 'gemini-4-argon',
-    label: 'Gemini 4 Argon',
-    tierGroup: 'gemini',
-    familyRank: 450,
-    reasoningByDefault: true,
-  },
-  'gemini-4-hydrogen': {
-    family: 'gemini-4-hydrogen',
-    label: 'Gemini 4 Hydrogen',
-    tierGroup: 'gemini',
-    familyRank: 400,
-    reasoningByDefault: true,
-  },
-  'gemini-3.1-pro': {
-    family: 'gemini-3.1-pro',
-    label: 'Gemini 3.1 Pro',
-    tierGroup: 'gemini',
-    familyRank: 360,
-    reasoningByDefault: true,
-  },
-  'gemini-3-pro': {
-    family: 'gemini-3-pro',
-    label: 'Gemini 3 Pro',
-    tierGroup: 'gemini',
-    familyRank: 350,
-    reasoningByDefault: true,
-  },
-  'gemini-2.5-pro': {
-    family: 'gemini-2.5-pro',
-    label: 'Gemini 2.5 Pro',
-    tierGroup: 'gemini',
-    familyRank: 320,
-    reasoningByDefault: true,
-  },
-  'gemini-3.8-flash': {
-    family: 'gemini-3.8-flash',
-    label: 'Gemini 3.8 Flash',
-    tierGroup: 'gemini',
-    familyRank: 230,
-    reasoningByDefault: false,
-  },
-  'gemini-3.7-flash': {
-    family: 'gemini-3.7-flash',
-    label: 'Gemini 3.7 Flash',
-    tierGroup: 'gemini',
-    familyRank: 220,
-    reasoningByDefault: false,
-  },
-  'gemini-3.6-flash': {
-    family: 'gemini-3.6-flash',
-    label: 'Gemini 3.6 Flash',
-    tierGroup: 'gemini',
-    familyRank: 210,
-    reasoningByDefault: false,
-  },
-  'gemini-3.5-flash': {
-    family: 'gemini-3.5-flash',
-    label: 'Gemini 3.5 Flash',
-    tierGroup: 'gemini',
-    familyRank: 200,
-    reasoningByDefault: false,
-  },
-  'gemini-3-flash': {
-    family: 'gemini-3-flash',
-    label: 'Gemini 3 Flash',
-    tierGroup: 'gemini',
-    familyRank: 190,
-    reasoningByDefault: false,
-  },
-  'gemini-2.5-flash': {
-    family: 'gemini-2.5-flash',
-    label: 'Gemini 2.5 Flash',
-    tierGroup: 'gemini',
-    familyRank: 180,
-    reasoningByDefault: false,
-  },
-  'model-tier-flash': {
-    family: 'model-tier-flash',
-    label: 'Flash',
-    tierGroup: 'gemini',
-    familyRank: 180,
-    reasoningByDefault: false,
-  },
-  'gemini-3.5-flash-lite': {
-    family: 'gemini-3.5-flash-lite',
-    label: 'Gemini 3.5 Flash Lite',
-    tierGroup: 'gemini',
-    familyRank: 120,
-    reasoningByDefault: false,
-  },
-  'gemini-3.1-flash-lite': {
-    family: 'gemini-3.1-flash-lite',
-    label: 'Gemini 3.1 Flash Lite',
-    tierGroup: 'gemini',
-    familyRank: 110,
-    reasoningByDefault: false,
-  },
-  'gemini-2.5-flash-lite': {
-    family: 'gemini-2.5-flash-lite',
-    label: 'Gemini 2.5 Flash Lite',
-    tierGroup: 'gemini',
-    familyRank: 100,
-    reasoningByDefault: false,
-  },
-  'gemini-2.0-flash': {
-    family: 'gemini-2.0-flash',
-    label: 'Gemini 2.0 Flash',
-    tierGroup: 'gemini',
-    familyRank: 90,
-    reasoningByDefault: false,
-  },
-  'model-tier-flash-lite': {
-    family: 'model-tier-flash-lite',
-    label: 'Flash Lite',
-    tierGroup: 'gemini',
-    familyRank: 100,
-    reasoningByDefault: false,
-  },
-  'claude-opus-5.5': {
-    family: 'claude-opus-5.5',
-    label: 'Claude Opus 5.5',
-    tierGroup: 'claude',
-    familyRank: 600,
-    reasoningByDefault: true,
-  },
-  'claude-opus-4.6': {
-    family: 'claude-opus-4.6',
-    label: 'Claude Opus 4.6',
-    tierGroup: 'claude',
-    familyRank: 520,
-    reasoningByDefault: true,
-  },
-  'claude-opus-4.5': {
-    family: 'claude-opus-4.5',
-    label: 'Claude Opus 4.5',
-    tierGroup: 'claude',
-    familyRank: 510,
-    reasoningByDefault: false,
-  },
-  'claude-opus-4': {
-    family: 'claude-opus-4',
-    label: 'Claude Opus 4',
-    tierGroup: 'claude',
-    familyRank: 500,
-    reasoningByDefault: false,
-  },
-  'claude-sonnet-4.6': {
-    family: 'claude-sonnet-4.6',
-    label: 'Claude Sonnet 4.6',
-    tierGroup: 'claude',
-    familyRank: 340,
-    reasoningByDefault: false,
-  },
-  'claude-sonnet-4.5': {
-    family: 'claude-sonnet-4.5',
-    label: 'Claude Sonnet 4.5',
-    tierGroup: 'claude',
-    familyRank: 330,
-    reasoningByDefault: false,
-  },
-  'claude-sonnet-4': {
-    family: 'claude-sonnet-4',
-    label: 'Claude Sonnet 4',
-    tierGroup: 'claude',
-    familyRank: 320,
-    reasoningByDefault: false,
-  },
-  'claude-sonnet-3.7': {
-    family: 'claude-sonnet-3.7',
-    label: 'Claude Sonnet 3.7',
-    tierGroup: 'claude',
-    familyRank: 310,
-    reasoningByDefault: false,
-  },
-  'claude-sonnet-3.5': {
-    family: 'claude-sonnet-3.5',
-    label: 'Claude Sonnet 3.5',
-    tierGroup: 'claude',
-    familyRank: 300,
-    reasoningByDefault: false,
-  },
-  'claude-haiku-4.5': {
-    family: 'claude-haiku-4.5',
-    label: 'Claude Haiku 4.5',
-    tierGroup: 'claude',
-    familyRank: 120,
-    reasoningByDefault: false,
-  },
-  'claude-haiku-3.5': {
-    family: 'claude-haiku-3.5',
-    label: 'Claude Haiku 3.5',
-    tierGroup: 'claude',
-    familyRank: 100,
-    reasoningByDefault: false,
-  },
-  'gpt-oss-120b': {
-    family: 'gpt-oss-120b',
-    label: 'GPT-OSS 120B',
-    tierGroup: 'openai',
-    familyRank: 300,
-    reasoningByDefault: false,
-  },
-  'gpt-5.4': {
-    family: 'gpt-5.4',
-    label: 'GPT-5.4',
-    tierGroup: 'openai',
-    familyRank: 540,
-    reasoningByDefault: true,
-  },
-  'gpt-5.3': {
-    family: 'gpt-5.3',
-    label: 'GPT-5.3',
-    tierGroup: 'openai',
-    familyRank: 530,
-    reasoningByDefault: true,
-  },
-  'gpt-5.2': {
-    family: 'gpt-5.2',
-    label: 'GPT-5.2',
-    tierGroup: 'openai',
-    familyRank: 520,
-    reasoningByDefault: true,
-  },
-  'gpt-5.1': {
-    family: 'gpt-5.1',
-    label: 'GPT-5.1',
-    tierGroup: 'openai',
-    familyRank: 510,
-    reasoningByDefault: true,
-  },
-  'gpt-5': {
-    family: 'gpt-5',
-    label: 'GPT-5',
-    tierGroup: 'openai',
-    familyRank: 500,
-    reasoningByDefault: true,
-  },
-  'gpt-4.1': {
-    family: 'gpt-4.1',
-    label: 'GPT-4.1',
-    tierGroup: 'openai',
-    familyRank: 350,
-    reasoningByDefault: false,
-  },
-  'gpt-4o': {
-    family: 'gpt-4o',
-    label: 'GPT-4o',
-    tierGroup: 'openai',
-    familyRank: 300,
-    reasoningByDefault: false,
-  },
-  'o3-pro': {
-    family: 'o3-pro',
-    label: 'o3 Pro',
-    tierGroup: 'openai',
-    familyRank: 550,
-    reasoningByDefault: true,
-  },
-  o3: {
-    family: 'o3',
-    label: 'o3',
-    tierGroup: 'openai',
-    familyRank: 500,
-    reasoningByDefault: true,
-  },
-  'o4-mini': {
-    family: 'o4-mini',
-    label: 'o4-mini',
-    tierGroup: 'openai',
-    familyRank: 360,
-    reasoningByDefault: true,
-  },
-  'o3-mini': {
-    family: 'o3-mini',
-    label: 'o3-mini',
-    tierGroup: 'openai',
-    familyRank: 350,
-    reasoningByDefault: true,
-  },
-  o1: {
-    family: 'o1',
-    label: 'o1',
-    tierGroup: 'openai',
-    familyRank: 480,
-    reasoningByDefault: true,
-  },
-};
+type FamilySpec = RoutingFamilySpec;
 
 function effortDisplaySuffix(effort: ModelEffort): string {
   switch (effort) {
@@ -408,7 +103,10 @@ function buildIdentity(
  * Rejects arbitrary prose sentences (even when containing a known model name) by requiring
  * every token to be consumed by known model family tokens or allowed modifier tokens.
  */
-export function parseStrictModelIdentity(raw: string | null | undefined): ModelIdentity {
+export function parseStrictModelIdentity(
+  raw: string | null | undefined,
+  catalog: CompiledModelCatalog = getActiveCatalog(),
+): ModelIdentity {
   if (typeof raw !== 'string') return UNKNOWN_MODEL_IDENTITY;
   const trimmed = raw.trim();
   if (!trimmed || !STRICT_ALLOWED_RE.test(trimmed)) {
@@ -505,153 +203,19 @@ export function parseStrictModelIdentity(raw: string | null | undefined): ModelI
     };
   }
 
-  // Exact strict grammar match over `core` — zero extra/unconsumed tokens allowed.
+  // Exact strict grammar match over `core` using catalog routingFamilies — zero extra/unconsumed tokens allowed.
   const key = core.join(' ');
-  let spec: FamilySpec | undefined;
-
-  // 1. Gemini 4 codenames (also supports "Orchestrator (Neon)" where core is just ["neon"])
-  if (key === 'gemini 4 neon' || (isOrchestratorWrapper && key === 'neon')) {
-    spec = FAMILY_SPECS['gemini-4-neon'];
-  } else if (key === 'gemini 4 carbon' || (isOrchestratorWrapper && key === 'carbon')) {
-    spec = FAMILY_SPECS['gemini-4-carbon'];
-  } else if (key === 'gemini 4 argon' || (isOrchestratorWrapper && key === 'argon')) {
-    spec = FAMILY_SPECS['gemini-4-argon'];
-  } else if (key === 'gemini 4 hydrogen' || (isOrchestratorWrapper && key === 'hydrogen')) {
-    spec = FAMILY_SPECS['gemini-4-hydrogen'];
-  } else if (key === 'gemini pro' && isOrchestratorWrapper) {
+  let spec: FamilySpec | undefined = catalog.routingFamilyByMatchKey.get(key);
+  if (!spec && isOrchestratorWrapper) {
+    spec = catalog.routingFamilyByOrchestratorShortKey.get(key);
+  }
+  if (!spec && isOrchestratorWrapper && key === 'gemini pro') {
     // e.g. `gemini-pro-orchestrator` -> generic orchestrator shell
     return {
       ...UNKNOWN_MODEL_IDENTITY,
       isOrchestratorWrapper: true,
       canonicalLabel: 'Orchestrator',
     };
-  } else if (key === 'gemini 3.1 pro' || key === 'gemini 3 1 pro') {
-    spec = FAMILY_SPECS['gemini-3.1-pro'];
-  } else if (key === 'gemini 3 pro') {
-    spec = FAMILY_SPECS['gemini-3-pro'];
-  } else if (key === 'gemini 2.5 pro' || key === 'gemini 2 5 pro') {
-    spec = FAMILY_SPECS['gemini-2.5-pro'];
-  } else if (key === 'gemini 3.8 flash' || key === 'gemini 3 8 flash') {
-    spec = FAMILY_SPECS['gemini-3.8-flash'];
-  } else if (key === 'gemini 3.7 flash' || key === 'gemini 3 7 flash') {
-    spec = FAMILY_SPECS['gemini-3.7-flash'];
-  } else if (key === 'gemini 3.6 flash' || key === 'gemini 3 6 flash') {
-    spec = FAMILY_SPECS['gemini-3.6-flash'];
-  } else if (key === 'gemini 3.5 flash' || key === 'gemini 3 5 flash') {
-    spec = FAMILY_SPECS['gemini-3.5-flash'];
-  } else if (key === 'gemini 3 flash') {
-    spec = FAMILY_SPECS['gemini-3-flash'];
-  } else if (key === 'gemini 2.5 flash' || key === 'gemini 2 5 flash') {
-    spec = FAMILY_SPECS['gemini-2.5-flash'];
-  } else if (key === 'gemini 3.5 flash lite' || key === 'gemini 3 5 flash lite') {
-    spec = FAMILY_SPECS['gemini-3.5-flash-lite'];
-  } else if (key === 'gemini 3.1 flash lite' || key === 'gemini 3 1 flash lite') {
-    spec = FAMILY_SPECS['gemini-3.1-flash-lite'];
-  } else if (key === 'gemini 2.5 flash lite' || key === 'gemini 2 5 flash lite') {
-    spec = FAMILY_SPECS['gemini-2.5-flash-lite'];
-  } else if (key === 'gemini 2.0 flash' || key === 'gemini 2 0 flash') {
-    spec = FAMILY_SPECS['gemini-2.0-flash'];
-  } else if (key === 'model tier flash') {
-    spec = FAMILY_SPECS['model-tier-flash'];
-  } else if (key === 'model tier flash lite') {
-    spec = FAMILY_SPECS['model-tier-flash-lite'];
-  }
-  // 2. Claude family (supports both `claude opus 5.5` and `claude 5 5 opus` / `claude opus 5 5`)
-  else if (
-    key === 'claude opus 5.5' ||
-    key === 'claude opus 5 5' ||
-    key === 'claude 5.5 opus' ||
-    key === 'claude 5 5 opus'
-  ) {
-    spec = FAMILY_SPECS['claude-opus-5.5'];
-  } else if (
-    key === 'claude opus 4.6' ||
-    key === 'claude opus 4 6' ||
-    key === 'claude 4.6 opus' ||
-    key === 'claude 4 6 opus'
-  ) {
-    spec = FAMILY_SPECS['claude-opus-4.6'];
-  } else if (
-    key === 'claude opus 4.5' ||
-    key === 'claude opus 4 5' ||
-    key === 'claude 4.5 opus' ||
-    key === 'claude 4 5 opus'
-  ) {
-    spec = FAMILY_SPECS['claude-opus-4.5'];
-  } else if (key === 'claude opus 4' || key === 'claude 4 opus') {
-    spec = FAMILY_SPECS['claude-opus-4'];
-  } else if (
-    key === 'claude sonnet 4.6' ||
-    key === 'claude sonnet 4 6' ||
-    key === 'claude 4.6 sonnet' ||
-    key === 'claude 4 6 sonnet'
-  ) {
-    spec = FAMILY_SPECS['claude-sonnet-4.6'];
-  } else if (
-    key === 'claude sonnet 4.5' ||
-    key === 'claude sonnet 4 5' ||
-    key === 'claude 4.5 sonnet' ||
-    key === 'claude 4 5 sonnet'
-  ) {
-    spec = FAMILY_SPECS['claude-sonnet-4.5'];
-  } else if (key === 'claude sonnet 4' || key === 'claude 4 sonnet') {
-    spec = FAMILY_SPECS['claude-sonnet-4'];
-  } else if (
-    key === 'claude sonnet 3.7' ||
-    key === 'claude sonnet 3 7' ||
-    key === 'claude 3.7 sonnet' ||
-    key === 'claude 3 7 sonnet'
-  ) {
-    spec = FAMILY_SPECS['claude-sonnet-3.7'];
-  } else if (
-    key === 'claude sonnet 3.5' ||
-    key === 'claude sonnet 3 5' ||
-    key === 'claude 3.5 sonnet' ||
-    key === 'claude 3 5 sonnet'
-  ) {
-    spec = FAMILY_SPECS['claude-sonnet-3.5'];
-  } else if (
-    key === 'claude haiku 4.5' ||
-    key === 'claude haiku 4 5' ||
-    key === 'claude 4.5 haiku' ||
-    key === 'claude 4 5 haiku'
-  ) {
-    spec = FAMILY_SPECS['claude-haiku-4.5'];
-  } else if (
-    key === 'claude haiku 3.5' ||
-    key === 'claude haiku 3 5' ||
-    key === 'claude 3.5 haiku' ||
-    key === 'claude 3 5 haiku'
-  ) {
-    spec = FAMILY_SPECS['claude-haiku-3.5'];
-  }
-  // 3. OpenAI / GPT-OSS family
-  else if (key === 'gpt oss 120b') {
-    spec = FAMILY_SPECS['gpt-oss-120b'];
-  } else if (key === 'gpt 5.4' || key === 'gpt 5 4') {
-    spec = FAMILY_SPECS['gpt-5.4'];
-  } else if (key === 'gpt 5.3' || key === 'gpt 5 3' || key === 'gpt 5.3 codex') {
-    spec = FAMILY_SPECS['gpt-5.3'];
-  } else if (key === 'gpt 5.2' || key === 'gpt 5 2' || key === 'gpt 5.2 codex') {
-    spec = FAMILY_SPECS['gpt-5.2'];
-  } else if (key === 'gpt 5.1' || key === 'gpt 5 1' || key === 'gpt 5.1 codex') {
-    spec = FAMILY_SPECS['gpt-5.1'];
-  } else if (key === 'gpt 5' || key === 'gpt 5 codex') {
-    spec = FAMILY_SPECS['gpt-5'];
-  } else if (key === 'gpt 4.1' || key === 'gpt 4 1') {
-    spec = FAMILY_SPECS['gpt-4.1'];
-  } else if (key === 'gpt 4o') {
-    spec = FAMILY_SPECS['gpt-4o'];
-  } else if (key === 'o3 pro') {
-    spec = FAMILY_SPECS['o3-pro'];
-  } else if (key === 'o3') {
-    spec = FAMILY_SPECS.o3;
-  } else if (key === 'o4 mini') {
-    spec = FAMILY_SPECS['o4-mini'];
-  } else if (key === 'o3 mini') {
-    spec = FAMILY_SPECS['o3-mini'];
-  } else if (key === 'o1') {
-    spec = FAMILY_SPECS.o1;
   }
 
   if (!spec) {
@@ -720,11 +284,12 @@ export function identitiesConflict(a: ModelIdentity, b: ModelIdentity): boolean 
 export function resolveModelIdentityFromEnum(
   enumVal: number | undefined,
   knownEnums: ReadonlyMap<number, string>,
+  catalog: CompiledModelCatalog = getActiveCatalog(),
 ): ModelIdentity {
   if (enumVal === undefined) return UNKNOWN_MODEL_IDENTITY;
   const label = knownEnums.get(enumVal);
   if (!label) return UNKNOWN_MODEL_IDENTITY;
-  return parseStrictModelIdentity(label);
+  return parseStrictModelIdentity(label, catalog);
 }
 
 export interface FieldMismatchMatch {
@@ -744,19 +309,20 @@ export interface FieldMismatchMatch {
 export function detectFieldMismatch(
   evidence: TurnTelemetryEvidence,
   knownEnums: ReadonlyMap<number, string>,
+  catalog: CompiledModelCatalog = getActiveCatalog(),
 ): FieldMismatchMatch | null {
   if (evidence.matchConfidence === 'unmatched') {
     return null;
   }
 
-  const chatId = resolveModelIdentityFromEnum(evidence.chatModelEnum, knownEnums);
-  const usageId = resolveModelIdentityFromEnum(evidence.usageModelEnum, knownEnums);
-  const execId = resolveModelIdentityFromEnum(evidence.executionModelEnum, knownEnums);
-  const rawId = parseStrictModelIdentity(evidence.rawModelId);
-  const dispId = parseStrictModelIdentity(evidence.displayModelName);
+  const chatId = resolveModelIdentityFromEnum(evidence.chatModelEnum, knownEnums, catalog);
+  const usageId = resolveModelIdentityFromEnum(evidence.usageModelEnum, knownEnums, catalog);
+  const execId = resolveModelIdentityFromEnum(evidence.executionModelEnum, knownEnums, catalog);
+  const rawId = parseStrictModelIdentity(evidence.rawModelId, catalog);
+  const dispId = parseStrictModelIdentity(evidence.displayModelName, catalog);
   const nominalId =
     evidence.matchConfidence === 'exact_unique'
-      ? parseStrictModelIdentity(evidence.nominalModel)
+      ? parseStrictModelIdentity(evidence.nominalModel, catalog)
       : UNKNOWN_MODEL_IDENTITY;
 
   // Orchestrator wrapper on chat/nominal legitimately delegates to concrete models.
@@ -980,19 +546,20 @@ function resolveEffectiveIdentity(
   rec: TranscriptRecord,
   evidence: TurnTelemetryEvidence | undefined,
   knownEnums: ReadonlyMap<number, string>,
+  catalog: CompiledModelCatalog,
 ): ModelIdentity {
-  const fromRec = parseStrictModelIdentity(rec.model);
+  const fromRec = parseStrictModelIdentity(rec.model, catalog);
   if (fromRec.family !== 'unknown' && !fromRec.isOrchestratorWrapper) {
     return fromRec;
   }
   if (evidence) {
-    const fromUsage = resolveModelIdentityFromEnum(evidence.usageModelEnum, knownEnums);
+    const fromUsage = resolveModelIdentityFromEnum(evidence.usageModelEnum, knownEnums, catalog);
     if (fromUsage.family !== 'unknown' && !fromUsage.isOrchestratorWrapper) return fromUsage;
-    const fromChat = resolveModelIdentityFromEnum(evidence.chatModelEnum, knownEnums);
+    const fromChat = resolveModelIdentityFromEnum(evidence.chatModelEnum, knownEnums, catalog);
     if (fromChat.family !== 'unknown' && !fromChat.isOrchestratorWrapper) return fromChat;
-    const fromDisp = parseStrictModelIdentity(evidence.displayModelName);
+    const fromDisp = parseStrictModelIdentity(evidence.displayModelName, catalog);
     if (fromDisp.family !== 'unknown' && !fromDisp.isOrchestratorWrapper) return fromDisp;
-    const fromRaw = parseStrictModelIdentity(evidence.rawModelId);
+    const fromRaw = parseStrictModelIdentity(evidence.rawModelId, catalog);
     if (fromRaw.family !== 'unknown' && !fromRaw.isOrchestratorWrapper) return fromRaw;
   }
   return fromRec;
@@ -1133,8 +700,10 @@ export function buildModelBaselineIndex(
   allRecords: readonly TranscriptRecord[],
   nowMs: number,
   evidenceByConversationId?: ReadonlyMap<string, ReadonlyMap<string, TurnTelemetryEvidence>>,
-  knownEnums: ReadonlyMap<number, string> = new Map(),
+  knownEnums?: ReadonlyMap<number, string>,
+  catalog: CompiledModelCatalog = getActiveCatalog(),
 ): ModelBaselineIndex {
+  const effectiveEnums = knownEnums ?? catalog.modelEnums;
   const cutoffMs = nowMs - BASELINE_WINDOW_MS;
   const buckets = new Map<string, ModelBaselineBucket>();
 
@@ -1150,7 +719,7 @@ export function buildModelBaselineIndex(
   let sampleCountTotal = 0;
   for (const rec of recent) {
     const ev = evidenceByConversationId?.get(rec.conversationId)?.get(makeTurnKey(rec));
-    const identity = resolveEffectiveIdentity(rec, ev, knownEnums);
+    const identity = resolveEffectiveIdentity(rec, ev, effectiveEnums, catalog);
     if (identity.family === 'unknown' || identity.isOrchestratorWrapper) continue;
 
     const outTok = Math.max(0, Math.trunc(rec.outputTokens));
@@ -1394,6 +963,7 @@ function matchSuspectedTargetModel(params: {
   baselineIndex: ModelBaselineIndex;
   conversationId: string;
   beforeTimestampMs: number;
+  catalog: CompiledModelCatalog;
 }): string | null {
   const {
     currentIdentity,
@@ -1499,7 +1069,7 @@ function matchSuspectedTargetModel(params: {
     // same-family effort downgrades keep the explicit effort label.
     const displayLabel =
       cand.family !== currentIdentity.family
-        ? (FAMILY_SPECS[cand.family]?.label ?? cand.canonicalLabel)
+        ? (params.catalog.routingFamiliesById.get(cand.family)?.label ?? cand.canonicalLabel)
         : cand.canonicalLabel;
 
     const existing = bestByLabel.get(displayLabel);
@@ -1536,11 +1106,14 @@ export function analyzeSessionRouting(params: {
   evidenceByKey?: ReadonlyMap<string, TurnTelemetryEvidence>;
   switchSignalsByKey?: ReadonlyMap<string, TurnSwitchSignal>;
   baselineIndex?: ModelBaselineIndex;
-  knownEnums: ReadonlyMap<number, string>;
+  knownEnums?: ReadonlyMap<number, string>;
   evidenceRevision?: number;
+  catalog?: CompiledModelCatalog;
 }): SessionRoutingAnalysis {
-  const { conversationId, records, evidenceByKey, switchSignalsByKey, baselineIndex, knownEnums } = params;
-  const revToken = `${params.evidenceRevision ?? 0}|${baselineIndex?.revision ?? '0'}`;
+  const { conversationId, records, evidenceByKey, switchSignalsByKey, baselineIndex } = params;
+  const resolvedCatalog = params.catalog ?? getActiveCatalog();
+  const knownEnums = params.knownEnums ?? resolvedCatalog.modelEnums;
+  const revToken = `${params.evidenceRevision ?? 0}|${baselineIndex?.revision ?? '0'}|c${resolvedCatalog.generation}`;
 
   if (records.length === 0) {
     return {
@@ -1575,7 +1148,7 @@ export function analyzeSessionRouting(params: {
     if (switchSignals[i]?.hasExitPlanMode) planModeActive = false;
   }
   const identities: ModelIdentity[] = ordered.map((rec, i) =>
-    resolveEffectiveIdentity(rec, evidences[i], knownEnums),
+    resolveEffectiveIdentity(rec, evidences[i], knownEnums, resolvedCatalog),
   );
 
   const events: RoutingEvent[] = [];
@@ -1585,7 +1158,7 @@ export function analyzeSessionRouting(params: {
   for (let i = 0; i < ordered.length; i += 1) {
     const ev = evidences[i];
     if (!ev) continue;
-    const mismatch = detectFieldMismatch(ev, knownEnums);
+    const mismatch = detectFieldMismatch(ev, knownEnums, resolvedCatalog);
     if (mismatch) {
       const turnIndex = i + 1;
       events.push(
@@ -1900,6 +1473,7 @@ export function analyzeSessionRouting(params: {
           baselineIndex,
           conversationId,
           beforeTimestampMs: ordered[firstInfo.idx]!.timestampMs,
+          catalog: resolvedCatalog,
         });
         events.push({
           severity: 'suspected',
