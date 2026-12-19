@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-12-19
+
+### Added
+
+- **Dynamic pricing, model enum, and routing catalog hot-updates across Swift and Antigravity Plugin (#31 / #32)**
+  - Moves model pricing rules, Gemini 4 codename/keyword recognition, `modelEnums`, and all 44 `routingFamilies` definitions onto a single shared `shared/pricing-catalog.json` contract (`revision: 2`) compiled into immutable generation-stamped snapshots on both macOS App and Plugin, eliminating hardcoded model tables.
+  - Adds silent background HTTPS refresh from `raw.githubusercontent.com` (12h TTL, `ETag` / `304`, 15m failure backoff, single-flight guard, 10s timeout, 512 KB streaming cap, strict redirect host allowlist, fail-closed schema/rate/enum/parity validation, same-revision conflict rejection, and `0600` symlink-safe atomic caching), with read-only macOS App cache sharing for the Plugin so future model releases apply without rebuilding the app or plugin.
+  - Re-enriches unchanged local conversation DBs automatically when the catalog generation advances (re-resolving Orchestrator enum updates from `nominalModels` while protecting original concrete models and preventing priced-to-unpriced downgrades) and invalidates open UI session detail caches via `evidenceRevision`.
+
+### Fixed
+
+- **Add Gemini Helium pricing, enum mapping, and no-`4` Gemini model naming support (#31 / #32)**
+  - Adds official Gemini Helium rates ($1.50 input / $0.075 implicit cache read / $7.50 output per 1M tokens, flat 1M context), `1559: "Gemini Helium (XHigh)"`, and `gemini-4-helium` routing tier (`familyRank: 420`), alongside official no-`4` model display names (`Gemini Neon`, `Gemini Carbon`, `Gemini Hydrogen`, `Gemini Helium`), eliminating `$0.00` unpriced warnings on Helium sessions.
+
 ## [0.6.4] - 2026-12-16
 
 ### Added

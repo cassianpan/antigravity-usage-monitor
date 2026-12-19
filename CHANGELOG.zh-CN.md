@@ -7,6 +7,20 @@
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-12-19
+
+### 新增
+
+- **双端价目表、模型枚举与路由家族动态热更新（#31 / #32）**
+  - macOS 客户端与 Antigravity 插件统一由共享单一真源 `shared/pricing-catalog.json`（`revision: 2`）驱动计价规则、Gemini 4 关键词/代号归属、`modelEnums` 及全部 44 项 `routingFamilies` 定义，彻底移除手写模型硬编码表，并在单次刷新与聚合链路透传不可变代际快照防撕裂。
+  - 新增静默后台 HTTPS 刷新（仅信任 `raw.githubusercontent.com`，12 小时周期、`ETag` 304、15 分钟失败退避、单飞并发保护、10 秒超时、512 KB 流式字节上限、严格重定向校验、规范化 JSON 同 revision 冲突拒收、`parityCases` 自检及 `0600` 防符号链接原子缓存）；macOS 插件同步支持只读共享客户端缓存镜像，后续新模型发布无需重新打包发版即可热生效。
+  - 目录代际前进时自动对未改动的会话数据库重跑富化（基于原始 `nominalModels` 修正 Orchestrator 枚举并阻止已计价模型降级为未计价），并通过 `evidenceRevision` 中的目录代际自动失效已打开的会话详情缓存。
+
+### 修复
+
+- **补齐 Gemini Helium 计价、枚举映射及无 `4` 命名支持（#31 / #32）**
+  - 接入 Gemini Helium 官方公开定价（输入 $1.50 / 隐式缓存读取 $0.075 / 输出 $7.50 每百万 Token，1M 统一阶梯）、枚举 `1559`（`Gemini Helium (XHigh)`）与路由家族档位（`familyRank: 420`），并兼容官方去 `4` 写法（`Gemini Neon` / `Carbon` / `Hydrogen` / `Helium`），消除 Helium 会话显示 `$0.00` 与未定价提示。
+
 ## [0.6.4] - 2026-12-16
 
 ### 新增
