@@ -50,10 +50,12 @@ export interface ResolvedPaths {
   legacyMacSourcesPath: string | null;
   legacyMacAttributionPath: string | null;
   legacyMacTopologyPath: string | null;
+  legacyMacPricingCatalogPath: string | null;
   pluginLedgerPath: string;
   pluginSourcesPath: string;
   pluginAttributionPath: string;
   pluginTopologyPath: string;
+  pluginPricingCatalogPath: string;
   sourcesConfigCandidates: string[];
   extraDataDirsEnvRaw: string;
   isCustomBrainDir: boolean;
@@ -598,6 +600,11 @@ export function resolvePaths(options: PathResolverOptions = {}): ResolvedPaths {
     : !isCustomBrainDir && legacyMacDir
       ? join(legacyMacDir, 'usage-monitor-topology-v1.json')
       : null;
+  const legacyMacPricingCatalogPath = explicitLegacyMacDir
+    ? join(explicitLegacyMacDir, 'usage-monitor-pricing-catalog-v1.json')
+    : !isCustomBrainDir && legacyMacDir
+      ? join(legacyMacDir, 'usage-monitor-pricing-catalog-v1.json')
+      : null;
 
   const explicitPlistPath = env.AUM_LEGACY_MAC_PLIST_PATH?.trim() || null;
   const legacyMacPlistPath =
@@ -648,10 +655,12 @@ export function resolvePaths(options: PathResolverOptions = {}): ResolvedPaths {
       ? join(legacyMacDir, 'usage-monitor-attribution-v1.json')
       : null,
     legacyMacTopologyPath,
+    legacyMacPricingCatalogPath,
     pluginLedgerPath: join(dataDir, 'usage-monitor-ledger-v1.json'),
     pluginSourcesPath,
     pluginAttributionPath: join(dataDir, 'usage-monitor-attribution-v1.json'),
     pluginTopologyPath: join(dataDir, 'usage-monitor-topology-v1.json'),
+    pluginPricingCatalogPath: join(dataDir, 'usage-monitor-pricing-catalog-v1.json'),
     sourcesConfigCandidates,
     extraDataDirsEnvRaw: env.AUM_EXTRA_DATA_DIRS?.trim() || '',
     isCustomBrainDir,

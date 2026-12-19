@@ -6,6 +6,7 @@ import type {
   TurnSwitchSignal,
   TurnTelemetryEvidence,
 } from '../shared/types.ts';
+import { getActiveCatalog, type CompiledModelCatalog } from './catalogStore.ts';
 import {
   ConversationTelemetryReader,
   enrichRecordsWithGenRows,
@@ -385,6 +386,7 @@ interface FileCursor {
   pendingExitPlanMode: boolean;
   switchSignalsByKey: Map<string, TurnSwitchSignal>;
   dbSignature: string | null;
+  catalogGeneration: number;
   dbFailureCount: number;
   lastFailedDbSignature: string | null;
   evidenceByKey: Map<string, TurnTelemetryEvidence>;
@@ -562,8 +564,13 @@ export class TranscriptIndex {
     this.hasSeededLedger = false;
   }
 
-  public refresh(options?: { forceRescan?: boolean; now?: Date }): TranscriptScanResult {
+  public refresh(options?: {
+    forceRescan?: boolean;
+    now?: Date;
+    catalog?: CompiledModelCatalog;
+  }): TranscriptScanResult {
     const now = options?.now ?? new Date();
+    const activeCatalog = options?.catalog ?? getActiveCatalog();
     if (options?.forceRescan) {
       if (this.cursors.size > 0) {
         this.evidenceRevision += 1;
@@ -679,6 +686,7 @@ export class TranscriptIndex {
                   pendingExitPlanMode: holder.pendingExitPlanMode,
                   switchSignalsByKey: fresh.switchSignalsByKey,
                   dbSignature: null,
+                  catalogGeneration: 0,
                   dbFailureCount: 0,
                   lastFailedDbSignature: null,
                   evidenceByKey: new Map(),
@@ -743,7 +751,15 @@ export class TranscriptIndex {
               }
             }
 
-            if (this.enrichCursorFromDb(src.telemetryReader, cursor, conversationId, transcriptChanged)) {
+            if (
+              this.enrichCursorFromDb(
+                src.telemetryReader,
+                cursor,
+                conversationId,
+                transcriptChanged,
+                activeCatalog,
+              )
+            ) {
               fileChanged = true;
             }
             this.cursors.set(transcriptPath, cursor);
@@ -774,12 +790,19 @@ export class TranscriptIndex {
               pendingExitPlanMode: holder.pendingExitPlanMode,
               switchSignalsByKey: fresh.switchSignalsByKey,
               dbSignature: null,
+              catalogGeneration: 0,
               dbFailureCount: 0,
               lastFailedDbSignature: null,
               evidenceByKey: new Map(),
               evidenceHash: '',
             };
-            this.enrichCursorFromDb(src.telemetryReader, cursor, conversationId, true);
+            this.enrichCursorFromDb(
+              src.telemetryReader,
+              cursor,
+              conversationId,
+              true,
+              activeCatalog,
+            );
             this.cursors.set(transcriptPath, cursor);
             if (cursor.records.length > 0) {
               changedPaths.add(transcriptPath);
@@ -1062,12 +1085,17 @@ export class TranscriptIndex {
     cursor: FileCursor,
     conversationId: string,
     forceCheck: boolean,
+    catalog: CompiledModelCatalog,
   ): boolean {
     if (!telemetryReader || cursor.records.length === 0) {
       return false;
     }
     const currentSig = telemetryReader.signature(conversationId);
-    if (!forceCheck && cursor.dbSignature === currentSig) {
+    const catalogChanged = cursor.catalogGeneration !== catalog.generation;
+    if (!forceCheck && cursor.dbSignature === currentSig && (!catalogChanged || currentSig === 'missing')) {
+      if (catalogChanged && currentSig === 'missing') {
+        cursor.catalogGeneration = catalog.generation;
+      }
       return false;
     }
     const res = telemetryReader.readGenMetadata(conversationId);
@@ -1082,10 +1110,12 @@ export class TranscriptIndex {
       }
       if (cursor.dbFailureCount >= MAX_CONSECUTIVE_DB_FAILURES) {
         cursor.dbSignature = currentSig;
+        cursor.catalogGeneration = catalog.generation;
       }
       return false;
     }
     cursor.dbSignature = res.signature;
+    cursor.catalogGeneration = catalog.generation;
     cursor.dbFailureCount = 0;
     cursor.lastFailedDbSignature = null;
     if (res.kind === 'loaded') {
@@ -1106,6 +1136,7 @@ export class TranscriptIndex {
       res.rows,
       8,
       cursor.nominalModels,
+      catalog,
     );
     const nextHash = serializeEvidenceSignature(enriched.evidenceByKey);
     if (nextHash !== cursor.evidenceHash) {

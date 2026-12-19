@@ -16,7 +16,7 @@ import type {
   TurnSwitchSignal,
   TurnTelemetryEvidence,
 } from '../shared/types.ts';
-import { KNOWN_MODEL_ENUMS } from './conversationTelemetry.ts';
+import { getActiveCatalog, type CompiledModelCatalog } from './catalogStore.ts';
 import { formatDayKey, formatMonthDay, formatPeriodDateTime } from './formatting.ts';
 import {
   cacheSavingsUSD,
@@ -61,6 +61,7 @@ export interface AggregationInput {
   evidenceRevision?: number;
   calibrationExcludedConversationIds?: ReadonlySet<string>;
   routingReadEventKeys?: ReadonlySet<string>;
+  catalog?: CompiledModelCatalog;
 }
 
 export interface AggregationResult {
@@ -151,6 +152,7 @@ function summarizeRecords(
       isRunRate: boolean;
     } | null;
   },
+  catalog: CompiledModelCatalog = getActiveCatalog(),
 ): PeriodSummary {
   let uncached = 0;
   let cacheRead = 0;
@@ -169,11 +171,11 @@ function summarizeRecords(
     if (typeof rec.thinkingTokens === 'number' && rec.thinkingTokens > 0) {
       thinking += rec.thinkingTokens;
     }
-    const isGemini = isGeminiQuotaFamily(rec.model);
+    const isGemini = isGeminiQuotaFamily(rec.model, catalog);
     if (isGemini) {
       geminiUncached += rec.inputTokens;
     }
-    const price = priceFor(rec.model, rec.timestampMs);
+    const price = priceFor(rec.model, rec.timestampMs, catalog);
     if (price) {
       const recCost = costUSD(price, rec.inputTokens, rec.cacheReadTokens, rec.outputTokens);
       cost += recCost;
@@ -246,6 +248,7 @@ function summarizeRecords(
 function summarizeByModel(
   records: TranscriptRecord[],
   conversationsById: Map<string, ConversationMeta> = new Map(),
+  catalog: CompiledModelCatalog = getActiveCatalog(),
 ): ModelBreakdownItem[] {
   interface ModeBucket {
     tokens: number;
@@ -301,7 +304,7 @@ function summarizeByModel(
     modeBucket.count += 1;
     modeBucket.conversationIds.add(rec.conversationId);
 
-    const price = priceFor(rec.model, rec.timestampMs);
+    const price = priceFor(rec.model, rec.timestampMs, catalog);
     if (price) {
       const recCost = costUSD(price, rec.inputTokens, rec.cacheReadTokens, rec.outputTokens);
       acc.anyPriced = true;
@@ -381,6 +384,7 @@ function summarizeByModel(
 function summarizeByCollaboration(
   records: TranscriptRecord[],
   conversationsById: Map<string, ConversationMeta> = new Map(),
+  catalog: CompiledModelCatalog = getActiveCatalog(),
 ): CollaborationModeSummary[] {
   interface Bucket {
     costUSD: number;
@@ -399,7 +403,7 @@ function summarizeByCollaboration(
     b.totalTokens += rec.inputTokens + rec.cacheReadTokens + rec.outputTokens;
     b.requestCount += 1;
     b.conversationIds.add(rec.conversationId);
-    const price = priceFor(rec.model, rec.timestampMs);
+    const price = priceFor(rec.model, rec.timestampMs, catalog);
     if (price) {
       b.costUSD += costUSD(price, rec.inputTokens, rec.cacheReadTokens, rec.outputTokens);
     }
@@ -425,7 +429,12 @@ function summarizeByCollaboration(
     });
 }
 
-function buildDailyTrend(records: TranscriptRecord[], now: Date, days = 14): DailyTrendPoint[] {
+function buildDailyTrend(
+  records: TranscriptRecord[],
+  now: Date,
+  days = 14,
+  catalog: CompiledModelCatalog = getActiveCatalog(),
+): DailyTrendPoint[] {
   const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const dayDates: Date[] = [];
   for (let offset = -(days - 1); offset <= 0; offset += 1) {
@@ -445,7 +454,7 @@ function buildDailyTrend(records: TranscriptRecord[], now: Date, days = 14): Dai
     }
     b.totalTokens += rec.inputTokens + rec.cacheReadTokens + rec.outputTokens;
     b.requestCount += 1;
-    const price = priceFor(rec.model, rec.timestampMs);
+    const price = priceFor(rec.model, rec.timestampMs, catalog);
     if (price) {
       b.costUSD += costUSD(price, rec.inputTokens, rec.cacheReadTokens, rec.outputTokens);
     }
@@ -481,6 +490,7 @@ function medianSorted(sorted: number[]): number {
 export function estimateSessionOutputSpeed(
   records: TranscriptRecord[],
   nowMs: number,
+  catalog: CompiledModelCatalog = getActiveCatalog(),
 ): SessionOutputSpeed | null {
   const sorted = records
     .filter((rec) => rec.timestampMs <= nowMs && rec.outputTokens > 0)
@@ -594,7 +604,7 @@ export function estimateSessionOutputSpeed(
       timestampMs: rec.timestampMs,
       rate,
       outputTokens: rec.outputTokens,
-      modelKey: normalizePricingKey(rec.model),
+      modelKey: normalizePricingKey(rec.model, catalog),
       modelDisplayName: displayName(rec.model),
     });
   }
@@ -690,6 +700,7 @@ function buildSessions(
   evidenceRevision?: number,
   switchSignalsByConversationId?: ReadonlyMap<string, ReadonlyMap<string, TurnSwitchSignal>>,
   routingReadEventKeys?: ReadonlySet<string>,
+  catalog: CompiledModelCatalog = getActiveCatalog(),
 ): {
   sessions: SessionUsageItem[];
   activeSession: SessionUsageItem | null;
@@ -748,7 +759,7 @@ function buildSessions(
       acc.latestModel = rec.model;
     }
 
-    const price = priceFor(rec.model, rec.timestampMs);
+    const price = priceFor(rec.model, rec.timestampMs, catalog);
     let weight = rec.inputTokens + rec.cacheReadTokens + rec.outputTokens;
     if (price) {
       const rates = effectiveRates(price, rec.inputTokens + rec.cacheReadTokens);
@@ -795,8 +806,9 @@ function buildSessions(
       evidenceByKey: evidenceByConversationId?.get(conversationId),
       switchSignalsByKey: switchSignalsByConversationId?.get(conversationId),
       baselineIndex,
-      knownEnums: KNOWN_MODEL_ENUMS,
+      knownEnums: catalog.modelEnums,
       evidenceRevision,
+      catalog,
     });
     routingByConv.set(conversationId, analysis);
     const projectedHealth = applySessionRoutingReadKeys(
@@ -937,8 +949,8 @@ function buildSessions(
       }
     }
 
-    const parentKey = normalizePricingKey(root.primaryModel);
-    const childKey = normalizePricingKey(childPrimaryModel);
+    const parentKey = normalizePricingKey(root.primaryModel, catalog);
+    const childKey = normalizePricingKey(childPrimaryModel, catalog);
     const hasModelDrift = Boolean(parentKey && childKey && parentKey !== childKey);
 
     root.childSessions = childItems;
@@ -1035,11 +1047,15 @@ function buildSessions(
   for (const session of limited) {
     const convRecords = byConv.get(session.conversationId)?.records;
     if (convRecords && convRecords.length > 0) {
-      const speed = estimateSessionOutputSpeed(convRecords, nowMs);
+      const speed = estimateSessionOutputSpeed(convRecords, nowMs, catalog);
       if (speed) {
         session.outputSpeed = speed;
       }
-      const details = buildSessionRequestItems(convRecords, routingByConv.get(session.conversationId));
+      const details = buildSessionRequestItems(
+        convRecords,
+        routingByConv.get(session.conversationId),
+        catalog,
+      );
       if (details.contextSummary) {
         session.contextSummary = details.contextSummary;
       }
@@ -1050,13 +1066,14 @@ function buildSessions(
     for (const child of session.childSessions ?? []) {
       const childRecords = byConv.get(child.conversationId)?.records;
       if (childRecords && childRecords.length > 0) {
-        const childSpeed = estimateSessionOutputSpeed(childRecords, nowMs);
+        const childSpeed = estimateSessionOutputSpeed(childRecords, nowMs, catalog);
         if (childSpeed) {
           child.outputSpeed = childSpeed;
         }
         const childDetails = buildSessionRequestItems(
           childRecords,
           routingByConv.get(child.conversationId),
+          catalog,
         );
         if (childDetails.contextSummary) {
           child.contextSummary = childDetails.contextSummary;
@@ -1082,6 +1099,7 @@ function buildSessions(
 }
 
 export function aggregateUsage(input: AggregationInput): AggregationResult {
+  const activeCatalog = input.catalog ?? getActiveCatalog();
   const now = input.now ?? new Date();
   const nowMs = now.getTime();
   const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
@@ -1150,7 +1168,7 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
     if (rec.timestampMs >= monthStartMs) recordsMonth.push(rec);
     if (rec.timestampMs >= trailing7dStartMs) {
       trailing7dTokens += rec.inputTokens + rec.cacheReadTokens + rec.outputTokens;
-      const price = priceFor(rec.model, rec.timestampMs);
+      const price = priceFor(rec.model, rec.timestampMs, activeCatalog);
       if (price) {
         trailing7dCostUSD += costUSD(price, rec.inputTokens, rec.cacheReadTokens, rec.outputTokens);
       }
@@ -1195,8 +1213,8 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
     input.calibrationExcludedConversationIds && input.calibrationExcludedConversationIds.size > 0
       ? recordsWeek.reduce((acc, rec) => {
           if (input.calibrationExcludedConversationIds!.has(rec.conversationId)) return acc;
-          if (!isGeminiQuotaFamily(rec.model)) return acc;
-          const price = priceFor(rec.model, rec.timestampMs);
+          if (!isGeminiQuotaFamily(rec.model, activeCatalog)) return acc;
+          const price = priceFor(rec.model, rec.timestampMs, activeCatalog);
           return price
             ? acc + costUSD(price, rec.inputTokens, rec.cacheReadTokens, rec.outputTokens)
             : acc;
@@ -1229,7 +1247,7 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
         }
         return null;
       },
-    }),
+    }, activeCatalog),
     today: summarizeRecords('today', recordsToday, {
       labelZh: '今日',
       labelEn: 'Today',
@@ -1237,7 +1255,7 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
       periodRangeEn: formatMonthDay(now, false),
       elapsedDays: 1,
       totalDays: 1,
-    }),
+    }, activeCatalog),
     week: summarizeRecords('week', recordsWeek, {
       labelZh: '本周',
       labelEn: 'This Week',
@@ -1271,7 +1289,7 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
         }
         return null;
       },
-    }),
+    }, activeCatalog),
     month: summarizeRecords('month', recordsMonth, {
       labelZh: monthBounds ? '本月周期' : '近 30 天',
       labelEn: monthBounds ? 'Billing Cycle' : 'Last 30 Days',
@@ -1320,7 +1338,7 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
         }
         return null;
       },
-    }),
+    }, activeCatalog),
     all: summarizeRecords('all', input.records, {
       labelZh: '全部历史',
       labelEn: 'All Time',
@@ -1334,32 +1352,33 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
           : formatDayKey(now),
       elapsedDays: allDays.elapsedDays,
       totalDays: allDays.totalDays,
-    }),
+    }, activeCatalog),
   };
 
   const convMap = input.conversationsById ?? new Map();
   const modelsByPeriod: Record<PeriodKey, ModelBreakdownItem[]> = {
-    '5h': summarizeByModel(records5h, convMap),
-    today: summarizeByModel(recordsToday, convMap),
-    week: summarizeByModel(recordsWeek, convMap),
-    month: summarizeByModel(recordsMonth, convMap),
-    all: summarizeByModel(input.records, convMap),
+    '5h': summarizeByModel(records5h, convMap, activeCatalog),
+    today: summarizeByModel(recordsToday, convMap, activeCatalog),
+    week: summarizeByModel(recordsWeek, convMap, activeCatalog),
+    month: summarizeByModel(recordsMonth, convMap, activeCatalog),
+    all: summarizeByModel(input.records, convMap, activeCatalog),
   };
 
   const collaborationByPeriod: Record<PeriodKey, CollaborationModeSummary[]> = {
-    '5h': summarizeByCollaboration(records5h, convMap),
-    today: summarizeByCollaboration(recordsToday, convMap),
-    week: summarizeByCollaboration(recordsWeek, convMap),
-    month: summarizeByCollaboration(recordsMonth, convMap),
-    all: summarizeByCollaboration(input.records, convMap),
+    '5h': summarizeByCollaboration(records5h, convMap, activeCatalog),
+    today: summarizeByCollaboration(recordsToday, convMap, activeCatalog),
+    week: summarizeByCollaboration(recordsWeek, convMap, activeCatalog),
+    month: summarizeByCollaboration(recordsMonth, convMap, activeCatalog),
+    all: summarizeByCollaboration(input.records, convMap, activeCatalog),
   };
 
-  const dailyTrend = buildDailyTrend(input.records, now, 14);
+  const dailyTrend = buildDailyTrend(input.records, now, 14, activeCatalog);
   const baselineIndex = buildModelBaselineIndex(
     input.records,
     nowMs,
     input.evidenceByConversationId,
-    KNOWN_MODEL_ENUMS,
+    activeCatalog.modelEnums,
+    activeCatalog,
   );
   const { sessions, activeSession, activeSessionExplicit, routingSummary } = buildSessions(
     input.records,
@@ -1376,6 +1395,7 @@ export function aggregateUsage(input: AggregationInput): AggregationResult {
     input.evidenceRevision,
     input.switchSignalsByConversationId,
     input.routingReadEventKeys,
+    activeCatalog,
   );
 
   return {

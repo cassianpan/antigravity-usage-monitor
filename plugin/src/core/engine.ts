@@ -8,9 +8,10 @@ import type {
   ViewMode,
 } from '../shared/types.ts';
 import { aggregateUsage } from './aggregator.ts';
+import { getActiveCatalog, getActiveCatalogGeneration } from './catalogStore.ts';
+import { CatalogSyncManager } from './catalogSync.ts';
 import {
   ConversationTelemetryReader,
-  KNOWN_MODEL_ENUMS,
   loadNodeSqliteAsync,
   loadNodeSqliteSync,
   type SqliteDatabaseSyncCtor,
@@ -82,11 +83,20 @@ export interface BuildDashboardOptions {
   now?: Date;
 }
 
+export interface UsageMonitorEngineOptions extends PathResolverOptions {
+  catalogSourceUrl?: string;
+  catalogFetchImpl?: typeof fetch;
+  enableRemoteCatalogSync?: boolean;
+  catalogRefreshIntervalMs?: number;
+  catalogFailureBackoffMs?: number;
+}
+
 export class UsageMonitorEngine {
   public readonly paths: ResolvedPaths;
   private readonly ledger: UsageLedger;
   private readonly attributionStore: SourceAttributionStore;
   private readonly topologyStore: ConversationTopologyStore;
+  private readonly catalogSync: CatalogSyncManager;
   private readonly agentInspectionCache = new AgentInspectionCache();
   private readonly transcriptIndex: TranscriptIndex;
   private readonly quotaEvaluator: QuotaEvaluator;
@@ -96,8 +106,24 @@ export class UsageMonitorEngine {
   private lastSourcesSignature: string | null = null;
   private activeExtraSources: ResolvedExternalSource[] = [];
 
-  constructor(options?: PathResolverOptions) {
+  constructor(options?: UsageMonitorEngineOptions) {
     this.paths = resolvePaths(options);
+    const isIsolatedTestConfig = Boolean(
+      this.paths.isCustomBrainDir ||
+        options?.homeDir ||
+        options?.dataDir ||
+        options?.env,
+    );
+    this.catalogSync = new CatalogSyncManager({
+      pluginCachePath: this.paths.pluginPricingCatalogPath,
+      legacyMacCachePath: this.paths.legacyMacPricingCatalogPath,
+      sourceUrl: options?.catalogSourceUrl,
+      fetchImpl: options?.catalogFetchImpl,
+      remoteRefreshEnabled: options?.enableRemoteCatalogSync ?? !isIsolatedTestConfig,
+      refreshIntervalMs: options?.catalogRefreshIntervalMs,
+      failureBackoffMs: options?.catalogFailureBackoffMs,
+    });
+    this.catalogSync.loadCachedCatalogs();
     this.ledger = new UsageLedger(
       this.paths.pluginLedgerPath,
       this.paths.legacyMacLedgerPath,
@@ -135,6 +161,10 @@ export class UsageMonitorEngine {
 
   public updatePreferences(patch: PreferencesPatch, now?: Date): Preferences {
     return this.preferencesStore.update(patch, now);
+  }
+
+  public refreshPricingCatalogIfStale(options?: { force?: boolean; now?: Date }): Promise<boolean> {
+    return this.catalogSync.refreshIfStale(options);
   }
 
   private buildTranscriptSourceConfigs(
@@ -369,81 +399,101 @@ export class UsageMonitorEngine {
       options.viewMode === 'dashboard' ? (macDefaults?.spendTab ?? 'month') : 'today';
     const selectedPeriod: PeriodKey = options.selectedPeriod ?? defaultPeriod;
 
+    this.catalogSync.syncFromDiskMirrorIfChanged(now);
+    void this.catalogSync.refreshIfStale({ now }).catch(() => {});
+
     const extraSources = await this.syncExternalSourcesAndTelemetryReaders(Boolean(options.forceRescan));
+    const maxAttempts = 3;
 
-    const quotaCtx = this.quotaEvaluator.loadAndEvaluate(this.paths.snapshotPath, now);
-    const scanResult = this.transcriptIndex.refresh({
-      forceRescan: options.forceRescan,
-      now,
-    });
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const activeCatalog = getActiveCatalog();
 
-    const {
-      visibleRecords,
-      mergedSourcesById,
-      mergedLabelsById,
-      calibrationExcludedConversationIds,
-    } = this.reconcileAttributionAndVisibility(scanResult, extraSources, now);
+      const quotaCtx = this.quotaEvaluator.loadAndEvaluate(this.paths.snapshotPath, now);
+      const scanResult = this.transcriptIndex.refresh({
+        forceRescan: attempt === 0 ? options.forceRescan : false,
+        now,
+        catalog: activeCatalog,
+      });
 
-    const agentInfo = await this.inspectAgentsWithTopology(
-      extraSources,
-      now,
-      scanResult.derivedParentByConversationId,
-    );
+      const {
+        visibleRecords,
+        mergedSourcesById,
+        mergedLabelsById,
+        calibrationExcludedConversationIds,
+      } = this.reconcileAttributionAndVisibility(scanResult, extraSources, now);
 
-    const savedFullWeekCostUSD =
-      macDefaults?.savedFullWeekCostUSD ??
-      readLegacyCalibrationPriorCostUSD(
-        this.paths.legacyMacQuotaCalibrationPath,
-        quotaCtx.payload.email,
+      const agentInfo = await this.inspectAgentsWithTopology(
+        extraSources,
+        now,
+        scanResult.derivedParentByConversationId,
       );
 
-    const agg = aggregateUsage({
-      records: visibleRecords,
-      now,
-      officialFiveHourResetMs: quotaCtx.primaryFiveHourResetMs,
-      officialWeeklyResetMs: quotaCtx.primaryWeeklyResetMs,
-      officialWeeklyUsedFraction: quotaCtx.primaryWeeklyUsedFraction,
-      officialQuotaIsStale: quotaCtx.payload.isStale,
-      officialWeeklyResetElapsed: quotaCtx.primaryWeeklyResetElapsed,
-      billingDay: prefs.billingDay,
-      savedFullWeekCostUSD,
-      savedFullWeekTokens: macDefaults?.savedFullWeekTokens ?? null,
-      conversationsById: agentInfo.conversationsById,
-      sourcesByConversationId: mergedSourcesById,
-      sourceLabelsByConversationId: mergedLabelsById,
-      snapshotConversationId: quotaCtx.snapshotConversationId,
-      snapshotConversationTitle: quotaCtx.snapshotConversationTitle,
-      sessionLimit: options.sessionLimit ?? 30,
-      focusConversationId: options.conversationId ?? null,
-      evidenceByConversationId: scanResult.evidenceByConversationId,
-      switchSignalsByConversationId: scanResult.switchSignalsByConversationId,
-      evidenceRevision: scanResult.evidenceRevision,
-      calibrationExcludedConversationIds,
-      ...(prefs.routingReadEventKeys && prefs.routingReadEventKeys.length > 0
-        ? { routingReadEventKeys: new Set(prefs.routingReadEventKeys) }
-        : {}),
-    });
+      if (getActiveCatalogGeneration() !== activeCatalog.generation) {
+        continue;
+      }
 
-    return {
-      schemaVersion: 1,
-      pluginVersion: PLUGIN_VERSION,
-      platform: this.paths.platform,
-      generatedAt: now.toISOString(),
-      viewMode: options.viewMode,
-      selectedPeriod,
-      preferences: prefs,
-      officialQuota: quotaCtx.payload,
-      periods: agg.periods,
-      modelsByPeriod: agg.modelsByPeriod,
-      collaborationByPeriod: agg.collaborationByPeriod,
-      dailyTrend: agg.dailyTrend,
-      activeSession: agg.activeSession,
-      ...(agg.activeSessionExplicit ? { activeSessionExplicit: true } : {}),
-      sessions: agg.sessions,
-      runningAgents: agentInfo.runningAgents,
-      routingSummary: agg.routingSummary,
-      baselineRevision: agg.baselineRevision,
-    };
+      const savedFullWeekCostUSD =
+        macDefaults?.savedFullWeekCostUSD ??
+        readLegacyCalibrationPriorCostUSD(
+          this.paths.legacyMacQuotaCalibrationPath,
+          quotaCtx.payload.email,
+        );
+
+      const agg = aggregateUsage({
+        records: visibleRecords,
+        now,
+        officialFiveHourResetMs: quotaCtx.primaryFiveHourResetMs,
+        officialWeeklyResetMs: quotaCtx.primaryWeeklyResetMs,
+        officialWeeklyUsedFraction: quotaCtx.primaryWeeklyUsedFraction,
+        officialQuotaIsStale: quotaCtx.payload.isStale,
+        officialWeeklyResetElapsed: quotaCtx.primaryWeeklyResetElapsed,
+        billingDay: prefs.billingDay,
+        savedFullWeekCostUSD,
+        savedFullWeekTokens: macDefaults?.savedFullWeekTokens ?? null,
+        conversationsById: agentInfo.conversationsById,
+        sourcesByConversationId: mergedSourcesById,
+        sourceLabelsByConversationId: mergedLabelsById,
+        snapshotConversationId: quotaCtx.snapshotConversationId,
+        snapshotConversationTitle: quotaCtx.snapshotConversationTitle,
+        sessionLimit: options.sessionLimit ?? 30,
+        focusConversationId: options.conversationId ?? null,
+        evidenceByConversationId: scanResult.evidenceByConversationId,
+        switchSignalsByConversationId: scanResult.switchSignalsByConversationId,
+        evidenceRevision: scanResult.evidenceRevision,
+        calibrationExcludedConversationIds,
+        ...(prefs.routingReadEventKeys && prefs.routingReadEventKeys.length > 0
+          ? { routingReadEventKeys: new Set(prefs.routingReadEventKeys) }
+          : {}),
+        catalog: activeCatalog,
+      });
+
+      if (getActiveCatalogGeneration() !== activeCatalog.generation) {
+        continue;
+      }
+
+      return {
+        schemaVersion: 1,
+        pluginVersion: PLUGIN_VERSION,
+        platform: this.paths.platform,
+        generatedAt: now.toISOString(),
+        viewMode: options.viewMode,
+        selectedPeriod,
+        preferences: prefs,
+        officialQuota: quotaCtx.payload,
+        periods: agg.periods,
+        modelsByPeriod: agg.modelsByPeriod,
+        collaborationByPeriod: agg.collaborationByPeriod,
+        dailyTrend: agg.dailyTrend,
+        activeSession: agg.activeSession,
+        ...(agg.activeSessionExplicit ? { activeSessionExplicit: true } : {}),
+        sessions: agg.sessions,
+        runningAgents: agentInfo.runningAgents,
+        routingSummary: agg.routingSummary,
+        baselineRevision: agg.baselineRevision,
+      };
+    }
+
+    throw new Error('Pricing catalog generation changed repeatedly during buildPayload; aborted stale result');
   }
 
   public async getSessionRequests(options: {
@@ -452,114 +502,134 @@ export class UsageMonitorEngine {
     now?: Date;
   }): Promise<SessionRequestsPayload> {
     const now = options.now ?? new Date();
+    this.catalogSync.syncFromDiskMirrorIfChanged(now);
+    void this.catalogSync.refreshIfStale({ now }).catch(() => {});
+
     const extraSources = await this.syncExternalSourcesAndTelemetryReaders(Boolean(options.forceRescan));
-
-    const quotaCtx = this.quotaEvaluator.loadAndEvaluate(this.paths.snapshotPath, now);
-    const scanResult = this.transcriptIndex.refresh({
-      forceRescan: options.forceRescan,
-      now,
-    });
-    const { visibleRecords } = this.reconcileAttributionAndVisibility(scanResult, extraSources, now);
-    const agentInfo = await this.inspectAgentsWithTopology(
-      extraSources,
-      now,
-      scanResult.derivedParentByConversationId,
-    );
-
     const rawId = options.conversationId.trim().replace(/^conversation:\/\//i, '');
     const needle = rawId.toLowerCase();
+    const maxAttempts = 3;
 
-    const recordsByConv = new Map<string, TranscriptRecord[]>();
-    for (const rec of visibleRecords) {
-      let list = recordsByConv.get(rec.conversationId);
-      if (!list) {
-        list = [];
-        recordsByConv.set(rec.conversationId, list);
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const activeCatalog = getActiveCatalog();
+
+      const quotaCtx = this.quotaEvaluator.loadAndEvaluate(this.paths.snapshotPath, now);
+      const scanResult = this.transcriptIndex.refresh({
+        forceRescan: attempt === 0 ? options.forceRescan : false,
+        now,
+        catalog: activeCatalog,
+      });
+      const { visibleRecords } = this.reconcileAttributionAndVisibility(scanResult, extraSources, now);
+      const agentInfo = await this.inspectAgentsWithTopology(
+        extraSources,
+        now,
+        scanResult.derivedParentByConversationId,
+      );
+
+      if (getActiveCatalogGeneration() !== activeCatalog.generation) {
+        continue;
       }
-      list.push(rec);
-    }
 
-    let resolvedId: string | null = null;
-    if (needle) {
-      if (recordsByConv.has(rawId)) {
-        resolvedId = rawId;
-      } else {
-        for (const cid of recordsByConv.keys()) {
-          if (cid.toLowerCase() === needle) {
-            resolvedId = cid;
-            break;
-          }
+      const recordsByConv = new Map<string, TranscriptRecord[]>();
+      for (const rec of visibleRecords) {
+        let list = recordsByConv.get(rec.conversationId);
+        if (!list) {
+          list = [];
+          recordsByConv.set(rec.conversationId, list);
         }
-        if (!resolvedId) {
-          const prefixMatches: string[] = [];
+        list.push(rec);
+      }
+
+      let resolvedId: string | null = null;
+      if (needle) {
+        if (recordsByConv.has(rawId)) {
+          resolvedId = rawId;
+        } else {
           for (const cid of recordsByConv.keys()) {
-            if (cid.toLowerCase().startsWith(needle)) {
-              prefixMatches.push(cid);
+            if (cid.toLowerCase() === needle) {
+              resolvedId = cid;
+              break;
             }
           }
-          if (prefixMatches.length === 1) {
-            resolvedId = prefixMatches[0];
+          if (!resolvedId) {
+            const prefixMatches: string[] = [];
+            for (const cid of recordsByConv.keys()) {
+              if (cid.toLowerCase().startsWith(needle)) {
+                prefixMatches.push(cid);
+              }
+            }
+            if (prefixMatches.length === 1) {
+              resolvedId = prefixMatches[0];
+            }
           }
         }
       }
-    }
 
-    const resolveTitle = (cid: string): string => {
-      const meta = cid ? agentInfo.conversationsById.get(cid) : undefined;
-      const shortId = cid.slice(0, 8);
-      return (
-        meta?.title ||
-        (quotaCtx.snapshotConversationId === cid && quotaCtx.snapshotConversationTitle
-          ? quotaCtx.snapshotConversationTitle
-          : shortId)
+      const resolveTitle = (cid: string): string => {
+        const meta = cid ? agentInfo.conversationsById.get(cid) : undefined;
+        const shortId = cid.slice(0, 8);
+        return (
+          meta?.title ||
+          (quotaCtx.snapshotConversationId === cid && quotaCtx.snapshotConversationTitle
+            ? quotaCtx.snapshotConversationTitle
+            : shortId)
+        );
+      };
+
+      if (!resolvedId) {
+        const shortId = rawId.slice(0, 8);
+        return {
+          schemaVersion: 1,
+          conversationId: rawId,
+          shortId,
+          title: resolveTitle(rawId),
+          totalCount: 0,
+          estimatedCostUSD: 0,
+          compactionCount: 0,
+          peakTurnIndex: null,
+          requests: [],
+        };
+      }
+
+      const convRecords = recordsByConv.get(resolvedId) ?? [];
+      const baselineIndex = buildModelBaselineIndex(
+        scanResult.records,
+        now.getTime(),
+        scanResult.evidenceByConversationId,
+        activeCatalog.modelEnums,
+        activeCatalog,
       );
-    };
+      const routingAnalysis = analyzeSessionRouting({
+        conversationId: resolvedId,
+        records: convRecords,
+        evidenceByKey: scanResult.evidenceByConversationId?.get(resolvedId),
+        switchSignalsByKey: scanResult.switchSignalsByConversationId?.get(resolvedId),
+        baselineIndex,
+        knownEnums: activeCatalog.modelEnums,
+        evidenceRevision: scanResult.evidenceRevision,
+        catalog: activeCatalog,
+      });
+      const details = buildSessionRequestItems(convRecords, routingAnalysis, activeCatalog);
 
-    if (!resolvedId) {
-      const shortId = rawId.slice(0, 8);
+      if (getActiveCatalogGeneration() !== activeCatalog.generation) {
+        continue;
+      }
+
       return {
         schemaVersion: 1,
-        conversationId: rawId,
-        shortId,
-        title: resolveTitle(rawId),
-        totalCount: 0,
-        estimatedCostUSD: 0,
-        compactionCount: 0,
-        peakTurnIndex: null,
-        requests: [],
+        conversationId: resolvedId,
+        shortId: resolvedId.slice(0, 8),
+        title: resolveTitle(resolvedId),
+        totalCount: details.items.length,
+        estimatedCostUSD: details.totalCostUSD,
+        compactionCount: details.compactionCount,
+        peakTurnIndex: details.peakTurnIndex,
+        requests: details.items,
+        ...(details.routingSummary ? { routingSummary: details.routingSummary } : {}),
       };
     }
 
-    const convRecords = recordsByConv.get(resolvedId) ?? [];
-    const baselineIndex = buildModelBaselineIndex(
-      scanResult.records,
-      now.getTime(),
-      scanResult.evidenceByConversationId,
-      KNOWN_MODEL_ENUMS,
-    );
-    const routingAnalysis = analyzeSessionRouting({
-      conversationId: resolvedId,
-      records: convRecords,
-      evidenceByKey: scanResult.evidenceByConversationId?.get(resolvedId),
-      switchSignalsByKey: scanResult.switchSignalsByConversationId?.get(resolvedId),
-      baselineIndex,
-      knownEnums: KNOWN_MODEL_ENUMS,
-      evidenceRevision: scanResult.evidenceRevision,
-    });
-    const details = buildSessionRequestItems(convRecords, routingAnalysis);
-
-    return {
-      schemaVersion: 1,
-      conversationId: resolvedId,
-      shortId: resolvedId.slice(0, 8),
-      title: resolveTitle(resolvedId),
-      totalCount: details.items.length,
-      estimatedCostUSD: details.totalCostUSD,
-      compactionCount: details.compactionCount,
-      peakTurnIndex: details.peakTurnIndex,
-      requests: details.items,
-      ...(details.routingSummary ? { routingSummary: details.routingSummary } : {}),
-    };
+    throw new Error('Pricing catalog generation changed repeatedly during getSessionRequests; aborted stale result');
   }
 }
 

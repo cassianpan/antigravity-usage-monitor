@@ -280,257 +280,13 @@ public struct FieldMismatchMatch: Sendable, Equatable {
 }
 
 public enum RoutingAnomalyDetector {
-    private struct FamilySpec: Sendable {
-        let family: String
-        let label: String
-        let tierGroup: String
-        let familyRank: Int
-        let reasoningByDefault: Bool
-    }
-
-    private static let familySpecs: [String: FamilySpec] = [
-        "gemini-4-neon": FamilySpec(family: "gemini-4-neon", label: "Gemini 4 Neon", tierGroup: "gemini", familyRank: 600, reasoningByDefault: true),
-        "gemini-4-carbon": FamilySpec(family: "gemini-4-carbon", label: "Gemini 4 Carbon", tierGroup: "gemini", familyRank: 500, reasoningByDefault: true),
-        "gemini-4-argon": FamilySpec(family: "gemini-4-argon", label: "Gemini 4 Argon", tierGroup: "gemini", familyRank: 450, reasoningByDefault: true),
-        "gemini-4-hydrogen": FamilySpec(family: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", tierGroup: "gemini", familyRank: 400, reasoningByDefault: true),
-        "gemini-3.1-pro": FamilySpec(family: "gemini-3.1-pro", label: "Gemini 3.1 Pro", tierGroup: "gemini", familyRank: 360, reasoningByDefault: true),
-        "gemini-3-pro": FamilySpec(family: "gemini-3-pro", label: "Gemini 3 Pro", tierGroup: "gemini", familyRank: 350, reasoningByDefault: true),
-        "gemini-2.5-pro": FamilySpec(family: "gemini-2.5-pro", label: "Gemini 2.5 Pro", tierGroup: "gemini", familyRank: 320, reasoningByDefault: true),
-        "gemini-3.8-flash": FamilySpec(family: "gemini-3.8-flash", label: "Gemini 3.8 Flash", tierGroup: "gemini", familyRank: 230, reasoningByDefault: false),
-        "gemini-3.7-flash": FamilySpec(family: "gemini-3.7-flash", label: "Gemini 3.7 Flash", tierGroup: "gemini", familyRank: 220, reasoningByDefault: false),
-        "gemini-3.6-flash": FamilySpec(family: "gemini-3.6-flash", label: "Gemini 3.6 Flash", tierGroup: "gemini", familyRank: 210, reasoningByDefault: false),
-        "gemini-3.5-flash": FamilySpec(family: "gemini-3.5-flash", label: "Gemini 3.5 Flash", tierGroup: "gemini", familyRank: 200, reasoningByDefault: false),
-        "gemini-3-flash": FamilySpec(family: "gemini-3-flash", label: "Gemini 3 Flash", tierGroup: "gemini", familyRank: 190, reasoningByDefault: false),
-        "gemini-2.5-flash": FamilySpec(family: "gemini-2.5-flash", label: "Gemini 2.5 Flash", tierGroup: "gemini", familyRank: 180, reasoningByDefault: false),
-        "model-tier-flash": FamilySpec(family: "model-tier-flash", label: "Flash", tierGroup: "gemini", familyRank: 180, reasoningByDefault: false),
-        "gemini-3.5-flash-lite": FamilySpec(family: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash Lite", tierGroup: "gemini", familyRank: 120, reasoningByDefault: false),
-        "gemini-3.1-flash-lite": FamilySpec(family: "gemini-3.1-flash-lite", label: "Gemini 3.1 Flash Lite", tierGroup: "gemini", familyRank: 110, reasoningByDefault: false),
-        "gemini-2.5-flash-lite": FamilySpec(family: "gemini-2.5-flash-lite", label: "Gemini 2.5 Flash Lite", tierGroup: "gemini", familyRank: 100, reasoningByDefault: false),
-        "gemini-2.0-flash": FamilySpec(family: "gemini-2.0-flash", label: "Gemini 2.0 Flash", tierGroup: "gemini", familyRank: 90, reasoningByDefault: false),
-        "model-tier-flash-lite": FamilySpec(family: "model-tier-flash-lite", label: "Flash Lite", tierGroup: "gemini", familyRank: 100, reasoningByDefault: false),
-        "claude-opus-5.5": FamilySpec(family: "claude-opus-5.5", label: "Claude Opus 5.5", tierGroup: "claude", familyRank: 600, reasoningByDefault: true),
-        "claude-opus-4.6": FamilySpec(family: "claude-opus-4.6", label: "Claude Opus 4.6", tierGroup: "claude", familyRank: 520, reasoningByDefault: true),
-        "claude-opus-4.5": FamilySpec(family: "claude-opus-4.5", label: "Claude Opus 4.5", tierGroup: "claude", familyRank: 510, reasoningByDefault: false),
-        "claude-opus-4": FamilySpec(family: "claude-opus-4", label: "Claude Opus 4", tierGroup: "claude", familyRank: 500, reasoningByDefault: false),
-        "claude-sonnet-4.6": FamilySpec(family: "claude-sonnet-4.6", label: "Claude Sonnet 4.6", tierGroup: "claude", familyRank: 340, reasoningByDefault: false),
-        "claude-sonnet-4.5": FamilySpec(family: "claude-sonnet-4.5", label: "Claude Sonnet 4.5", tierGroup: "claude", familyRank: 330, reasoningByDefault: false),
-        "claude-sonnet-4": FamilySpec(family: "claude-sonnet-4", label: "Claude Sonnet 4", tierGroup: "claude", familyRank: 320, reasoningByDefault: false),
-        "claude-sonnet-3.7": FamilySpec(family: "claude-sonnet-3.7", label: "Claude Sonnet 3.7", tierGroup: "claude", familyRank: 310, reasoningByDefault: false),
-        "claude-sonnet-3.5": FamilySpec(family: "claude-sonnet-3.5", label: "Claude Sonnet 3.5", tierGroup: "claude", familyRank: 300, reasoningByDefault: false),
-        "claude-haiku-4.5": FamilySpec(family: "claude-haiku-4.5", label: "Claude Haiku 4.5", tierGroup: "claude", familyRank: 120, reasoningByDefault: false),
-        "claude-haiku-3.5": FamilySpec(family: "claude-haiku-3.5", label: "Claude Haiku 3.5", tierGroup: "claude", familyRank: 100, reasoningByDefault: false),
-        "gpt-oss-120b": FamilySpec(family: "gpt-oss-120b", label: "GPT-OSS 120B", tierGroup: "openai", familyRank: 300, reasoningByDefault: false),
-        "gpt-5.4": FamilySpec(family: "gpt-5.4", label: "GPT-5.4", tierGroup: "openai", familyRank: 540, reasoningByDefault: true),
-        "gpt-5.3": FamilySpec(family: "gpt-5.3", label: "GPT-5.3", tierGroup: "openai", familyRank: 530, reasoningByDefault: true),
-        "gpt-5.2": FamilySpec(family: "gpt-5.2", label: "GPT-5.2", tierGroup: "openai", familyRank: 520, reasoningByDefault: true),
-        "gpt-5.1": FamilySpec(family: "gpt-5.1", label: "GPT-5.1", tierGroup: "openai", familyRank: 510, reasoningByDefault: true),
-        "gpt-5": FamilySpec(family: "gpt-5", label: "GPT-5", tierGroup: "openai", familyRank: 500, reasoningByDefault: true),
-        "gpt-4.1": FamilySpec(family: "gpt-4.1", label: "GPT-4.1", tierGroup: "openai", familyRank: 350, reasoningByDefault: false),
-        "gpt-4o": FamilySpec(family: "gpt-4o", label: "GPT-4o", tierGroup: "openai", familyRank: 300, reasoningByDefault: false),
-        "o3-pro": FamilySpec(family: "o3-pro", label: "o3 Pro", tierGroup: "openai", familyRank: 550, reasoningByDefault: true),
-        "o3": FamilySpec(family: "o3", label: "o3", tierGroup: "openai", familyRank: 500, reasoningByDefault: true),
-        "o4-mini": FamilySpec(family: "o4-mini", label: "o4-mini", tierGroup: "openai", familyRank: 360, reasoningByDefault: true),
-        "o3-mini": FamilySpec(family: "o3-mini", label: "o3-mini", tierGroup: "openai", familyRank: 350, reasoningByDefault: true),
-        "o1": FamilySpec(family: "o1", label: "o1", tierGroup: "openai", familyRank: 480, reasoningByDefault: true),
-    ]
-
-    private static let ignorableModifiers: Set<String> = [
-        "tiered", "preview", "latest", "trial", "exp", "max", "n",
-    ]
-
-    private static func isEightDigitDate(_ token: String) -> Bool {
-        guard token.count == 8 else { return false }
-        return token.unicodeScalars.allSatisfy { $0.value >= 0x30 && $0.value <= 0x39 }
-    }
-
-    private static func isStrictAllowedString(_ s: String) -> Bool {
-        guard !s.isEmpty, s.count <= 64 else { return false }
-        for scalar in s.unicodeScalars {
-            let v = scalar.value
-            let ok = (v >= 0x30 && v <= 0x39)
-                || (v >= 0x41 && v <= 0x5A)
-                || (v >= 0x61 && v <= 0x7A)
-                || v == 0x20 || v == 0x2E || v == 0x28 || v == 0x29 || v == 0x5F || v == 0x2D || v == 0x2F
-            if !ok { return false }
-        }
-        return true
-    }
-
-    private static func buildIdentity(
-        spec: FamilySpec,
-        effort: ModelEffort,
-        isOrchestratorWrapper: Bool,
-        explicitThinking: Bool
-    ) -> ModelIdentity {
-        let isReasoning = effort != .minimal && (spec.reasoningByDefault || explicitThinking)
-        let baselineKey = effort != .unspecified ? "\(spec.family):\(effort.rawValue)" : spec.family
-        let canonicalLabel = isOrchestratorWrapper
-            ? "\(spec.label) (Orchestrator)"
-            : "\(spec.label)\(effort.displaySuffix)"
-        return ModelIdentity(
-            family: spec.family,
-            effort: effort,
-            isOrchestratorWrapper: isOrchestratorWrapper,
-            isReasoningModel: isReasoning,
-            tierGroup: spec.tierGroup,
-            familyRank: spec.familyRank,
-            baselineKey: baselineKey,
-            canonicalLabel: canonicalLabel
-        )
-    }
-
     /// Strictly parses a model identifier or display label into a canonical `ModelIdentity`.
     /// Rejects arbitrary prose sentences by requiring every token to match known model grammar.
-    public static func parseStrictModelIdentity(_ raw: String?) -> ModelIdentity {
-        guard let raw else { return .unknown }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isStrictAllowedString(trimmed) else { return .unknown }
-
-        var cleaned = trimmed.lowercased()
-        for prefix in [
-            "publishers/google/models/",
-            "publishers/anthropic/models/",
-            "publishers/openai/models/",
-            "models/",
-        ] {
-            if cleaned.hasPrefix(prefix) {
-                cleaned = String(cleaned.dropFirst(prefix.count))
-                break
-            }
-        }
-        guard !cleaned.isEmpty, !cleaned.contains("/") else { return .unknown }
-
-        var spaced = ""
-        spaced.reserveCapacity(cleaned.count)
-        for ch in cleaned {
-            if ch == "(" || ch == ")" || ch == "_" || ch == "-" {
-                spaced.append(" ")
-            } else {
-                spaced.append(ch)
-            }
-        }
-        let rawTokens = spaced.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-        guard !rawTokens.isEmpty, rawTokens.count <= 8 else { return .unknown }
-
-        var isOrchestratorWrapper = false
-        var explicitThinking = false
-        var effort: ModelEffort = .unspecified
-        var core: [String] = []
-
-        var i = 0
-        while i < rawTokens.count {
-            let tok = rawTokens[i]
-            if tok == "orchestrator" {
-                isOrchestratorWrapper = true
-            } else if tok == "thinking" {
-                explicitThinking = true
-            } else if tok == "xhigh" {
-                effort = .xhigh
-            } else if tok == "extra", i + 1 < rawTokens.count, rawTokens[i + 1] == "high" {
-                effort = .xhigh
-                i += 1
-            } else if tok == "high" {
-                if effort == .unspecified { effort = .high }
-            } else if tok == "medium" || tok == "med" {
-                if effort == .unspecified { effort = .medium }
-            } else if tok == "low" {
-                if effort == .unspecified { effort = .low }
-            } else if tok == "minimal" {
-                effort = .minimal
-            } else if ignorableModifiers.contains(tok) || isEightDigitDate(tok) {
-                // ignore known version/tier noise
-            } else {
-                core.append(tok)
-            }
-            i += 1
-        }
-
-        if core.isEmpty {
-            return ModelIdentity(
-                family: "unknown",
-                effort: .unspecified,
-                isOrchestratorWrapper: isOrchestratorWrapper,
-                isReasoningModel: false,
-                tierGroup: nil,
-                familyRank: nil,
-                baselineKey: "unknown",
-                canonicalLabel: isOrchestratorWrapper ? "Orchestrator" : "Unknown"
-            )
-        }
-
-        let key = core.joined(separator: " ")
-        let specKey: String?
-        switch key {
-        case "gemini 4 neon": specKey = "gemini-4-neon"
-        case "neon" where isOrchestratorWrapper: specKey = "gemini-4-neon"
-        case "gemini 4 carbon": specKey = "gemini-4-carbon"
-        case "carbon" where isOrchestratorWrapper: specKey = "gemini-4-carbon"
-        case "gemini 4 argon": specKey = "gemini-4-argon"
-        case "argon" where isOrchestratorWrapper: specKey = "gemini-4-argon"
-        case "gemini 4 hydrogen": specKey = "gemini-4-hydrogen"
-        case "hydrogen" where isOrchestratorWrapper: specKey = "gemini-4-hydrogen"
-        case "gemini pro" where isOrchestratorWrapper:
-            return ModelIdentity(
-                family: "unknown",
-                effort: .unspecified,
-                isOrchestratorWrapper: true,
-                isReasoningModel: false,
-                tierGroup: nil,
-                familyRank: nil,
-                baselineKey: "unknown",
-                canonicalLabel: "Orchestrator"
-            )
-        case "gemini 3.1 pro", "gemini 3 1 pro": specKey = "gemini-3.1-pro"
-        case "gemini 3 pro": specKey = "gemini-3-pro"
-        case "gemini 2.5 pro", "gemini 2 5 pro": specKey = "gemini-2.5-pro"
-        case "gemini 3.8 flash", "gemini 3 8 flash": specKey = "gemini-3.8-flash"
-        case "gemini 3.7 flash", "gemini 3 7 flash": specKey = "gemini-3.7-flash"
-        case "gemini 3.6 flash", "gemini 3 6 flash": specKey = "gemini-3.6-flash"
-        case "gemini 3.5 flash", "gemini 3 5 flash": specKey = "gemini-3.5-flash"
-        case "gemini 3 flash": specKey = "gemini-3-flash"
-        case "gemini 2.5 flash", "gemini 2 5 flash": specKey = "gemini-2.5-flash"
-        case "gemini 3.5 flash lite", "gemini 3 5 flash lite": specKey = "gemini-3.5-flash-lite"
-        case "gemini 3.1 flash lite", "gemini 3 1 flash lite": specKey = "gemini-3.1-flash-lite"
-        case "gemini 2.5 flash lite", "gemini 2 5 flash lite": specKey = "gemini-2.5-flash-lite"
-        case "gemini 2.0 flash", "gemini 2 0 flash": specKey = "gemini-2.0-flash"
-        case "model tier flash": specKey = "model-tier-flash"
-        case "model tier flash lite": specKey = "model-tier-flash-lite"
-        case "claude opus 5.5", "claude opus 5 5", "claude 5.5 opus", "claude 5 5 opus": specKey = "claude-opus-5.5"
-        case "claude opus 4.6", "claude opus 4 6", "claude 4.6 opus", "claude 4 6 opus": specKey = "claude-opus-4.6"
-        case "claude opus 4.5", "claude opus 4 5", "claude 4.5 opus", "claude 4 5 opus": specKey = "claude-opus-4.5"
-        case "claude opus 4", "claude 4 opus": specKey = "claude-opus-4"
-        case "claude sonnet 4.6", "claude sonnet 4 6", "claude 4.6 sonnet", "claude 4 6 sonnet": specKey = "claude-sonnet-4.6"
-        case "claude sonnet 4.5", "claude sonnet 4 5", "claude 4.5 sonnet", "claude 4 5 sonnet": specKey = "claude-sonnet-4.5"
-        case "claude sonnet 4", "claude 4 sonnet": specKey = "claude-sonnet-4"
-        case "claude sonnet 3.7", "claude sonnet 3 7", "claude 3.7 sonnet", "claude 3 7 sonnet": specKey = "claude-sonnet-3.7"
-        case "claude sonnet 3.5", "claude sonnet 3 5", "claude 3.5 sonnet", "claude 3 5 sonnet": specKey = "claude-sonnet-3.5"
-        case "claude haiku 4.5", "claude haiku 4 5", "claude 4.5 haiku", "claude 4 5 haiku": specKey = "claude-haiku-4.5"
-        case "claude haiku 3.5", "claude haiku 3 5", "claude 3.5 haiku", "claude 3 5 haiku": specKey = "claude-haiku-3.5"
-        case "gpt oss 120b": specKey = "gpt-oss-120b"
-        case "gpt 5.4", "gpt 5 4": specKey = "gpt-5.4"
-        case "gpt 5.3", "gpt 5 3", "gpt 5.3 codex": specKey = "gpt-5.3"
-        case "gpt 5.2", "gpt 5 2", "gpt 5.2 codex": specKey = "gpt-5.2"
-        case "gpt 5.1", "gpt 5 1", "gpt 5.1 codex": specKey = "gpt-5.1"
-        case "gpt 5", "gpt 5 codex": specKey = "gpt-5"
-        case "gpt 4.1", "gpt 4 1": specKey = "gpt-4.1"
-        case "gpt 4o": specKey = "gpt-4o"
-        case "o3 pro": specKey = "o3-pro"
-        case "o3": specKey = "o3"
-        case "o4 mini": specKey = "o4-mini"
-        case "o3 mini": specKey = "o3-mini"
-        case "o1": specKey = "o1"
-        default: specKey = nil
-        }
-
-        guard let specKey, let spec = familySpecs[specKey] else {
-            return .unknown
-        }
-        return buildIdentity(
-            spec: spec,
-            effort: effort,
-            isOrchestratorWrapper: isOrchestratorWrapper,
-            explicitThinking: explicitThinking
-        )
+    public static func parseStrictModelIdentity(
+        _ raw: String?,
+        catalog: CompiledModelCatalog? = nil
+    ) -> ModelIdentity {
+        (catalog ?? ModelCatalogRegistry.shared.current).parseStrictModelIdentity(raw)
     }
 
     /// Returns `1` if `from` is higher tier than `to` (downgrade), `-1` if lower (upgrade), `0` if equal/incomparable.
@@ -574,25 +330,31 @@ public enum RoutingAnomalyDetector {
 
     public static func resolveModelIdentity(
         fromEnum enumVal: Int?,
-        knownEnums: [Int: String] = ConversationTelemetryReader.knownModelEnums
+        knownEnums: [Int: String]? = nil,
+        catalog: CompiledModelCatalog? = nil
     ) -> ModelIdentity {
-        guard let enumVal, let label = knownEnums[enumVal] else { return .unknown }
-        return parseStrictModelIdentity(label)
+        let resolvedCatalog = catalog ?? ModelCatalogRegistry.shared.current
+        let enums = knownEnums ?? resolvedCatalog.modelEnums
+        guard let enumVal, let label = enums[enumVal] else { return .unknown }
+        return resolvedCatalog.parseStrictModelIdentity(label)
     }
 
     public static func detectFieldMismatch(
         evidence: TurnTelemetryEvidence,
-        knownEnums: [Int: String] = ConversationTelemetryReader.knownModelEnums
+        knownEnums: [Int: String]? = nil,
+        catalog: CompiledModelCatalog? = nil
     ) -> FieldMismatchMatch? {
         guard evidence.matchConfidence != .unmatched else { return nil }
+        let resolvedCatalog = catalog ?? ModelCatalogRegistry.shared.current
+        let enums = knownEnums ?? resolvedCatalog.modelEnums
 
-        let chatId = resolveModelIdentity(fromEnum: evidence.chatModelEnum, knownEnums: knownEnums)
-        let usageId = resolveModelIdentity(fromEnum: evidence.usageModelEnum, knownEnums: knownEnums)
-        let execId = resolveModelIdentity(fromEnum: evidence.executionModelEnum, knownEnums: knownEnums)
-        let rawId = parseStrictModelIdentity(evidence.rawModelId)
-        let dispId = parseStrictModelIdentity(evidence.displayModelName)
+        let chatId = resolveModelIdentity(fromEnum: evidence.chatModelEnum, knownEnums: enums, catalog: resolvedCatalog)
+        let usageId = resolveModelIdentity(fromEnum: evidence.usageModelEnum, knownEnums: enums, catalog: resolvedCatalog)
+        let execId = resolveModelIdentity(fromEnum: evidence.executionModelEnum, knownEnums: enums, catalog: resolvedCatalog)
+        let rawId = resolvedCatalog.parseStrictModelIdentity(evidence.rawModelId)
+        let dispId = resolvedCatalog.parseStrictModelIdentity(evidence.displayModelName)
         let nominalId = evidence.matchConfidence == .exactUnique
-            ? parseStrictModelIdentity(evidence.nominalModel)
+            ? resolvedCatalog.parseStrictModelIdentity(evidence.nominalModel)
             : .unknown
 
         let isOrchestratorTurn = chatId.isOrchestratorWrapper
@@ -997,20 +759,21 @@ public enum RoutingAnomalyDetector {
     private static func resolveEffectiveIdentity(
         record: TranscriptRecord,
         evidence: TurnTelemetryEvidence?,
-        knownEnums: [Int: String]
+        knownEnums: [Int: String],
+        catalog: CompiledModelCatalog
     ) -> ModelIdentity {
-        let fromRec = parseStrictModelIdentity(record.model)
+        let fromRec = catalog.parseStrictModelIdentity(record.model)
         if fromRec.family != "unknown" && !fromRec.isOrchestratorWrapper {
             return fromRec
         }
         if let ev = evidence {
-            let fromUsage = resolveModelIdentity(fromEnum: ev.usageModelEnum, knownEnums: knownEnums)
+            let fromUsage = resolveModelIdentity(fromEnum: ev.usageModelEnum, knownEnums: knownEnums, catalog: catalog)
             if fromUsage.family != "unknown" && !fromUsage.isOrchestratorWrapper { return fromUsage }
-            let fromChat = resolveModelIdentity(fromEnum: ev.chatModelEnum, knownEnums: knownEnums)
+            let fromChat = resolveModelIdentity(fromEnum: ev.chatModelEnum, knownEnums: knownEnums, catalog: catalog)
             if fromChat.family != "unknown" && !fromChat.isOrchestratorWrapper { return fromChat }
-            let fromDisp = parseStrictModelIdentity(ev.displayModelName)
+            let fromDisp = catalog.parseStrictModelIdentity(ev.displayModelName)
             if fromDisp.family != "unknown" && !fromDisp.isOrchestratorWrapper { return fromDisp }
-            let fromRaw = parseStrictModelIdentity(ev.rawModelId)
+            let fromRaw = catalog.parseStrictModelIdentity(ev.rawModelId)
             if fromRaw.family != "unknown" && !fromRaw.isOrchestratorWrapper { return fromRaw }
         }
         return fromRec
@@ -1056,8 +819,11 @@ public enum RoutingAnomalyDetector {
         allRecords: [TranscriptRecord],
         nowMs: Int64,
         evidenceByConversationId: [String: [TurnEvidenceKey: TurnTelemetryEvidence]] = [:],
-        knownEnums: [Int: String] = ConversationTelemetryReader.knownModelEnums
+        knownEnums: [Int: String]? = nil,
+        catalog: CompiledModelCatalog? = nil
     ) -> ModelBaselineIndex {
+        let resolvedCatalog = catalog ?? ModelCatalogRegistry.shared.current
+        let enums = knownEnums ?? resolvedCatalog.modelEnums
         let cutoffMs = nowMs - baselineWindowMs
         var recent: [(TranscriptRecord, Int64)] = []
         recent.reserveCapacity(allRecords.count)
@@ -1074,7 +840,7 @@ public enum RoutingAnomalyDetector {
 
         for (rec, ts) in recent {
             let ev = evidenceByConversationId[rec.conversationId]?[TurnEvidenceKey(record: rec)]
-            let identity = resolveEffectiveIdentity(record: rec, evidence: ev, knownEnums: knownEnums)
+            let identity = resolveEffectiveIdentity(record: rec, evidence: ev, knownEnums: enums, catalog: resolvedCatalog)
             if identity.family == "unknown" || identity.isOrchestratorWrapper { continue }
 
             let outTok = max(0, rec.outputTokens)
@@ -1166,7 +932,8 @@ public enum RoutingAnomalyDetector {
         ttftDropped: Bool,
         baselineIndex: ModelBaselineIndex,
         conversationId: String,
-        beforeTimestampMs: Int64
+        beforeTimestampMs: Int64,
+        catalog: CompiledModelCatalog
     ) -> String? {
         guard speedSpiked || ttftDropped else { return nil }
 
@@ -1259,7 +1026,7 @@ public enum RoutingAnomalyDetector {
             // same-family effort downgrades keep the explicit effort label.
             let displayLabel: String
             if cand.family != currentIdentity.family {
-                displayLabel = familySpecs[cand.family]?.label ?? cand.canonicalLabel
+                displayLabel = catalog.routingFamilyLabel(for: cand.family) ?? cand.canonicalLabel
             } else {
                 displayLabel = cand.canonicalLabel
             }
@@ -1302,10 +1069,13 @@ public enum RoutingAnomalyDetector {
         evidenceByKey: [TurnEvidenceKey: TurnTelemetryEvidence]? = nil,
         switchSignalsByKey: [TurnEvidenceKey: TurnSwitchSignal]? = nil,
         baselineIndex: ModelBaselineIndex? = nil,
-        knownEnums: [Int: String] = ConversationTelemetryReader.knownModelEnums,
-        evidenceRevision: Int = 0
+        knownEnums: [Int: String]? = nil,
+        evidenceRevision: Int = 0,
+        catalog: CompiledModelCatalog? = nil
     ) -> SessionRoutingAnalysis {
-        let revToken = "\(evidenceRevision)|\(baselineIndex?.revision ?? "0")"
+        let resolvedCatalog = catalog ?? ModelCatalogRegistry.shared.current
+        let effectiveEnums = knownEnums ?? resolvedCatalog.modelEnums
+        let revToken = "\(evidenceRevision)|\(baselineIndex?.revision ?? "0")|c\(resolvedCatalog.generation)"
         guard !records.isEmpty else {
             return SessionRoutingAnalysis(
                 health: SessionRoutingHealth(
@@ -1341,7 +1111,7 @@ public enum RoutingAnomalyDetector {
             if switchSignals[i]?.hasExitPlanMode == true { planModeActive = false }
         }
         let identities: [ModelIdentity] = ordered.enumerated().map { idx, rec in
-            resolveEffectiveIdentity(record: rec, evidence: evidences[idx], knownEnums: knownEnums)
+            resolveEffectiveIdentity(record: rec, evidence: evidences[idx], knownEnums: effectiveEnums, catalog: resolvedCatalog)
         }
 
         var events: [RoutingEvent] = []
@@ -1350,7 +1120,7 @@ public enum RoutingAnomalyDetector {
         // 1. Hard anomaly: model_field_mismatch
         for i in 0..<ordered.count {
             guard let ev = evidences[i] else { continue }
-            if let mismatch = detectFieldMismatch(evidence: ev, knownEnums: knownEnums) {
+            if let mismatch = detectFieldMismatch(evidence: ev, knownEnums: effectiveEnums, catalog: resolvedCatalog) {
                 let turnIndex = i + 1
                 events.append(buildFieldMismatchEvent(
                     turnIndex: turnIndex,
@@ -1637,7 +1407,8 @@ public enum RoutingAnomalyDetector {
                         ttftDropped: stats.ttftDropped,
                         baselineIndex: baselineIndex,
                         conversationId: conversationId,
-                        beforeTimestampMs: orderedTs[firstInfo.idx]
+                        beforeTimestampMs: orderedTs[firstInfo.idx],
+                        catalog: resolvedCatalog
                     )
                     events.append(RoutingEvent(
                         severity: .suspected,

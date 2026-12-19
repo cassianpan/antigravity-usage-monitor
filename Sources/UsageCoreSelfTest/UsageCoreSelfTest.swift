@@ -1045,6 +1045,10 @@ struct UsageCoreSelfTest {
 
             check(FileManager.default.fileExists(atPath: catalogURL.path), "shared/pricing-catalog.json must exist at \(catalogURL.path)")
             let data = try Data(contentsOf: catalogURL)
+            check(
+                EmbeddedPricingCatalog.rawJSONData == data,
+                "EmbeddedPricingCatalog.swift must stay byte-identical to shared/pricing-catalog.json"
+            )
             let shared = try JSONDecoder().decode(SharedCatalog.self, from: data)
             check(shared.version == 1 && shared.parityCases.count >= 25, "Expected >= 25 parity cases in shared/pricing-catalog.json")
 
@@ -4865,6 +4869,731 @@ struct UsageCoreSelfTest {
             check(topoBackfill[existingParentChildUUID]?.parentConversationId == fixedParentUUID
                     && topoBackfill[existingParentChildUUID]?.rootConversationId == fixedParentUUID,
                   "Existing summary row with non-empty parent_conversation_id is preserved over derived parent")
+        }
+
+        runner.runCase("Dynamic Catalog T1 (S1): Helium, no-4 aliases, fail-closed validation, pinned snapshot, enum correction, and evidenceRevision") {
+            let now = Date(timeIntervalSince1970: 1_797_646_800) // 2026-12-19
+            let active = ModelCatalogRegistry.shared.current
+
+            // 1. Gemini Helium & no-4 aliases
+            check(PricingCatalog.isGemini4Model("gemini-helium-xhigh"), "gemini-helium-xhigh is Gemini 4 family")
+            check(PricingCatalog.isGeminiQuotaFamily("gemini-helium-xhigh"), "gemini-helium-xhigh is Gemini quota family")
+            check(PricingCatalog.isGemini4Model("Gemini Neon (XHigh)"), "no-4 Gemini Neon is Gemini 4 family")
+            check(ConversationTelemetryReader.knownModelEnums[1559] == "Gemini Helium (XHigh)", "enum 1559 resolves to Gemini Helium (XHigh)")
+            let heliumId = RoutingAnomalyDetector.parseStrictModelIdentity("gemini-helium-xhigh")
+            let carbonId = RoutingAnomalyDetector.parseStrictModelIdentity("Gemini Carbon (High)")
+            let hydrogenId = RoutingAnomalyDetector.parseStrictModelIdentity("Gemini Hydrogen (High)")
+            check(heliumId.family == "gemini-4-helium" && heliumId.effort == .xhigh && heliumId.familyRank == 420,
+                  "Helium routing identity parsed from shared catalog")
+            check(RoutingAnomalyDetector.compareModelTier(from: carbonId, to: heliumId) == 1
+                    && RoutingAnomalyDetector.compareModelTier(from: heliumId, to: hydrogenId) == 1,
+                  "Helium ranks below Carbon and above Hydrogen")
+
+            // 2. Fail-closed negative guards
+            let oversized = Data(repeating: 0x20, count: CompiledModelCatalog.maxPayloadBytes + 1)
+            do {
+                _ = try CompiledModelCatalog.compile(from: oversized)
+                check(false, "Oversized catalog payload must be rejected")
+            } catch let err as ModelCatalogValidationError {
+                if case .payloadTooLarge = err { check(true, "Oversized rejected") } else { check(false, "Expected payloadTooLarge, got \(err)") }
+            }
+
+            do {
+                _ = try CompiledModelCatalog.compile(from: Data("{not-json".utf8))
+                check(false, "Corrupt JSON must be rejected")
+            } catch let err as ModelCatalogValidationError {
+                if case .invalidJSON = err { check(true, "Corrupt JSON rejected") } else { check(false, "Expected invalidJSON, got \(err)") }
+            }
+
+            func mutateCatalogJSON(_ mutate: (inout [String: Any]) -> Void) throws -> Data {
+                var obj = try JSONSerialization.jsonObject(with: EmbeddedPricingCatalog.rawJSONData) as! [String: Any]
+                mutate(&obj)
+                return try JSONSerialization.data(withJSONObject: obj)
+            }
+
+            // Future schema version > 1
+            let futureVerData = try mutateCatalogJSON { $0["version"] = 2 }
+            do {
+                _ = try CompiledModelCatalog.compile(from: futureVerData)
+                check(false, "Future version 2 must be rejected")
+            } catch let err as ModelCatalogValidationError {
+                check(err == .unsupportedVersion(2), "Expected unsupportedVersion(2), got \(err)")
+            }
+
+            // Revision downgrade < embedded
+            let oldRevData = try mutateCatalogJSON { $0["revision"] = active.revision - 1 }
+            do {
+                _ = try CompiledModelCatalog.compile(from: oldRevData, minimumRevision: active.revision)
+                check(false, "Lower revision must be rejected")
+            } catch let err as ModelCatalogValidationError {
+                if case .revisionTooOld = err { check(true, "Lower revision rejected") } else { check(false, "Expected revisionTooOld, got \(err)") }
+            }
+
+            // Negative rate
+            let negRateData = try mutateCatalogJSON { obj in
+                var rules = obj["rules"] as! [[String: Any]]
+                var r0 = rules[0]
+                var price = r0["price"] as! [String: Any]
+                price["inputPerMillion"] = -1.0
+                r0["price"] = price
+                rules[0] = r0
+                obj["rules"] = rules
+            }
+            do {
+                _ = try CompiledModelCatalog.compile(from: negRateData)
+                check(false, "Negative rate must be rejected")
+            } catch let err as ModelCatalogValidationError {
+                if case .invalidPrice = err { check(true, "Negative rate rejected") } else { check(false, "Expected invalidPrice, got \(err)") }
+            }
+
+            // Unsafe modelEnum value
+            let badEnumData = try mutateCatalogJSON { obj in
+                var enums = obj["modelEnums"] as! [String: Any]
+                enums["9999"] = "Bad\nModel;Inject"
+                obj["modelEnums"] = enums
+            }
+            do {
+                _ = try CompiledModelCatalog.compile(from: badEnumData)
+                check(false, "Unsafe modelEnum must be rejected")
+            } catch let err as ModelCatalogValidationError {
+                if case .invalidModelEnum = err { check(true, "Unsafe modelEnum rejected") } else { check(false, "Expected invalidModelEnum, got \(err)") }
+            }
+
+            // Parity self-check failure (tampered Helium price disagrees with parityCases)
+            let tamperedRateData = try mutateCatalogJSON { obj in
+                var rules = obj["rules"] as! [[String: Any]]
+                for idx in rules.indices where (rules[idx]["id"] as? String) == "gemini-4-helium" {
+                    var price = rules[idx]["price"] as! [String: Any]
+                    price["inputPerMillion"] = 9.99
+                    rules[idx]["price"] = price
+                }
+                obj["rules"] = rules
+            }
+            do {
+                _ = try CompiledModelCatalog.compile(from: tamperedRateData)
+                check(false, "Tampered price contradicting parityCases must be rejected")
+            } catch let err as ModelCatalogValidationError {
+                if case .parityCheckFailed = err { check(true, "Parity mismatch rejected") } else { check(false, "Expected parityCheckFailed, got \(err)") }
+            }
+
+            // Missing or empty required normalization fields must be rejected fail-closed (Finding 5 parity)
+            let missingTrailing = try mutateCatalogJSON { $0.removeValue(forKey: "trailingNoise") }
+            do {
+                _ = try CompiledModelCatalog.compile(from: missingTrailing)
+                check(false, "Missing trailingNoise must be rejected")
+            } catch let err as ModelCatalogValidationError {
+                if case .invalidJSON = err { check(true, "Missing trailingNoise rejected") } else { check(false, "Expected invalidJSON, got \(err)") }
+            }
+            let emptyLeading = try mutateCatalogJSON { $0["leadingNoise"] = [] }
+            do {
+                _ = try CompiledModelCatalog.compile(from: emptyLeading)
+                check(false, "Empty leadingNoise must be rejected in production catalog")
+            } catch let err as ModelCatalogValidationError {
+                if case .invalidJSON = err { check(true, "Empty leadingNoise rejected") } else { check(false, "Expected invalidJSON, got \(err)") }
+            }
+            let emptyCodenames = try mutateCatalogJSON { $0["gemini4Codenames"] = [:] }
+            do {
+                _ = try CompiledModelCatalog.compile(from: emptyCodenames)
+                check(false, "Empty gemini4Codenames must be rejected in production catalog")
+            } catch let err as ModelCatalogValidationError {
+                if case .invalidJSON = err { check(true, "Empty gemini4Codenames rejected") } else { check(false, "Expected invalidJSON, got \(err)") }
+            }
+            let emptyKeywords = try mutateCatalogJSON { $0["gemini4Keywords"] = ["  "] }
+            do {
+                _ = try CompiledModelCatalog.compile(from: emptyKeywords)
+                check(false, "Whitespace-only gemini4Keywords must be rejected")
+            } catch let err as ModelCatalogValidationError {
+                if case .invalidJSON = err { check(true, "Invalid gemini4Keywords rejected") } else { check(false, "Expected invalidJSON, got \(err)") }
+            }
+            let nullKeywords = try mutateCatalogJSON { $0["gemini4Keywords"] = NSNull() }
+            do {
+                _ = try CompiledModelCatalog.compile(from: nullKeywords)
+                check(false, "Explicit null gemini4Keywords must be rejected identically to Plugin")
+            } catch let err as ModelCatalogValidationError {
+                if case .invalidJSON = err { check(true, "Explicit null gemini4Keywords rejected") } else { check(false, "Expected invalidJSON, got \(err)") }
+            }
+            let nullRevision = try mutateCatalogJSON { $0["revision"] = NSNull() }
+            do {
+                _ = try CompiledModelCatalog.compile(from: nullRevision)
+                check(false, "Explicit null revision must be rejected identically to Plugin")
+            } catch let err as ModelCatalogValidationError {
+                if case .invalidJSON = err { check(true, "Explicit null revision rejected") } else { check(false, "Expected invalidJSON, got \(err)") }
+            }
+            // Missing optional gemini4Keywords (key omitted, not null) must still derive defaults cleanly
+            let omittedKeywords = try mutateCatalogJSON { $0.removeValue(forKey: "gemini4Keywords") }
+            let compiledOmittedKeywords = try CompiledModelCatalog.compile(from: omittedKeywords)
+            check(compiledOmittedKeywords.gemini4Keywords.contains("helium"),
+                  "Omitted gemini4Keywords derives defaults cleanly while explicit null is rejected")
+
+            // 3. Hot-swap, pinned snapshot consistency, enum correction re-enrichment, and evidenceRevision bump
+            let registry = ModelCatalogRegistry()
+            let snapV2 = registry.current
+            let v3Data = try mutateCatalogJSON { obj in
+                obj["revision"] = snapV2.revision + 1
+                var keywords = obj["gemini4Keywords"] as! [String]
+                keywords.append("krypton")
+                obj["gemini4Keywords"] = keywords
+                var codenames = obj["gemini4Codenames"] as! [String: Any]
+                codenames["krypton"] = "gemini 4 krypton"
+                codenames["gemini krypton"] = "gemini 4 krypton"
+                obj["gemini4Codenames"] = codenames
+                var enums = obj["modelEnums"] as! [String: Any]
+                enums["1559"] = "Gemini Krypton (XHigh)"
+                obj["modelEnums"] = enums
+                var families = obj["routingFamilies"] as! [[String: Any]]
+                families.append([
+                    "family": "gemini-4-krypton",
+                    "label": "Gemini Krypton",
+                    "tierGroup": "gemini",
+                    "familyRank": 430,
+                    "reasoningByDefault": true,
+                    "matchKeys": ["gemini 4 krypton", "gemini krypton"],
+                    "orchestratorShortKeys": ["krypton"],
+                ])
+                obj["routingFamilies"] = families
+                var rules = obj["rules"] as! [[String: Any]]
+                rules.insert([
+                    "id": "gemini-4-krypton",
+                    "match": ["anyContains": ["gemini 4 krypton", "gemini krypton"]],
+                    "price": ["inputPerMillion": 2.5, "cacheReadPerMillion": 0.125, "outputPerMillion": 12.5],
+                ], at: 0)
+                obj["rules"] = rules
+                var cases = obj["parityCases"] as! [[String: Any]]
+                cases.append([
+                    "model": "gemini-krypton-xhigh",
+                    "at": "2026-12-19T00:00:00Z",
+                    "input": 2.5,
+                    "cacheRead": 0.125,
+                    "output": 12.5,
+                ])
+                obj["parityCases"] = cases
+            }
+
+            let snapV3 = try registry.applyCatalogData(v3Data)
+            check(snapV3 != nil && snapV3!.revision == snapV2.revision + 1 && snapV3!.generation > snapV2.generation,
+                  "Registry hot-swaps valid higher revision and bumps generation")
+
+            // Pinned snapshot prevents tearing: v2 snapshot still treats krypton as unpriced & non-Gemini4 even after registry moved to v3
+            let kryptonRec = TranscriptRecord(
+                timestamp: now,
+                model: "gemini-krypton-xhigh",
+                inputTokens: 1_000_000,
+                cacheReadTokens: 0,
+                outputTokens: 0,
+                conversationId: "conv-krypton"
+            )
+            let agg = UsageAggregator(pricing: PricingCatalog(catalog: snapV2))
+            let repV2 = agg.aggregate(records: [kryptonRec], conversationCount: 1, now: now, catalog: snapV2)
+            let repV3 = agg.aggregate(records: [kryptonRec], conversationCount: 1, now: now, catalog: snapV3!)
+            check(repV2.today.hasUnpricedModels && repV2.today.estimatedCostUSD == 0,
+                  "Pinned v2 snapshot keeps krypton unpriced without tearing")
+            check(!repV3.today.hasUnpricedModels && abs(repV3.today.estimatedCostUSD - 2.5) < 1e-9 && abs(repV3.today.geminiCostUSD - 2.5) < 1e-9,
+                  "v3 snapshot prices krypton and counts it in Gemini quota bucket")
+
+            // Routing evidenceRevision incorporates catalog generation
+            let revV2 = repV2.sessionRoutingHealth["conv-krypton"]?.evidenceRevision ?? ""
+            let revV3 = repV3.sessionRoutingHealth["conv-krypton"]?.evidenceRevision ?? ""
+            check(revV2.contains("|c\(snapV2.generation)") && revV3.contains("|c\(snapV3!.generation)") && revV2 != revV3,
+                  "Routing evidenceRevision bumps with catalog generation")
+
+            // Orchestrator enum correction re-enrichment via nominalModels (Finding 2)
+            let orchRec = TranscriptRecord(
+                timestamp: now,
+                model: "Orchestrator",
+                inputTokens: 1000,
+                cacheReadTokens: 2000,
+                outputTokens: 300,
+                conversationId: "conv-orch-fix"
+            )
+            let genRow = ConversationGenMetadataRow(
+                idx: 0,
+                inputTokens: 1000,
+                cacheReadTokens: 2000,
+                outputTokens: 300,
+                thinkingTokens: 100,
+                thinkingState: .positive,
+                modelEnum: 1559
+            )
+            let enrichedV2 = ConversationTelemetryReader.enrichRecordsWithEvidence(
+                [orchRec],
+                with: [genRow],
+                pricing: PricingCatalog(catalog: snapV2),
+                resolveModels: true,
+                nominalModels: ["Orchestrator"]
+            )
+            check(enrichedV2.records[0].model == "Gemini Helium (XHigh)",
+                  "v2 resolves enum 1559 for Orchestrator to Gemini Helium (XHigh)")
+            // Pass already-enriched records with original nominalModels under v3 -> must update to corrected mapping
+            let enrichedV3 = ConversationTelemetryReader.enrichRecordsWithEvidence(
+                enrichedV2.records,
+                with: [genRow],
+                pricing: PricingCatalog(catalog: snapV3!),
+                resolveModels: true,
+                nominalModels: ["Orchestrator"]
+            )
+            check(enrichedV3.records[0].model == "Gemini Krypton (XHigh)",
+                  "v3 re-resolves previously enriched Orchestrator via nominalModels when enum mapping changes")
+
+            // Original concrete Level 3 model must stay immutable even if DB enum disagrees
+            let concreteRec = TranscriptRecord(
+                timestamp: now,
+                model: "gemini-4-neon-xhigh",
+                inputTokens: 1000,
+                cacheReadTokens: 2000,
+                outputTokens: 300,
+                conversationId: "conv-concrete"
+            )
+            let enrichedConcrete = ConversationTelemetryReader.enrichRecordsWithEvidence(
+                [concreteRec],
+                with: [genRow],
+                pricing: PricingCatalog(catalog: snapV3!),
+                resolveModels: true,
+                nominalModels: ["gemini-4-neon-xhigh"]
+            )
+            check(enrichedConcrete.records[0].model == "gemini-4-neon-xhigh",
+                  "Original concrete Level 3 model remains protected during re-enrichment")
+
+            // Priced->unpriced protection on nominal re-resolution (Finding 1):
+            // If enum 1559 is later mapped to an unpriced Level 3 name, already-priced Gemini Helium must NOT be overwritten.
+            let v4UnpricedEnumData = try mutateCatalogJSON { obj in
+                obj["revision"] = snapV3!.revision + 1
+                var enums = obj["modelEnums"] as! [String: Any]
+                enums["1559"] = "Gemini UnpricedFuture (XHigh)"
+                obj["modelEnums"] = enums
+            }
+            let snapV4Unpriced = try registry.applyCatalogData(v4UnpricedEnumData)!
+            let enrichedProtected = ConversationTelemetryReader.enrichRecordsWithEvidence(
+                enrichedV2.records,
+                with: [genRow],
+                pricing: PricingCatalog(catalog: snapV4Unpriced),
+                resolveModels: true,
+                nominalModels: ["Orchestrator"]
+            )
+            check(enrichedProtected.records[0].model == "Gemini Helium (XHigh)",
+                  "Nominal re-enrichment must never downgrade an already-priced Level 3 model to an unpriced candidate")
+        }
+
+        runner.runCase("Dynamic Catalog T3 (S2/S3): PricingCatalogUpdater allowlist, ETag/304, backoff, symlink/futureVersion safety, single-flight, and live TranscriptIndex re-enrichment") {
+            func awaitSync<T: Sendable>(_ op: @escaping @Sendable () async -> T) -> T {
+                let sem = DispatchSemaphore(value: 0)
+                let box = Mutex<T?>(nil)
+                Task.detached {
+                    let value = await op()
+                    box.withLock { $0 = value }
+                    sem.signal()
+                }
+                sem.wait()
+                return box.withLock { $0! }
+            }
+
+            func mutateCatalogJSON(_ mutate: (inout [String: Any]) -> Void) throws -> Data {
+                var obj = try JSONSerialization.jsonObject(with: EmbeddedPricingCatalog.rawJSONData) as! [String: Any]
+                mutate(&obj)
+                return try JSONSerialization.data(withJSONObject: obj)
+            }
+
+            func makeCatalogData(revision: Int, enum1888Label: String, xenonIncluded: Bool) throws -> Data {
+                try mutateCatalogJSON { obj in
+                    obj["revision"] = revision
+                    var keywords = obj["gemini4Keywords"] as! [String]
+                    keywords.append("krypton")
+                    if xenonIncluded { keywords.append("xenon") }
+                    obj["gemini4Keywords"] = keywords
+
+                    var codenames = obj["gemini4Codenames"] as! [String: Any]
+                    codenames["krypton"] = "gemini 4 krypton"
+                    codenames["gemini krypton"] = "gemini 4 krypton"
+                    if xenonIncluded {
+                        codenames["xenon"] = "gemini 4 xenon"
+                        codenames["gemini xenon"] = "gemini 4 xenon"
+                    }
+                    obj["gemini4Codenames"] = codenames
+
+                    var enums = obj["modelEnums"] as! [String: Any]
+                    enums["1888"] = enum1888Label
+                    obj["modelEnums"] = enums
+
+                    var families = obj["routingFamilies"] as! [[String: Any]]
+                    families.append([
+                        "family": "gemini-4-krypton",
+                        "label": "Gemini Krypton",
+                        "tierGroup": "gemini",
+                        "familyRank": 430,
+                        "reasoningByDefault": true,
+                        "matchKeys": ["gemini 4 krypton", "gemini krypton"],
+                        "orchestratorShortKeys": ["krypton"],
+                    ])
+                    if xenonIncluded {
+                        families.append([
+                            "family": "gemini-4-xenon",
+                            "label": "Gemini Xenon",
+                            "tierGroup": "gemini",
+                            "familyRank": 440,
+                            "reasoningByDefault": true,
+                            "matchKeys": ["gemini 4 xenon", "gemini xenon"],
+                            "orchestratorShortKeys": ["xenon"],
+                        ])
+                    }
+                    obj["routingFamilies"] = families
+
+                    var rules = obj["rules"] as! [[String: Any]]
+                    rules.insert([
+                        "id": "gemini-4-krypton",
+                        "match": ["anyContains": ["gemini 4 krypton", "gemini krypton"]],
+                        "price": ["inputPerMillion": 2.5, "cacheReadPerMillion": 0.125, "outputPerMillion": 12.5],
+                    ], at: 0)
+                    if xenonIncluded {
+                        rules.insert([
+                            "id": "gemini-4-xenon",
+                            "match": ["anyContains": ["gemini 4 xenon", "gemini xenon"]],
+                            "price": ["inputPerMillion": 3.0, "cacheReadPerMillion": 0.15, "outputPerMillion": 15.0],
+                        ], at: 0)
+                    }
+                    obj["rules"] = rules
+                }
+            }
+
+            // 1. Trusted URL & redirect allowlist
+            check(PricingCatalogUpdater.isTrustedCatalogURL(PricingCatalogUpdater.defaultSourceURL),
+                  "Default raw.githubusercontent.com HTTPS URL is trusted")
+            check(!PricingCatalogUpdater.isTrustedCatalogURL(URL(string: "http://raw.githubusercontent.com/a/b")!),
+                  "Plain HTTP rejected")
+            check(!PricingCatalogUpdater.isTrustedCatalogURL(URL(string: "https://evil.example.com/pricing.json")!),
+                  "Untrusted host rejected")
+            check(!PricingCatalogUpdater.isTrustedCatalogURL(URL(string: "https://user@raw.githubusercontent.com/a/b")!),
+                  "URL with userinfo rejected")
+            check(!PricingCatalogUpdater.isTrustedCatalogURL(URL(string: "https://raw.githubusercontent.com:8443/a/b")!),
+                  "Non-443 port rejected")
+            check(PricingCatalogUpdater.shouldFollowRedirect(to: PricingCatalogUpdater.defaultSourceURL, hopCount: 2),
+                  "Trusted redirect under hop limit allowed")
+            check(!PricingCatalogUpdater.shouldFollowRedirect(to: PricingCatalogUpdater.defaultSourceURL, hopCount: 3),
+                  "Redirect exceeding maxRedirects rejected")
+            check(!PricingCatalogUpdater.shouldFollowRedirect(to: URL(string: "https://attacker.test/x")!, hopCount: 0),
+                  "Redirect to untrusted host rejected")
+
+            let untrustedRejected = awaitSync {
+                do {
+                    _ = try await PricingCatalogUpdater.defaultFetchTransport(
+                        url: URL(string: "https://evil.example.com/pricing.json")!,
+                        etag: nil,
+                        timeout: 2.0
+                    )
+                    return false
+                } catch let err as PricingCatalogFetchError {
+                    if case .untrustedURL = err { return true }
+                    return false
+                } catch {
+                    return false
+                }
+            }
+            check(untrustedRejected, "defaultFetchTransport rejects untrusted URL before network I/O")
+
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory
+                .appendingPathComponent("selftest-catalog-t3-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tmp) }
+
+            let baseRev = ModelCatalogRegistry().embedded.revision
+            let revNextData = try makeCatalogData(revision: baseRev + 1, enum1888Label: "Gemini Krypton (XHigh)", xenonIncluded: false)
+            let revFixData = try makeCatalogData(revision: baseRev + 2, enum1888Label: "Gemini Xenon (XHigh)", xenonIncluded: true)
+
+            // 2. 200 hot-update -> 0600 cache -> TTL skip -> 304 ETag preserve -> restart recovery
+            let cacheURL = tmp.appendingPathComponent("cache/usage-monitor-pricing-catalog-v1.json")
+            let reg1 = ModelCatalogRegistry()
+            let t0 = Date(timeIntervalSince1970: 1_797_700_000)
+
+            let mockCalls = Mutex<[(etag: String?, response: CatalogHTTPResponse)]>([])
+            let nextResponse = Mutex<CatalogHTTPResponse>(
+                CatalogHTTPResponse(statusCode: 200, data: revNextData, etag: "\"etag-rev-next\"")
+            )
+            let updater1 = PricingCatalogUpdater(
+                cacheURL: cacheURL,
+                registry: reg1,
+                transport: { _, etag, _ in
+                    let resp = nextResponse.withLock { $0 }
+                    mockCalls.withLock { $0.append((etag, resp)) }
+                    return resp
+                }
+            )
+
+            let updated1 = awaitSync { await updater1.refreshIfStale(now: t0) }
+            check(updated1, "Initial 200 higher revision hot-updates registry")
+            check(reg1.current.revision == baseRev + 1 && reg1.current.modelEnums[1888] == "Gemini Krypton (XHigh)",
+                  "Registry activated new revision and model enum")
+
+            // Verify 0600 permissions on cache file
+            var cacheSt = stat()
+            check(Darwin.lstat(cacheURL.path, &cacheSt) == 0 && (cacheSt.st_mode & 0o777) == 0o600,
+                  "Pricing catalog cache file written atomically with 0600 permissions")
+
+            // Within 12h TTL: must skip transport
+            let skippedTTL = awaitSync { await updater1.refreshIfStale(now: t0.addingTimeInterval(3600)) }
+            check(!skippedTTL && mockCalls.withLock { $0.count } == 1,
+                  "Refresh within 12h TTL skips network transport")
+
+            // After 12h TTL: sends If-None-Match and handles 304 Not Modified
+            nextResponse.withLock { $0 = CatalogHTTPResponse(statusCode: 304, data: Data(), etag: "\"etag-rev-next\"") }
+            let after304 = awaitSync { await updater1.refreshIfStale(now: t0.addingTimeInterval(13 * 3600)) }
+            check(!after304 && mockCalls.withLock { $0.count } == 2 && mockCalls.withLock { $0.last?.etag } == "\"etag-rev-next\"",
+                  "304 sends cached ETag and keeps catalog unchanged")
+
+            // Immediately after 304: TTL reset so 1h later skips again
+            let skippedAfter304 = awaitSync { await updater1.refreshIfStale(now: t0.addingTimeInterval(14 * 3600)) }
+            check(!skippedAfter304 && mockCalls.withLock { $0.count } == 2,
+                  "304 refreshes TTL timestamp")
+
+            // Restart recovery: brand new registry loads revNext from disk cache synchronously
+            let regRestart = ModelCatalogRegistry()
+            let updaterRestart = PricingCatalogUpdater(cacheURL: cacheURL, registry: regRestart)
+            let loadedFromDisk = updaterRestart.loadCachedCatalogIfNewer(now: t0.addingTimeInterval(14 * 3600))
+            check(loadedFromDisk && regRestart.current.revision == baseRev + 1 && regRestart.current.modelEnums[1888] == "Gemini Krypton (XHigh)",
+                  "Cold restart restores newer revision synchronously from disk cache")
+
+            // 2b. Same-revision conflicting remote payload must NOT overwrite cache or ETag (Finding 2)
+            let revConflictData = try makeCatalogData(revision: baseRev + 1, enum1888Label: "Gemini Conflict (XHigh)", xenonIncluded: false)
+            nextResponse.withLock {
+                $0 = CatalogHTTPResponse(statusCode: 200, data: revConflictData, etag: "\"etag-conflict\"")
+            }
+            let conflictApplied = awaitSync { await updater1.refreshIfStale(force: true, now: t0.addingTimeInterval(26 * 3600)) }
+            check(!conflictApplied && reg1.current.modelEnums[1888] == "Gemini Krypton (XHigh)",
+                  "Same-revision conflicting payload rejected in memory")
+            let regRestartAfterConflict = ModelCatalogRegistry()
+            let updaterAfterConflict = PricingCatalogUpdater(cacheURL: cacheURL, registry: regRestartAfterConflict)
+            check(updaterAfterConflict.loadCachedCatalogIfNewer(now: t0.addingTimeInterval(27 * 3600))
+                  && regRestartAfterConflict.current.modelEnums[1888] == "Gemini Krypton (XHigh)",
+                  "Same-revision conflicting payload never poisoned disk cache across restart")
+
+            // Same-revision canonically identical payload (different formatting/whitespace) succeeds as no-op and updates ETag
+            let prettyRevNextObj = try JSONSerialization.jsonObject(with: revNextData)
+            let prettyRevNextData = try JSONSerialization.data(withJSONObject: prettyRevNextObj, options: [.prettyPrinted])
+            nextResponse.withLock {
+                $0 = CatalogHTTPResponse(statusCode: 200, data: prettyRevNextData, etag: "\"etag-rev-next-pretty\"")
+            }
+            let sameCanonicalNoop = awaitSync { await updater1.refreshIfStale(force: true, now: t0.addingTimeInterval(28 * 3600)) }
+            check(!sameCanonicalNoop && reg1.current.modelEnums[1888] == "Gemini Krypton (XHigh)",
+                  "Same-revision canonically identical payload is a safe no-op")
+            nextResponse.withLock { $0 = CatalogHTTPResponse(statusCode: 304, data: Data(), etag: "\"etag-rev-next-pretty\"") }
+            _ = awaitSync { await updater1.refreshIfStale(force: true, now: t0.addingTimeInterval(29 * 3600)) }
+            check(mockCalls.withLock { $0.last?.etag } == "\"etag-rev-next-pretty\"",
+                  "Same-revision canonically identical no-op updates cached ETag")
+
+            // 3. Stale disk cache (revision < embedded) loses to newer embedded catalog
+            let staleCacheURL = tmp.appendingPathComponent("stale-cache.json")
+            let oldRevData = try mutateCatalogJSON { $0["revision"] = max(0, baseRev - 1) }
+            let staleEnv = PricingCatalogCacheEnvelope(
+                version: 1,
+                revision: max(0, baseRev - 1),
+                fetchedAt: t0,
+                etag: "\"etag-old\"",
+                sourceURL: PricingCatalogUpdater.defaultSourceURL.absoluteString,
+                catalogJSON: String(data: oldRevData, encoding: .utf8)!
+            )
+            let staleEncoder = JSONEncoder()
+            staleEncoder.dateEncodingStrategy = .iso8601
+            try staleEncoder.encode(staleEnv).write(to: staleCacheURL)
+            let regEmbeddedWins = ModelCatalogRegistry()
+            let updaterStale = PricingCatalogUpdater(cacheURL: staleCacheURL, registry: regEmbeddedWins)
+            check(!updaterStale.loadCachedCatalogIfNewer(now: t0) && regEmbeddedWins.current.revision == baseRev,
+                  "Newer embedded catalog beats stale disk cache")
+
+            // 4. Fail-closed remote rejection + 15m failure backoff
+            let backoffCacheURL = tmp.appendingPathComponent("backoff-cache.json")
+            let regBackoff = ModelCatalogRegistry()
+            let failCallCount = Mutex<Int>(0)
+            let failUpdater = PricingCatalogUpdater(
+                cacheURL: backoffCacheURL,
+                registry: regBackoff,
+                transport: { _, _, _ in
+                    failCallCount.withLock { $0 += 1 }
+                    return CatalogHTTPResponse(statusCode: 200, data: Data("{corrupt".utf8), etag: nil)
+                }
+            )
+            check(!awaitSync { await failUpdater.refreshIfStale(now: t0) }, "Corrupt remote payload rejected")
+            check(regBackoff.current.revision == baseRev && !fm.fileExists(atPath: backoffCacheURL.path),
+                  "Corrupt remote payload leaves registry and disk untouched")
+            check(!awaitSync { await failUpdater.refreshIfStale(now: t0.addingTimeInterval(5 * 60)) },
+                  "Failure within 15m backoff skips transport")
+            check(failCallCount.withLock { $0 } == 1, "Backoff prevented extra call at +5m")
+            check(!awaitSync { await failUpdater.refreshIfStale(now: t0.addingTimeInterval(16 * 60)) },
+                  "After 15m backoff retries transport")
+            check(failCallCount.withLock { $0 } == 2, "Retry occurred after 15m backoff elapsed")
+
+            // 5. Symlink cache refusal & futureVersion read-only preservation
+            let victimURL = tmp.appendingPathComponent("victim.txt")
+            try "DO-NOT-TOUCH".write(to: victimURL, atomically: true, encoding: .utf8)
+            let symCacheURL = tmp.appendingPathComponent("sym-cache.json")
+            try fm.createSymbolicLink(at: symCacheURL, withDestinationURL: victimURL)
+            let regSym = ModelCatalogRegistry()
+            let symUpdater = PricingCatalogUpdater(
+                cacheURL: symCacheURL,
+                registry: regSym,
+                transport: { _, _, _ in CatalogHTTPResponse(statusCode: 200, data: revNextData, etag: "\"e\"") }
+            )
+            check(!symUpdater.loadCachedCatalogIfNewer(now: t0), "Symlink cache refused on load")
+            check(awaitSync { await symUpdater.refreshIfStale(now: t0) } && regSym.current.revision == baseRev + 1,
+                  "Symlink cache still allows safe in-memory update")
+            let victimAfter = try String(contentsOf: victimURL, encoding: .utf8)
+            check(victimAfter == "DO-NOT-TOUCH",
+                  "Symlink cache target never overwritten")
+
+            let futureCacheURL = tmp.appendingPathComponent("future-cache.json")
+            let futurePayload = #"{"version":99,"revision":999,"fetchedAt":"2026-12-20T00:00:00Z","sourceURL":"https://raw.githubusercontent.com/x","catalogJSON":"{}"}"#
+            try futurePayload.write(to: futureCacheURL, atomically: true, encoding: .utf8)
+            let regFuture = ModelCatalogRegistry()
+            let futureUpdater = PricingCatalogUpdater(
+                cacheURL: futureCacheURL,
+                registry: regFuture,
+                transport: { _, _, _ in CatalogHTTPResponse(statusCode: 200, data: revNextData, etag: "\"e\"") }
+            )
+            check(!futureUpdater.loadCachedCatalogIfNewer(now: t0), "Future-version cache returns false on load")
+            check(awaitSync { await futureUpdater.refreshIfStale(now: t0) } && regFuture.current.revision == baseRev + 1,
+                  "Future-version disk cache allows in-memory update")
+            let futureAfter = try String(contentsOf: futureCacheURL, encoding: .utf8)
+            check(futureAfter == futurePayload,
+                  "Future-version cache file preserved read-only on disk")
+
+            // 6. Single-flight guard: concurrent refreshes invoke transport once
+            let sfCalls = Mutex<Int>(0)
+            let regSF = ModelCatalogRegistry()
+            let sfUpdater = PricingCatalogUpdater(
+                cacheURL: tmp.appendingPathComponent("sf-cache.json"),
+                registry: regSF,
+                transport: { _, _, _ in
+                    sfCalls.withLock { $0 += 1 }
+                    try? await Task.sleep(for: .milliseconds(80))
+                    return CatalogHTTPResponse(statusCode: 200, data: revNextData, etag: "\"sf\"")
+                }
+            )
+            let sfResults = awaitSync {
+                async let a = sfUpdater.refreshIfStale(now: t0)
+                async let b = sfUpdater.refreshIfStale(now: t0)
+                return await [a, b]
+            }
+            check(sfCalls.withLock { $0 } == 1 && sfResults.filter { $0 }.count == 1,
+                  "Single-flight allows only one concurrent network fetch")
+
+            // 7. End-to-end TranscriptIndex + UsageLedger + UsageAggregator re-enrichment on catalog hot-swap
+            let e2eDir = tmp.appendingPathComponent("e2e", isDirectory: true)
+            let brainDir = e2eDir.appendingPathComponent("brain", isDirectory: true)
+            let convDir = e2eDir.appendingPathComponent("conversations", isDirectory: true)
+            let ledgerURL = e2eDir.appendingPathComponent("ledger.json")
+            let cid = "conv-t3-hotupdate"
+            let logsDir = brainDir.appendingPathComponent("\(cid)/.system_generated/logs", isDirectory: true)
+            try fm.createDirectory(at: logsDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: convDir, withIntermediateDirectories: true)
+
+            let ts1 = "2026-12-20T08:00:00Z"
+            let ts2 = "2026-12-20T08:01:00Z"
+            let transcriptContent = """
+            {"created_at":"\(ts1)","model":"Orchestrator","input_tokens":100000,"cache_read_tokens":200000,"output_tokens":5000}
+            {"created_at":"\(ts2)","model":"gemini-krypton-xhigh","input_tokens":1000000,"cache_read_tokens":0,"output_tokens":0}
+            """ + "\n"
+            try transcriptContent.write(to: logsDir.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+
+            // Build synthetic SQLite gen_metadata with enum 1888 for turn 1 & turn 2
+            func encVarint(_ val: UInt64) -> [UInt8] {
+                var v = val
+                var out: [UInt8] = []
+                while true {
+                    let b = UInt8(v & 0x7F)
+                    v >>= 7
+                    if v != 0 { out.append(b | 0x80) } else { out.append(b); break }
+                }
+                return out
+            }
+            func pbV(_ field: UInt64, _ val: UInt64) -> [UInt8] { encVarint((field << 3) | 0) + encVarint(val) }
+            func pbB(_ field: UInt64, _ bytes: [UInt8]) -> [UInt8] { encVarint((field << 3) | 2) + encVarint(UInt64(bytes.count)) + bytes }
+            func genRowBlob(enumId: UInt64, input: UInt64, cache: UInt64, output: UInt64) -> Data {
+                let usage = pbV(1, enumId) + pbV(2, input) + pbV(3, output) + (cache > 0 ? pbV(5, cache) : []) + pbV(9, 100)
+                let chat = pbV(3, enumId) + pbB(4, usage)
+                return Data(pbB(1, chat))
+            }
+
+            let dbPath = convDir.appendingPathComponent("\(cid).db")
+            var db: OpaquePointer?
+            check(sqlite3_open(dbPath.path, &db) == SQLITE_OK, "Open T3 e2e conversation DB")
+            check(sqlite3_exec(db, "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER);", nil, nil, nil) == SQLITE_OK, "Create gen_metadata")
+            let blobs = [
+                genRowBlob(enumId: 1888, input: 100_000, cache: 200_000, output: 5_000),
+                genRowBlob(enumId: 1888, input: 1_000_000, cache: 0, output: 0),
+            ]
+            for (idx, blob) in blobs.enumerated() {
+                var stmt: OpaquePointer?
+                check(sqlite3_prepare_v2(db, "INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?);", -1, &stmt, nil) == SQLITE_OK, "Prepare gen row")
+                sqlite3_bind_int(stmt, 1, Int32(idx))
+                blob.withUnsafeBytes { raw in
+                    _ = sqlite3_bind_blob(stmt, 2, raw.baseAddress, Int32(blob.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+                }
+                sqlite3_bind_int(stmt, 3, Int32(blob.count))
+                check(sqlite3_step(stmt) == SQLITE_DONE, "Insert gen row")
+                sqlite3_finalize(stmt)
+            }
+            sqlite3_close(db)
+
+            let e2eReg = ModelCatalogRegistry()
+            let e2eNow = ISO8601DateParser.parse("2026-12-20T08:05:00Z")!
+            let e2eIndex = TranscriptIndex(
+                sources: [TranscriptSource(brainDirectory: brainDir, conversationsDirectory: convDir)],
+                ledgerURL: ledgerURL
+            )
+            let e2eAgg = UsageAggregator()
+
+            // Pass 1 (embedded rev): enum 1888 unknown -> Turn 1 stays Orchestrator, Turn 2 unpriced
+            let snap1 = e2eReg.current
+            let scan1 = e2eIndex.refreshDetailed(now: e2eNow, catalog: snap1)!
+            let ev1 = e2eIndex.telemetryEvidenceSnapshot()
+            let rep1 = e2eAgg.aggregate(
+                records: scan1.records,
+                conversationCount: scan1.conversationCount,
+                now: e2eNow,
+                evidenceByConversationId: ev1.byConversationId,
+                evidenceRevision: ev1.revision,
+                catalog: snap1
+            )
+            check(scan1.records.contains { $0.model == "Orchestrator" }, "Pass 1 keeps Orchestrator when enum 1888 unknown")
+            check(rep1.today.hasUnpricedModels, "Pass 1 reports unpriced models for unknown Krypton")
+            let revToken1 = rep1.sessionRoutingHealth[cid]?.evidenceRevision ?? ""
+
+            // Pass 2: hot-update to rev+1 (WITHOUT modifying transcript or DB files!)
+            let snap2 = try e2eReg.applyCatalogData(revNextData)!
+            let scan2 = e2eIndex.refreshDetailed(now: e2eNow.addingTimeInterval(5), catalog: snap2)!
+            let ev2 = e2eIndex.telemetryEvidenceSnapshot()
+            let rep2 = e2eAgg.aggregate(
+                records: scan2.records,
+                conversationCount: scan2.conversationCount,
+                now: e2eNow.addingTimeInterval(5),
+                evidenceByConversationId: ev2.byConversationId,
+                evidenceRevision: ev2.revision,
+                catalog: snap2
+            )
+            let turn1Pass2 = scan2.records.first { $0.inputTokens == 100_000 }
+            let turn2Pass2 = scan2.records.first { $0.inputTokens == 1_000_000 }
+            check(turn1Pass2?.model == "Gemini Krypton (XHigh)",
+                  "Pass 2 re-enriches Orchestrator via unchanged DB when catalogGeneration advances")
+            check(turn2Pass2?.model == "gemini-krypton-xhigh",
+                  "Pass 2 preserves original Level 3 transcript model")
+            check(!rep2.today.hasUnpricedModels && rep2.today.estimatedCostUSD > 2.5,
+                  "Pass 2 eliminates unpriced warning and prices both turns")
+            let revToken2 = rep2.sessionRoutingHealth[cid]?.evidenceRevision ?? ""
+            check(revToken2 != revToken1 && revToken2.contains("|c\(snap2.generation)"),
+                  "Pass 2 bumps routing evidenceRevision with new catalog generation")
+
+            // Pass 3: hot-update to rev+2 correcting enum 1888 -> Gemini Xenon (XHigh) (still unchanged DB & transcript!)
+            let snap3 = try e2eReg.applyCatalogData(revFixData)!
+            let scan3 = e2eIndex.refreshDetailed(now: e2eNow.addingTimeInterval(10), catalog: snap3)!
+            e2eIndex.flushLedger()
+            let turn1Pass3 = scan3.records.first { $0.inputTokens == 100_000 }
+            let turn2Pass3 = scan3.records.first { $0.inputTokens == 1_000_000 }
+            check(turn1Pass3?.model == "Gemini Xenon (XHigh)",
+                  "Pass 3 re-resolves Orchestrator turn from nominalModels to corrected enum mapping")
+            check(turn2Pass3?.model == "gemini-krypton-xhigh",
+                  "Pass 3 never overwrites original concrete Level 3 model")
+
+            // Verify persisted ledger contains corrected Gemini Xenon (XHigh)
+            let ledgerReload = UsageLedger(fileURL: ledgerURL).mergeAndPersist(liveByConversation: [:], now: e2eNow)
+            check(ledgerReload.records.contains { $0.inputTokens == 100_000 && $0.model == "Gemini Xenon (XHigh)" },
+                  "Persisted UsageLedger reflects corrected Orchestrator model via monotonic merge")
         }
 
         print("Summary: \(runner.passed) assertions passed, \(runner.failed) failed.")

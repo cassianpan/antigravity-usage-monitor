@@ -43,6 +43,11 @@ final class PricingCatalogParityTests: XCTestCase {
         )
 
         let raw = try Data(contentsOf: catalogURL)
+        XCTAssertEqual(
+            EmbeddedPricingCatalog.rawJSONData,
+            raw,
+            "EmbeddedPricingCatalog.swift must stay byte-identical to shared/pricing-catalog.json"
+        )
         let shared = try JSONDecoder().decode(SharedPricingCatalog.self, from: raw)
         XCTAssertEqual(shared.version, 1)
         XCTAssertGreaterThanOrEqual(shared.parityCases.count, 25, "Expected full parity matrix in shared/pricing-catalog.json")
