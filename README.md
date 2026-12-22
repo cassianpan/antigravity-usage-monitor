@@ -35,7 +35,7 @@ Reads official 5-hour and weekly buckets (`gemini-5h`, `gemini-weekly`, `3p-5h`,
 <td width="50%" valign="top">
 
 **Only what you want in the menu bar**<br>
-Shows the 5-hour usage percentage by default alongside a tilted four-point star icon. Optionally add Weekly, Cache Hit Rate, Today's Spend, or Context, and configure every panel section as Detailed, Simple, or Hidden.
+Shows the 5-hour usage percentage by default alongside an inverted monochrome Antigravity mark that lights up with flowing color during sync. Optionally add Weekly, Cache Hit Rate, Today's Spend, or Context, and configure every panel section as Detailed, Simple, or Hidden.
 
 </td>
 </tr>

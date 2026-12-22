@@ -121,7 +121,7 @@ struct PanelView: View {
 
     private func headerBar(l10n: L10n) -> some View {
         HStack(spacing: 8) {
-            BrandMarkView(size: 14, color: Palette.accent)
+            BrandMarkView(size: 16, isFlowing: store.isSyncingOfficial)
 
             Text(l10n.appTitle)
                 .font(.system(size: 13.5, weight: .semibold))

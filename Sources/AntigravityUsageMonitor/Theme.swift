@@ -844,37 +844,364 @@ struct SegmentSwitch<Option: Hashable & Identifiable>: View {
     }
 }
 
-struct FourPointStarShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        let cx = rect.midX
-        let cy = rect.midY
-        let r = min(rect.width, rect.height) / 2.0
-        var path = Path()
-        path.move(to: CGPoint(x: cx, y: cy - r))
-        path.addQuadCurve(to: CGPoint(x: cx + r, y: cy), control: CGPoint(x: cx + r * 0.14, y: cy - r * 0.14))
-        path.addQuadCurve(to: CGPoint(x: cx, y: cy + r), control: CGPoint(x: cx + r * 0.14, y: cy + r * 0.14))
-        path.addQuadCurve(to: CGPoint(x: cx - r, y: cy), control: CGPoint(x: cx - r * 0.14, y: cy + r * 0.14))
-        path.addQuadCurve(to: CGPoint(x: cx, y: cy - r), control: CGPoint(x: cx - r * 0.14, y: cy - r * 0.14))
+/// Shared vector renderer for the inverted colorful Antigravity brand mark.
+/// Supports both static canonical colors (`flowPhase == 0`) and smooth continuous liquid-gradient
+/// flow (`flowPhase` in `0 ..< 2π`) during quota refresh while keeping the silhouette upright-locked.
+enum AntigravityMarkRenderer {
+    /// Tight optically-centered square viewBox (`18...162` on both axes in 180×180 canonical space).
+    private static let viewMin: CGFloat = 18.0
+    private static let viewSpan: CGFloat = 144.0
+
+    static func cgPath(in rect: CGRect, isFlippedCoordinates: Bool) -> CGPath {
+        let sx = rect.width / viewSpan
+        let sy = rect.height / viewSpan
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            let nx = x - viewMin
+            let ny = y - viewMin
+            if isFlippedCoordinates {
+                return CGPoint(x: rect.minX + nx * sx, y: rect.minY + ny * sy)
+            } else {
+                return CGPoint(x: rect.minX + nx * sx, y: rect.maxY - ny * sy)
+            }
+        }
+        // Vertically inverted official Antigravity arch (y' = 180 - y in 180×180 canonical coordinates)
+        let path = CGMutablePath()
+        path.move(to: pt(144.248, 30.938))
+        path.addCurve(to: pt(152.685, 39.375), control1: pt(151.748, 25.312), control2: pt(162.998, 29.062))
+        path.addCurve(to: pt(89.873, 151.875), control1: pt(121.748, 69.375), control2: pt(128.310, 151.875))
+        path.addCurve(to: pt(27.060, 39.375), control1: pt(51.435, 151.875), control2: pt(57.998, 69.375))
+        path.addCurve(to: pt(35.498, 30.938), control1: pt(15.810, 28.125), control2: pt(27.998, 25.312))
+        path.addCurve(to: pt(89.873, 85.313), control1: pt(64.560, 50.625), control2: pt(62.685, 85.313))
+        path.addCurve(to: pt(144.248, 30.938), control1: pt(117.060, 85.313), control2: pt(115.185, 50.625))
         path.closeSubpath()
         return path
+    }
+
+    static func draw(
+        in ctx: CGContext,
+        rect: CGRect,
+        flowPhase: CGFloat = 0,
+        colorMix: CGFloat = 1.0,
+        isDarkSurface: Bool = true,
+        isFlippedCoordinates: Bool
+    ) {
+        ctx.saveGState()
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let clipPath = cgPath(in: rect, isFlippedCoordinates: isFlippedCoordinates)
+        ctx.addPath(clipPath)
+        ctx.clip()
+
+        let clampedMix = min(1.0, max(0.0, colorMix))
+        let needsFadeLayer = clampedMix < 0.999
+
+        // Monochrome macOS template base when idle or cross-fading in/out of refresh flow.
+        if needsFadeLayer {
+            let monoColor = isDarkSurface
+                ? CGColor(colorSpace: cs, components: [0.95, 0.96, 0.98, 0.92])!
+                : CGColor(colorSpace: cs, components: [0.10, 0.11, 0.13, 0.88])!
+            ctx.setFillColor(monoColor)
+            ctx.fill(rect)
+            if clampedMix <= 0.001 {
+                ctx.restoreGState()
+                return
+            }
+            // Composite the full multicolor lobes as one atomic layer so cross-fade stays clean.
+            ctx.setAlpha(clampedMix)
+            ctx.beginTransparencyLayer(in: rect, auxiliaryInfo: nil)
+        }
+
+        let sx = rect.width / viewSpan
+        let sy = rect.height / viewSpan
+        let scale = min(sx, sy)
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            let nx = x - viewMin
+            let ny = y - viewMin
+            if isFlippedCoordinates {
+                return CGPoint(x: rect.minX + nx * sx, y: rect.minY + ny * sy)
+            } else {
+                return CGPoint(x: rect.minX + nx * sx, y: rect.maxY - ny * sy)
+            }
+        }
+
+        // 1. Base luminous Antigravity blue (slightly deeper on light menu bars for crisp contrast)
+        let baseTop = isDarkSurface
+            ? CGColor(colorSpace: cs, components: [0.22, 0.57, 1.00, 1.0])!
+            : CGColor(colorSpace: cs, components: [0.16, 0.49, 0.96, 1.0])!
+        let baseBot = isDarkSurface
+            ? CGColor(colorSpace: cs, components: [0.26, 0.58, 1.00, 1.0])!
+            : CGColor(colorSpace: cs, components: [0.20, 0.50, 0.97, 1.0])!
+        if let baseGrad = CGGradient(colorsSpace: cs, colors: [baseTop, baseBot] as CFArray, locations: [0.0, 1.0]) {
+            ctx.drawLinearGradient(
+                baseGrad,
+                start: pt(90, 26),
+                end: pt(90, 154),
+                options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+            )
+        }
+
+        // Rotate all color lobes together clockwise around visual center (90, 92) in top-down SVG space
+        // so complementary hues (red & green) keep fixed separation and stay luminous while flowing.
+        let ocx: CGFloat = 90.0
+        let ocy: CGFloat = 92.0
+        let cosP = cos(flowPhase)
+        let sinP = sin(flowPhase)
+        func orbit(_ x: CGFloat, _ y: CGFloat) -> (CGFloat, CGFloat) {
+            let dx = x - ocx
+            let dy = y - ocy
+            return (ocx + dx * cosP - dy * sinP, ocy + dx * sinP + dy * cosP)
+        }
+
+        func drawLobe(cx: CGFloat, cy: CGFloat, r: CGFloat, stops: [(CGFloat, [CGFloat])]) {
+            let colors = stops.map { CGColor(colorSpace: cs, components: $0.1)! } as CFArray
+            let locations = stops.map { $0.0 }
+            if let grad = CGGradient(colorsSpace: cs, colors: colors, locations: locations) {
+                let center = pt(cx, cy)
+                ctx.drawRadialGradient(
+                    grad,
+                    startCenter: center,
+                    startRadius: 0,
+                    endCenter: center,
+                    endRadius: r * scale,
+                    options: []
+                )
+            }
+        }
+
+        let rBoost: CGFloat = abs(flowPhase) > 0.0001 ? 1.08 : 1.0
+
+        // 2. Left waist emerald green -> teal fade
+        let gPos = orbit(54, 106)
+        drawLobe(cx: gPos.0, cy: gPos.1, r: 62 * rBoost, stops: isDarkSurface ? [
+            (0.00, [0.23, 0.80, 0.38, 0.98]),
+            (0.42, [0.20, 0.74, 0.52, 0.68]),
+            (0.76, [0.19, 0.66, 0.80, 0.22]),
+            (1.00, [0.22, 0.58, 0.98, 0.00]),
+        ] : [
+            (0.00, [0.16, 0.74, 0.32, 0.98]),
+            (0.42, [0.15, 0.68, 0.46, 0.68]),
+            (0.76, [0.16, 0.60, 0.74, 0.22]),
+            (1.00, [0.18, 0.52, 0.95, 0.00]),
+        ])
+
+        // 3. Lower-left golden yellow
+        let yPos = orbit(76, 144)
+        drawLobe(cx: yPos.0, cy: yPos.1, r: 52 * rBoost, stops: isDarkSurface ? [
+            (0.00, [1.00, 0.82, 0.14, 1.00]),
+            (0.40, [0.94, 0.76, 0.19, 0.82]),
+            (0.74, [0.68, 0.73, 0.32, 0.30]),
+            (1.00, [0.55, 0.70, 0.45, 0.00]),
+        ] : [
+            (0.00, [0.96, 0.74, 0.08, 1.00]),
+            (0.40, [0.90, 0.68, 0.13, 0.82]),
+            (0.74, [0.64, 0.66, 0.26, 0.30]),
+            (1.00, [0.50, 0.64, 0.40, 0.00]),
+        ])
+
+        // 4. Lower-right coral red-orange
+        let rPos = orbit(118, 132)
+        drawLobe(cx: rPos.0, cy: rPos.1, r: 60 * rBoost, stops: isDarkSurface ? [
+            (0.00, [0.99, 0.30, 0.24, 1.00]),
+            (0.36, [0.95, 0.35, 0.31, 0.84]),
+            (0.68, [0.74, 0.45, 0.62, 0.34]),
+            (1.00, [0.32, 0.52, 0.98, 0.00]),
+        ] : [
+            (0.00, [0.95, 0.24, 0.19, 1.00]),
+            (0.36, [0.90, 0.30, 0.26, 0.84]),
+            (0.68, [0.68, 0.40, 0.58, 0.34]),
+            (1.00, [0.26, 0.46, 0.94, 0.00]),
+        ])
+
+        // 5. Warm orange apex bridge at the inverted arch tip
+        let oPos = orbit(96, 151)
+        drawLobe(cx: oPos.0, cy: oPos.1, r: 32 * rBoost, stops: [
+            (0.00, [0.99, 0.54, 0.16, 0.92]),
+            (0.55, [0.96, 0.48, 0.22, 0.36]),
+            (1.00, [0.96, 0.48, 0.22, 0.00]),
+        ])
+
+        // 6. Luminous sky-cyan wave sweeping opposite the warm apex
+        let cPos = orbit(90, 34)
+        drawLobe(cx: cPos.0, cy: cPos.1, r: 54 * rBoost, stops: [
+            (0.00, [0.38, 0.72, 1.00, 0.65]),
+            (0.55, [0.28, 0.60, 1.00, 0.25]),
+            (1.00, [0.24, 0.56, 1.00, 0.00]),
+        ])
+
+        if needsFadeLayer {
+            ctx.endTransparencyLayer()
+        }
+
+        ctx.restoreGState()
     }
 }
 
 struct BrandMarkView: View {
-    var size: CGFloat = 15
-    var color: Color = Palette.accent
+    var size: CGFloat = 16
+    var isFlowing: Bool = false
+    var monochromeWhenIdle: Bool = false
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @LocalState private var flowStartedAt: Date? = nil
+    @LocalState private var settlingFromPhase: CGFloat? = nil
+    @LocalState private var settlingStartedAt: Date? = nil
+    @LocalState private var colorMixFrom: CGFloat = 0
+    @LocalState private var colorMixTarget: CGFloat = 0
+    @LocalState private var colorMixChangedAt: Date? = nil
+
+    private static let fullCycleSeconds: TimeInterval = 1.45
+    private static let settleAngularSpeed: CGFloat = (.pi * 2.0) / 0.85
+    private static let fadeInSeconds: TimeInterval = 0.22
+    private static let fadeOutSeconds: TimeInterval = 0.35
+
+    private var shouldRunTimeline: Bool {
+        !reduceMotion && (isFlowing || settlingFromPhase != nil || (monochromeWhenIdle && colorMixChangedAt != nil))
+    }
 
     var body: some View {
-        FourPointStarShape()
-            .fill(
-                LinearGradient(
-                    colors: [Color(hex: 0x7AB8FF), color, Color(hex: 0x7361FA)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
+        Group {
+            if shouldRunTimeline {
+                TimelineView(.animation) { timeline in
+                    let phase = currentFlowPhase(at: timeline.date)
+                    let mix = currentColorMix(at: timeline.date)
+                    brandCanvas(phase: phase, colorMix: mix)
+                        .onChange(of: timeline.date) { _, now in
+                            finishSettlingIfComplete(at: now)
+                        }
+                }
+            } else {
+                let staticMix: CGFloat = monochromeWhenIdle ? (isFlowing ? 1.0 : 0.0) : 1.0
+                brandCanvas(phase: 0, colorMix: staticMix)
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+        .onAppear {
+            if isFlowing && !reduceMotion && flowStartedAt == nil {
+                flowStartedAt = Date()
+            }
+            if monochromeWhenIdle {
+                let initial: CGFloat = isFlowing ? 1.0 : 0.0
+                colorMixFrom = initial
+                colorMixTarget = initial
+                colorMixChangedAt = nil
+            }
+        }
+        .onChange(of: reduceMotion) { _, reduced in
+            if reduced {
+                flowStartedAt = nil
+                settlingFromPhase = nil
+                settlingStartedAt = nil
+                colorMixChangedAt = nil
+                colorMixFrom = isFlowing ? 1.0 : 0.0
+                colorMixTarget = colorMixFrom
+            } else if isFlowing && flowStartedAt == nil {
+                flowStartedAt = Date()
+            }
+        }
+        .onChange(of: isFlowing) { _, active in
+            let now = Date()
+            if monochromeWhenIdle {
+                let cur = currentColorMix(at: now)
+                colorMixFrom = cur
+                colorMixTarget = active ? 1.0 : 0.0
+                colorMixChangedAt = reduceMotion ? nil : now
+            }
+            guard !reduceMotion else {
+                flowStartedAt = nil
+                settlingFromPhase = nil
+                settlingStartedAt = nil
+                return
+            }
+            if active {
+                if let settled = settlingFromPhase, let settleStart = settlingStartedAt {
+                    let current = settlingPhase(from: settled, startedAt: settleStart, now: now)
+                        .truncatingRemainder(dividingBy: .pi * 2.0)
+                    flowStartedAt = now.addingTimeInterval(-Double(current / (.pi * 2.0)) * Self.fullCycleSeconds)
+                } else if flowStartedAt == nil {
+                    flowStartedAt = now
+                }
+                settlingFromPhase = nil
+                settlingStartedAt = nil
+            } else if let start = flowStartedAt {
+                let raw = CGFloat(now.timeIntervalSince(start) / Self.fullCycleSeconds) * (.pi * 2.0)
+                let wrapped = raw.truncatingRemainder(dividingBy: .pi * 2.0)
+                flowStartedAt = nil
+                if monochromeWhenIdle {
+                    // Keep flowing gently while fading back to monochrome.
+                    settlingFromPhase = wrapped
+                    settlingStartedAt = now
+                } else if wrapped > 0.08 && wrapped < (.pi * 2.0 - 0.08) {
+                    settlingFromPhase = wrapped
+                    settlingStartedAt = now
+                } else {
+                    settlingFromPhase = nil
+                    settlingStartedAt = nil
+                }
+            }
+        }
+    }
+
+    private func brandCanvas(phase: CGFloat, colorMix: CGFloat) -> some View {
+        Canvas { context, canvasSize in
+            let rect = CGRect(origin: .zero, size: canvasSize)
+            context.withCGContext { cgContext in
+                AntigravityMarkRenderer.draw(
+                    in: cgContext,
+                    rect: rect,
+                    flowPhase: phase,
+                    colorMix: colorMix,
+                    isDarkSurface: true,
+                    isFlippedCoordinates: true
                 )
-            )
-            .rotationEffect(.degrees(30))
-            .frame(width: size, height: size)
-            .accessibilityHidden(true)
+            }
+        }
+    }
+
+    private func currentColorMix(at now: Date) -> CGFloat {
+        guard monochromeWhenIdle else { return 1.0 }
+        guard let changedAt = colorMixChangedAt else { return colorMixTarget }
+        let duration = colorMixTarget > colorMixFrom ? Self.fadeInSeconds : Self.fadeOutSeconds
+        let t = min(1.0, max(0.0, now.timeIntervalSince(changedAt) / duration))
+        return colorMixFrom + (colorMixTarget - colorMixFrom) * CGFloat(t)
+    }
+
+    private func settlingPhase(from startPhase: CGFloat, startedAt: Date, now: Date) -> CGFloat {
+        let elapsed = max(0, now.timeIntervalSince(startedAt))
+        let advanced = startPhase + CGFloat(elapsed) * Self.settleAngularSpeed
+        return monochromeWhenIdle
+            ? advanced.truncatingRemainder(dividingBy: .pi * 2.0)
+            : min(.pi * 2.0, advanced)
+    }
+
+    private func currentFlowPhase(at now: Date) -> CGFloat {
+        if isFlowing, let start = flowStartedAt {
+            let elapsed = max(0, now.timeIntervalSince(start))
+            return CGFloat((elapsed / Self.fullCycleSeconds).truncatingRemainder(dividingBy: 1.0)) * (.pi * 2.0)
+        }
+        if let startPhase = settlingFromPhase, let settleStart = settlingStartedAt {
+            let p = settlingPhase(from: startPhase, startedAt: settleStart, now: now)
+            return (!monochromeWhenIdle && p >= (.pi * 2.0 - 0.001)) ? 0 : p
+        }
+        return 0
+    }
+
+    private func finishSettlingIfComplete(at now: Date) {
+        if monochromeWhenIdle, let changedAt = colorMixChangedAt {
+            let duration = colorMixTarget > colorMixFrom ? Self.fadeInSeconds : Self.fadeOutSeconds
+            if now.timeIntervalSince(changedAt) >= duration {
+                colorMixFrom = colorMixTarget
+                colorMixChangedAt = nil
+                if !isFlowing && colorMixTarget <= 0.001 {
+                    settlingFromPhase = nil
+                    settlingStartedAt = nil
+                }
+            }
+            return
+        }
+        guard !isFlowing, let startPhase = settlingFromPhase, let settleStart = settlingStartedAt else { return }
+        if settlingPhase(from: startPhase, startedAt: settleStart, now: now) >= (.pi * 2.0 - 0.001) {
+            settlingFromPhase = nil
+            settlingStartedAt = nil
+        }
     }
 }

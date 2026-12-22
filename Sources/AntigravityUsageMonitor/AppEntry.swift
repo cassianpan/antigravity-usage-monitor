@@ -78,8 +78,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var localKeyMonitor: Any?
     private var menuBarAnimTimer: Timer?
     private var menuBarAnimInterval: TimeInterval = 0
-    private var menuBarSpinning: Bool = false
-    private var menuBarSpinAngle: CGFloat = 0
+    private var menuBarFlowing: Bool = false
+    private var menuBarSettlingFlow: Bool = false
+    private var menuBarFlowPhase: CGFloat = 0
+    private var menuBarColorMix: CGFloat = 0
     private var menuBarBreathPhase: CGFloat = .pi
     private var cachedMenuBarColumns: [MenuBarColumnItem] = []
     private var lastRenderedDarkMenuBar: Bool?
@@ -155,11 +157,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.refreshMenuBarData()
         }
         store.onSyncStateChanged = { [weak self] syncing in
-            self?.setMenuBarSpinning(syncing)
+            self?.setMenuBarFlowing(syncing)
         }
         refreshMenuBarData()
         if store.isSyncingOfficial {
-            setMenuBarSpinning(true)
+            setMenuBarFlowing(true)
         }
     }
 
@@ -466,10 +468,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func setMenuBarSpinning(_ spinning: Bool) {
-        menuBarSpinning = spinning
-        if !spinning {
-            menuBarSpinAngle = 0
+    private func setMenuBarFlowing(_ flowing: Bool) {
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            menuBarFlowing = false
+            menuBarSettlingFlow = false
+            menuBarFlowPhase = 0
+            // Keep a static colorful cue during sync when Reduce Motion is enabled, then return to monochrome.
+            menuBarColorMix = flowing ? 1.0 : 0.0
+            syncMenuBarAnimationTimer()
+            renderMenuBarImage()
+            return
+        }
+        menuBarFlowing = flowing
+        if flowing {
+            menuBarSettlingFlow = false
+        } else if menuBarColorMix > 0.001 {
+            // Smoothly fade the flowing rainbow back into monochrome template rest state.
+            menuBarSettlingFlow = true
+        } else {
+            menuBarSettlingFlow = false
+            menuBarFlowPhase = 0
+            menuBarColorMix = 0
         }
         syncMenuBarAnimationTimer()
         renderMenuBarImage()
@@ -480,33 +499,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func syncMenuBarAnimationTimer() {
-        let shouldBreathe = activeMenuBarAgentCount() > 0 && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        let needsTimer = menuBarSpinning || shouldBreathe
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let shouldFlow = !reduceMotion && (menuBarFlowing || menuBarSettlingFlow)
+        let shouldBreathe = activeMenuBarAgentCount() > 0 && !reduceMotion
+        let needsTimer = shouldFlow || shouldBreathe
 
         if needsTimer {
-            let targetInterval: TimeInterval = menuBarSpinning ? 0.05 : 0.10
+            let targetInterval: TimeInterval = shouldFlow ? 0.05 : 0.10
             if menuBarAnimTimer != nil && menuBarAnimInterval == targetInterval {
                 return
             }
             menuBarAnimTimer?.invalidate()
             menuBarAnimInterval = targetInterval
             let breathStep = CGFloat((.pi * 2.0) * (targetInterval / 2.0))
+            let flowStep = CGFloat((.pi * 2.0) * (targetInterval / 1.45))
+            let fadeInStep = CGFloat(targetInterval / 0.22)
+            let fadeOutStep = CGFloat(targetInterval / 0.35)
             let timer = Timer.scheduledTimer(withTimeInterval: targetInterval, repeats: true) { [weak self] _ in
                 Task { @MainActor in
                     guard let self else { return }
-                    if self.menuBarSpinning {
-                        self.menuBarSpinAngle += (.pi * 2.0) / 28.0
-                        if self.menuBarSpinAngle >= .pi * 2.0 {
-                            self.menuBarSpinAngle -= .pi * 2.0
+                    let currentReduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                    if currentReduceMotion {
+                        let stillSyncing = self.store.isSyncingOfficial
+                        self.menuBarFlowing = false
+                        self.menuBarSettlingFlow = false
+                        self.menuBarFlowPhase = 0
+                        self.menuBarColorMix = stillSyncing ? 1.0 : 0.0
+                        self.menuBarBreathPhase = .pi
+                        self.syncMenuBarAnimationTimer()
+                        self.renderMenuBarImage()
+                        return
+                    }
+                    var shouldResyncTimer = false
+                    if self.menuBarFlowing {
+                        self.menuBarColorMix = min(1.0, self.menuBarColorMix + fadeInStep)
+                        self.menuBarFlowPhase += flowStep
+                        if self.menuBarFlowPhase >= .pi * 2.0 {
+                            self.menuBarFlowPhase -= .pi * 2.0
+                        }
+                    } else if self.menuBarSettlingFlow {
+                        self.menuBarFlowPhase += flowStep
+                        if self.menuBarFlowPhase >= .pi * 2.0 {
+                            self.menuBarFlowPhase -= .pi * 2.0
+                        }
+                        self.menuBarColorMix = max(0.0, self.menuBarColorMix - fadeOutStep)
+                        if self.menuBarColorMix <= 0.001 {
+                            self.menuBarColorMix = 0
+                            self.menuBarFlowPhase = 0
+                            self.menuBarSettlingFlow = false
+                            shouldResyncTimer = true
                         }
                     }
-                    if self.activeMenuBarAgentCount() > 0 && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                    if self.activeMenuBarAgentCount() > 0 {
                         self.menuBarBreathPhase += breathStep
                         if self.menuBarBreathPhase >= .pi * 2.0 {
                             self.menuBarBreathPhase -= .pi * 2.0
                         }
                     } else {
                         self.menuBarBreathPhase = .pi
+                    }
+                    if shouldResyncTimer {
+                        self.syncMenuBarAnimationTimer()
                     }
                     self.renderMenuBarImage()
                 }
@@ -517,7 +570,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             menuBarAnimTimer?.invalidate()
             menuBarAnimTimer = nil
             menuBarAnimInterval = 0
-            menuBarSpinAngle = 0
+            menuBarSettlingFlow = false
+            menuBarFlowPhase = 0
+            if !store.isSyncingOfficial {
+                menuBarColorMix = 0
+            }
             menuBarBreathPhase = .pi
         }
     }
@@ -586,7 +643,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         lastRenderedDarkMenuBar = dark
         button.image = MenuBarRenderer.render(
             columns: cachedMenuBarColumns,
-            spinAngleRadians: menuBarSpinAngle,
+            flowPhaseRadians: menuBarFlowPhase,
+            colorMix: menuBarColorMix,
             runningAgentCount: agentCount,
             breathingPhase: phase,
             isDarkMenuBar: dark

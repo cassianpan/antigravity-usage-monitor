@@ -48,12 +48,18 @@ import type {
 export const WIDE_BREAKPOINT_PX = 680;
 
 /**
- * Exact match for `BrandMarkView` + `FourPointStarShape` in `Theme.swift`:
- * Pre-baked +30° clockwise rotated `r * 0.14` quadratic Bezier 4-point star,
- * filled with `#7AB8FF → #4F8CFF → #7361FA` linear gradient.
+ * Exact match for `BrandMarkView` + `AntigravityMarkRenderer` in `Theme.swift`:
+ * Vertically inverted Antigravity arch in zero-origin optically-centered `0 0 144 144` viewBox,
+ * filled with luminous blue base and four soft radial color lobes (green/yellow/red/orange)
+ * that orbit clockwise inside the clipped silhouette when `flowing` is active.
  */
-function renderBrandMark(gradId: string): string {
-  return `<svg class="brand-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><defs><linearGradient id="${gradId}" x1="3.5" y1="3.3" x2="20.5" y2="20.7" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#7AB8FF"/><stop offset="52%" stop-color="#4F8CFF"/><stop offset="100%" stop-color="#7361FA"/></linearGradient></defs><path d="M17 3.34Q13.91 11.49 20.66 17Q12.51 13.91 7 20.66Q10.09 12.51 3.34 7Q11.49 10.09 17 3.34Z" fill="url(#${gradId})"/></svg>`;
+const INVERTED_ANTIGRAVITY_PATH =
+  'M126.248 12.938C133.748 7.312 144.998 11.062 134.685 21.375C103.748 51.375 110.31 133.875 71.873 133.875C33.435 133.875 39.998 51.375 9.06 21.375C-2.19 10.125 9.998 7.312 17.498 12.938C46.56 32.625 44.685 67.313 71.873 67.313C99.06 67.313 97.185 32.625 126.248 12.938Z';
+
+function renderBrandMark(idPrefix: string, flowing = false): string {
+  const cls = flowing ? 'brand-icon is-flowing' : 'brand-icon';
+  const rBoost = flowing ? 1.08 : 1;
+  return `<svg class="${cls}" viewBox="0 0 144 144" fill="none" aria-hidden="true"><defs><clipPath id="${idPrefix}Clip"><path d="${INVERTED_ANTIGRAVITY_PATH}"/></clipPath><linearGradient id="${idPrefix}Base" x1="72" y1="8" x2="72" y2="136" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#3891FF"/><stop offset="100%" stop-color="#4294FF"/></linearGradient><radialGradient id="${idPrefix}G" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#3BCC61" stop-opacity="0.98"/><stop offset="42%" stop-color="#33BD85" stop-opacity="0.68"/><stop offset="76%" stop-color="#30A8CC" stop-opacity="0.22"/><stop offset="100%" stop-color="#3894FA" stop-opacity="0"/></radialGradient><radialGradient id="${idPrefix}Y" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#FFD124" stop-opacity="1"/><stop offset="40%" stop-color="#F0C230" stop-opacity="0.82"/><stop offset="74%" stop-color="#ADBA52" stop-opacity="0.30"/><stop offset="100%" stop-color="#8CB373" stop-opacity="0"/></radialGradient><radialGradient id="${idPrefix}R" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#FC4D3D" stop-opacity="1"/><stop offset="36%" stop-color="#F2594F" stop-opacity="0.84"/><stop offset="68%" stop-color="#BD739E" stop-opacity="0.34"/><stop offset="100%" stop-color="#5285FA" stop-opacity="0"/></radialGradient><radialGradient id="${idPrefix}O" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#FC8A29" stop-opacity="0.92"/><stop offset="55%" stop-color="#F57A38" stop-opacity="0.36"/><stop offset="100%" stop-color="#F57A38" stop-opacity="0"/></radialGradient><radialGradient id="${idPrefix}C" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#61B8FF" stop-opacity="0.65"/><stop offset="55%" stop-color="#4799FF" stop-opacity="0.25"/><stop offset="100%" stop-color="#3D8FFF" stop-opacity="0"/></radialGradient></defs><g clip-path="url(#${idPrefix}Clip)"><rect x="0" y="0" width="144" height="144" fill="url(#${idPrefix}Base)"/><g class="brand-flow-orbit"><circle cx="36" cy="88" r="${(62 * rBoost).toFixed(1)}" fill="url(#${idPrefix}G)"/><circle cx="58" cy="126" r="${(52 * rBoost).toFixed(1)}" fill="url(#${idPrefix}Y)"/><circle cx="100" cy="114" r="${(60 * rBoost).toFixed(1)}" fill="url(#${idPrefix}R)"/><circle cx="78" cy="133" r="${(32 * rBoost).toFixed(1)}" fill="url(#${idPrefix}O)"/><circle cx="72" cy="16" r="${(54 * rBoost).toFixed(1)}" fill="url(#${idPrefix}C)"/></g></g></svg>`;
 }
 
 /** SF Symbol `arrow.clockwise` */
@@ -201,7 +207,7 @@ export function renderLoading(language: Language = 'zh'): string {
   const zh = language === 'zh';
   return `<div class="shell state-shell" data-view="loading">
     <div class="state-title">
-      ${renderBrandMark('aumGradLoad')}
+      ${renderBrandMark('aumGradLoad', true)}
       <span class="pulse-dot"></span>
       <span>${escapeHtml(zh ? '正在读取本地用量数据…' : 'Loading local usage metrics…')}</span>
     </div>
@@ -3494,7 +3500,7 @@ function renderTopBar(payload: DashboardPayload, state: UIState, isWide: boolean
 
   return `<header class="topbar">
     <div class="brand-group">
-      ${renderBrandMark('aumGradTop')}
+      ${renderBrandMark('aumGradTop', state.isRefreshing)}
       <span class="brand-title">${escapeHtml(zh ? 'Antigravity 用量' : 'Antigravity usage')}</span>
       ${planHtml}
       ${agentHtml}
@@ -3737,7 +3743,7 @@ function renderInlineView(payload: DashboardPayload, state: UIState): string {
   return `<div class="inline-shell" data-view="${escapeHtml(payload.viewMode)}">
     <div class="inline-head">
       <div class="brand-group">
-        ${renderBrandMark('aumGradInline')}
+        ${renderBrandMark('aumGradInline', state.isRefreshing)}
         <span class="brand-title">${escapeHtml(zh ? 'Antigravity 用量' : 'Antigravity usage')}</span>
         ${renderPlanTag(quota.planTier)}
       </div>

@@ -2,8 +2,9 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-/// Renders the menu bar item with a crisp vector 4-point star (supports smooth spin animation during sync)
-/// and an adaptive breathing indicator + count for running agents, supporting both dark and light menu bars.
+/// Renders the menu bar item with the inverted Antigravity vector mark (monochrome template
+/// style at rest, lighting up into a flowing multicolor gradient during sync) and an adaptive
+/// breathing indicator + count for running agents, supporting both dark and light menu bars.
 enum MenuBarRenderer {
     private struct LayoutCacheKey: Equatable {
         let columns: [MenuBarColumnItem]
@@ -37,13 +38,14 @@ enum MenuBarRenderer {
     @MainActor
     static func render(
         columns: [MenuBarColumnItem],
-        spinAngleRadians: CGFloat = 0,
+        flowPhaseRadians: CGFloat = 0,
+        colorMix: CGFloat = 0,
         runningAgentCount: Int = 0,
         breathingPhase: CGFloat = .pi,
         isDarkMenuBar: Bool = true
     ) -> NSImage {
         let height: CGFloat = 22
-        let iconSize: CGFloat = 15
+        let iconSize: CGFloat = 15.5
         let leftPadding: CGFloat = 4
         let rightPadding: CGFloat = 4
         let showAgents = runningAgentCount > 0
@@ -84,11 +86,12 @@ enum MenuBarRenderer {
                 )
 
                 let image = NSImage(size: NSSize(width: totalWidth, height: height), flipped: false) { _ in
-                    drawFourPointStar(
+                    drawAntigravityMark(
                         cx: leftPadding + iconSize / 2.0,
                         cy: height / 2.0,
-                        radius: iconSize / 2.0,
-                        angle: spinAngleRadians,
+                        size: iconSize,
+                        flowPhase: flowPhaseRadians,
+                        colorMix: colorMix,
                         isDarkMenuBar: isDarkMenuBar
                     )
                     var x = leftPadding + iconSize + starToDotGap
@@ -111,11 +114,12 @@ enum MenuBarRenderer {
             let gap: CGFloat = 5
             let totalWidth = ceil(leftPadding + iconSize + gap + valSize.width + rightPadding)
             let image = NSImage(size: NSSize(width: totalWidth, height: height), flipped: false) { _ in
-                drawFourPointStar(
+                drawAntigravityMark(
                     cx: leftPadding + iconSize / 2.0,
                     cy: height / 2.0,
-                    radius: iconSize / 2.0,
-                    angle: spinAngleRadians,
+                    size: iconSize,
+                    flowPhase: flowPhaseRadians,
+                    colorMix: colorMix,
                     isDarkMenuBar: isDarkMenuBar
                 )
                 let valY = (height - valSize.height) / 2.0
@@ -157,11 +161,12 @@ enum MenuBarRenderer {
         let totalWidth = max(24, ceil(leftPadding + iconSize + iconToContentGap + agentSectionWidth + columnsWidth + rightPadding))
 
         let image = NSImage(size: NSSize(width: totalWidth, height: height), flipped: false) { _ in
-            drawFourPointStar(
+            drawAntigravityMark(
                 cx: leftPadding + iconSize / 2.0,
                 cy: height / 2.0,
-                radius: iconSize / 2.0,
-                angle: spinAngleRadians,
+                size: iconSize,
+                flowPhase: flowPhaseRadians,
+                colorMix: colorMix,
                 isDarkMenuBar: isDarkMenuBar
             )
 
@@ -355,51 +360,23 @@ enum MenuBarRenderer {
         ctx.restoreGState()
     }
 
-    private static func drawFourPointStar(
+    private static func drawAntigravityMark(
         cx: CGFloat,
         cy: CGFloat,
-        radius r: CGFloat,
-        angle: CGFloat,
+        size: CGFloat,
+        flowPhase: CGFloat,
+        colorMix: CGFloat,
         isDarkMenuBar: Bool
     ) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        ctx.saveGState()
-        ctx.translateBy(x: cx, y: cy)
-        // Base 30-degree clockwise tilt + optional sync spin angle
-        let baseTilt: CGFloat = 30.0 * .pi / 180.0
-        ctx.rotate(by: -(baseTilt + angle))
-
-        let path = CGMutablePath()
-        path.move(to: CGPoint(x: 0, y: r))
-        path.addQuadCurve(to: CGPoint(x: r, y: 0), control: CGPoint(x: r * 0.14, y: r * 0.14))
-        path.addQuadCurve(to: CGPoint(x: 0, y: -r), control: CGPoint(x: r * 0.14, y: -r * 0.14))
-        path.addQuadCurve(to: CGPoint(x: -r, y: 0), control: CGPoint(x: -r * 0.14, y: -r * 0.14))
-        path.addQuadCurve(to: CGPoint(x: 0, y: r), control: CGPoint(x: -r * 0.14, y: r * 0.14))
-        path.closeSubpath()
-
-        ctx.addPath(path)
-        ctx.clip()
-
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let colors: CFArray = isDarkMenuBar
-            ? ([
-                CGColor(srgbRed: 0.48, green: 0.72, blue: 1.0, alpha: 1.0),
-                CGColor(srgbRed: 0.31, green: 0.55, blue: 1.0, alpha: 1.0),
-                CGColor(srgbRed: 0.45, green: 0.38, blue: 0.98, alpha: 1.0),
-            ] as CFArray)
-            : ([
-                CGColor(srgbRed: 0.23, green: 0.51, blue: 0.96, alpha: 1.0),
-                CGColor(srgbRed: 0.15, green: 0.39, blue: 0.92, alpha: 1.0),
-                CGColor(srgbRed: 0.31, green: 0.27, blue: 0.90, alpha: 1.0),
-            ] as CFArray)
-        if let grad = CGGradient(colorsSpace: colorSpace, colors: colors, locations: [0.0, 0.55, 1.0]) {
-            ctx.drawLinearGradient(
-                grad,
-                start: CGPoint(x: -r, y: r),
-                end: CGPoint(x: r, y: -r),
-                options: []
-            )
-        }
-        ctx.restoreGState()
+        let rect = CGRect(x: cx - size / 2.0, y: cy - size / 2.0, width: size, height: size)
+        AntigravityMarkRenderer.draw(
+            in: ctx,
+            rect: rect,
+            flowPhase: flowPhase,
+            colorMix: colorMix,
+            isDarkSurface: isDarkMenuBar,
+            isFlippedCoordinates: false
+        )
     }
 }

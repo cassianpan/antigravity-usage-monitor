@@ -588,10 +588,24 @@ button {
 }
 
 .brand-icon {
-  width: 15px;
-  height: 15px;
+  width: 16px;
+  height: 16px;
   flex: none;
   display: inline-block;
+}
+
+.brand-icon .brand-flow-orbit {
+  transform-box: view-box;
+  transform-origin: 72px 74px;
+}
+
+.brand-icon.is-flowing .brand-flow-orbit {
+  animation: aum-brand-flow 1.45s linear infinite;
+}
+
+@keyframes aum-brand-flow {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
 }
 
 .brand-title {
@@ -3165,7 +3179,8 @@ button {
 
 @media (prefers-reduced-motion: reduce) {
   .aum-select-menu,
-  .aum-select-menu[data-direction="down"] {
+  .aum-select-menu[data-direction="down"],
+  .brand-icon.is-flowing .brand-flow-orbit {
     animation: none;
   }
 }

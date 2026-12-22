@@ -701,7 +701,7 @@ test('collapsible sections hide body and render compact inline summaries when co
   assert.doesNotMatch(wideCollapsed, /class="session-table"/);
 });
 
-test('aligns macOS app palette levels, PlanTagView capsules, +30deg brand mark, dual share bar, and token dots', () => {
+test('aligns macOS app palette levels, PlanTagView capsules, inverted Antigravity brand mark, dual share bar, and token dots', () => {
   const base = makePayload();
   const b0 = base.officialQuota.buckets[0]!;
   const b1 = base.officialQuota.buckets[1]!;
@@ -720,11 +720,21 @@ test('aligns macOS app palette levels, PlanTagView capsules, +30deg brand mark, 
   });
 
   const html = renderDashboard(ultraPayload, { ...createInitialUIState(420), isLoading: false });
-  // Pre-baked +30° clockwise gradient 4-point star BrandMarkView
-  assert.match(html, /M17 3\.34Q13\.91 11\.49 20\.66 17/);
-  assert.match(html, /#7AB8FF/);
-  assert.match(html, /#4F8CFF/);
-  assert.match(html, /#7361FA/);
+  // Inverted colorful Antigravity BrandMarkView (static when idle, flowing when refreshing/loading)
+  assert.match(html, /M126\.248 12\.938C133\.748 7\.312 144\.998 11\.062/);
+  assert.match(html, /#3891FF/);
+  assert.match(html, /#3BCC61/);
+  assert.match(html, /#FFD124/);
+  assert.match(html, /#FC4D3D/);
+  assert.doesNotMatch(html, /class="brand-icon is-flowing"/);
+  const refreshingHtml = renderDashboard(ultraPayload, {
+    ...createInitialUIState(420),
+    isLoading: false,
+    isRefreshing: true,
+  });
+  assert.match(refreshingHtml, /class="brand-icon is-flowing"/);
+  const loadingHtml = renderLoading('zh');
+  assert.match(loadingHtml, /class="brand-icon is-flowing"/);
   // PlanTagView capsules
   assert.match(html, /class="plan-tag plan-ultra">Ultra<\/span>/);
   assert.match(

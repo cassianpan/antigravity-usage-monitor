@@ -133,7 +133,7 @@ struct SettingsView: View {
                         .frame(width: 14, height: 3)
 
                     HStack(spacing: columns.count == 1 ? 5 : 8) {
-                        BrandMarkView(size: 15, color: Palette.accent)
+                        BrandMarkView(size: 15.5, isFlowing: store.isSyncingOfficial, monochromeWhenIdle: true)
                         if preferences.showRunningAgentsInMenuBar {
                             let previewCount = store.runningAgents.totalCount > 0 ? store.runningAgents.totalCount : 2
                             if columns.count == 1 {
