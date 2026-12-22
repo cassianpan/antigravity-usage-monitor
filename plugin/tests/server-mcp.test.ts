@@ -41,7 +41,7 @@ test('plugin.json and mcp_config.json strictly follow Antigravity plugin schema'
   }
   assert.equal(manifest.name, 'antigravity-usage-monitor');
   assert.equal(manifest.displayName, 'Antigravity Usage Monitor');
-  assert.equal(manifest.version, '0.6.5');
+  assert.equal(manifest.version, '0.7.0');
   assert.equal(manifest.logo, 'assets/brand-logo.svg');
   assert.ok(Array.isArray(manifest.suggestedPrompts) && manifest.suggestedPrompts.length === 3);
   assert.ok(fs.existsSync(path.join(pluginRoot, 'assets', 'brand-logo.svg')));
@@ -111,8 +111,8 @@ test('MCP server exposes required tools, _meta entrypoints/visibility, resource,
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
 
-    // 1. Resources (v13 primary + legacy v12..v1 compatibility)
-    assert.equal(DASHBOARD_RESOURCE_URI, 'ui://antigravity-usage-monitor/dashboard-v13.html');
+    // 1. Resources (v14 primary + legacy v13..v1 compatibility)
+    assert.equal(DASHBOARD_RESOURCE_URI, 'ui://antigravity-usage-monitor/dashboard-v14.html');
     const resources = await client.listResources();
     assert.equal(resources.resources.length, 1);
     assert.equal(resources.resources[0].uri, DASHBOARD_RESOURCE_URI);
@@ -122,6 +122,12 @@ test('MCP server exposes required tools, _meta entrypoints/visibility, resource,
     assert.equal(readRes.contents.length, 1);
     assert.equal(readRes.contents[0].mimeType, MCP_APP_MIME_TYPE);
     assert.ok('text' in readRes.contents[0] && readRes.contents[0].text.includes('<!doctype html>'));
+
+    const legacyV13Res = await client.readResource({
+      uri: 'ui://antigravity-usage-monitor/dashboard-v13.html',
+    });
+    assert.equal(legacyV13Res.contents.length, 1);
+    assert.ok('text' in legacyV13Res.contents[0] && legacyV13Res.contents[0].text.includes('<!doctype html>'));
 
     const legacyV12Res = await client.readResource({
       uri: 'ui://antigravity-usage-monitor/dashboard-v12.html',
@@ -223,7 +229,7 @@ test('MCP server exposes required tools, _meta entrypoints/visibility, resource,
     const dashCall = await client.callTool({ name: 'open_usage_dashboard', arguments: {} });
     const payload = dashCall.structuredContent as unknown as DashboardPayload;
     assert.equal(payload.schemaVersion, 1);
-    assert.equal(payload.pluginVersion, '0.6.5');
+    assert.equal(payload.pluginVersion, '0.7.0');
     assert.equal(payload.viewMode, 'dashboard');
     assert.equal(payload.periods.today.requestCount, 2);
     assert.equal(payload.sessions.length, 2);

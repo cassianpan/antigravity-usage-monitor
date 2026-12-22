@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-22
+
+### Changed
+
+- **Refresh brand identity to the inverted Antigravity mark with flowing sync animation across macOS App and Plugin**
+  - Replaces the tilted blue four-point star across the macOS menu bar, floating panel header, Settings preview, `AppIcon.icns` (dark obsidian rounded card), README header icon, and Antigravity Plugin SVG assets with a custom inverted Antigravity vector mark.
+  - Adopts native macOS monochrome styling in the menu bar at rest (white on dark menu bars, black on light menu bars) and smoothly cross-fades into a continuous four-color flowing gradient during quota sync before settling back to monochrome; respects macOS Reduce Motion.
+  - Adds synchronized flowing brand-mark animation to the macOS floating panel header and Antigravity Plugin loading/refresh states, bumps the MCP App resource URI to `dashboard-v14.html` (preserving backward compatibility through `dashboard-v13.html`), and refreshes all bilingual preview screenshots.
+
 ## [0.6.5] - 2026-12-19
 
 ### Added
